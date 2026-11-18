@@ -4063,3 +4063,6 @@ $(eval $(call GUEST_ABI_TEST,guest-inotify,test/guest_inotify_test.c,$(ABI32_CC)
 .PHONY: guest-inotify-test
 guest-inotify-test: lunaria $(BUILD_DIR)/guest-inotify32.so $(BUILD_DIR)/guest-inotify64.so
 	@python3 test/run_guest_results.py $(BUILD_DIR)/guest-inotify32.so $(BUILD_DIR)/guest-inotify64.so
+
+test/test_gamepad: test/gamepad_test.c src/luna_input.c src/luna_boot.h
+	$(CC) -std=c11 -g -Wall -Wextra -Werror -Isrc test/gamepad_test.c src/luna_input.c -pthread -lm -o $@
