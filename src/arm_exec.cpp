@@ -19368,6 +19368,7 @@ static bool on_glfw_thread() {
 /* GLFW's event pump belongs to the thread that owns the host window. Guest
  * JNI/render threads may reach the same scheduling and present paths, but
  * must leave event delivery to that owner (AppKit requires the main thread). */
+static void apply_fullscreen_toggle(void);
 static void poll_glfw_events() {
   if (on_glfw_thread()) glfwPollEvents();
 }
@@ -19375,6 +19376,7 @@ static void poll_glfw_events() {
 extern "C" void arm_exec_pause_poll(void) {
   if (on_glfw_thread()) {
     poll_glfw_events();
+    apply_fullscreen_toggle();
     luna_menu_tick();
     if (glfwWindowShouldClose(g_glfw)) arm_exec_request_quit();
   }
@@ -19488,6 +19490,7 @@ static bool ensure_glfw_window() {
     glfwSetWindowFocusCallback(g_glfw, glfw_focus_cb);
     glfwSetWindowCloseCallback(g_glfw, glfw_window_close_cb);
     glfwSetCharCallback(g_glfw, glfw_char_cb);
+    apply_fullscreen_toggle();
   }
   return g_glfw != nullptr;
 }
@@ -19661,6 +19664,11 @@ static void sink_window_release(ArmExecCtx &ctx, struct NativeSinkWindow *w) {
   lm_sink_free(w->sink);
   arm_free(ctx,w->handle);
   free(w);
+}
+/* The guest's framebuffer: the size the host window gives the app. */
+extern "C" void arm_exec_host_framebuffer_size(int *width, int *height) {
+  *width = g_fb_w;
+  *height = g_fb_h;
 }
 extern "C" bool arm_exec_native_window_size(uint64_t window, int *width, int *height) {
   bool found=false;
@@ -70981,6 +70989,26 @@ extern "C" void arm_exec_request_screenshot(const char *path) {
   }
   g_menu_shot.store(true);
 }
+/* A full-screen toggle asked for anywhere is made on the window's thread, from either event pump: the
+ * Android main loop's or the iOS image's (arm_exec_pause_poll). */
+static void apply_fullscreen_toggle(void) {
+  if (g_glfw && g_fullscreen_toggle.exchange(false)) {
+    GLFWmonitor *mon = glfwGetWindowMonitor(g_glfw);
+    if (mon) {
+      glfwSetWindowMonitor(g_glfw, nullptr, g_windowed_rect[0], g_windowed_rect[1],
+                           g_windowed_rect[2], g_windowed_rect[3], GLFW_DONT_CARE);
+      g_fullscreen.store(false);
+    } else if ((mon = glfwGetPrimaryMonitor()) != nullptr) {
+      glfwGetWindowPos(g_glfw, &g_windowed_rect[0], &g_windowed_rect[1]);
+      glfwGetWindowSize(g_glfw, &g_windowed_rect[2], &g_windowed_rect[3]);
+      const GLFWvidmode *mode = glfwGetVideoMode(mon);
+      if (mode) {
+        glfwSetWindowMonitor(g_glfw, mon, 0, 0, mode->width, mode->height, mode->refreshRate);
+        g_fullscreen.store(true);
+      }
+    }
+  }
+}
 extern "C" void arm_exec_toggle_fullscreen(void) {
   g_fullscreen_toggle.store(true);
 }
@@ -71016,22 +71044,7 @@ extern "C" void arm_exec_glfw_poll(void) {
   if (luna_ime_active() || luna_overlay_guest_keys_captured() || luna_overlay_menu_showing())
     keymap_release();
   clipboard_flush_pending();
-  if (g_glfw && g_fullscreen_toggle.exchange(false)) {
-    GLFWmonitor *mon = glfwGetWindowMonitor(g_glfw);
-    if (mon) {
-      glfwSetWindowMonitor(g_glfw, nullptr, g_windowed_rect[0], g_windowed_rect[1],
-                           g_windowed_rect[2], g_windowed_rect[3], GLFW_DONT_CARE);
-      g_fullscreen.store(false);
-    } else if ((mon = glfwGetPrimaryMonitor()) != nullptr) {
-      glfwGetWindowPos(g_glfw, &g_windowed_rect[0], &g_windowed_rect[1]);
-      glfwGetWindowSize(g_glfw, &g_windowed_rect[2], &g_windowed_rect[3]);
-      const GLFWvidmode *mode = glfwGetVideoMode(mon);
-      if (mode) {
-        glfwSetWindowMonitor(g_glfw, mon, 0, 0, mode->width, mode->height, mode->refreshRate);
-        g_fullscreen.store(true);
-      }
-    }
-  }
+  apply_fullscreen_toggle();
   luna_menu_tick();
   keymap_tick();
   // F12 / touch-file even when the guest is not swapping yet
@@ -76557,6 +76570,12 @@ extern "C" void arm_exec_a64_image_restart(uint32_t tid, uint64_t entry, uint64_
 extern "C" void arm_exec_a64_image_wait_port(uint32_t port) {
   image_threads64[image_current64].wait_port = port;
 }
+/* A system call that has done part of its work before waiting (a request sent, its reply not yet
+ * come) asks for its changed registers to be kept, so that the retry does only what is left. */
+static bool image_keep_registers64 = false;
+extern "C" void arm_exec_a64_image_keep_registers(void) {
+  image_keep_registers64 = true;
+}
 
 extern "C" void arm_exec_a64_image_wake_port(uint32_t port) {
   for (auto &thread : image_threads64)
@@ -76603,6 +76622,7 @@ public:
     auto regs = jit64->GetRegisters();
     uint32_t flags = jit64->GetPstate();
     brk_poll();
+    image_keep_registers64 = false;
     int action = trap(immediate, regs.data(), &flags, &thread_pointer);
     if (action == 3) { /* workqueue continuation on the current thread */
       const auto &in = image_threads64[image_current64];
@@ -76624,6 +76644,7 @@ public:
       jit64->HaltExecution();
     } else if (image_threads64[image_current64].wait_port) {
       // Retry the receive with its original arguments after a sender wakes it.
+      if (image_keep_registers64) jit64->SetRegisters(regs);
       jit64->SetPC(jit64->GetPC() - 4);
       jit64->HaltExecution();
     } else if (action) {
@@ -76708,6 +76729,7 @@ public:
         ex == Dynarmic::A64::Exception::SendEvent || ex == Dynarmic::A64::Exception::SendEventLocal)
       return;
     fprintf(stderr, "[image] ARM64 exception %u at %#llx\n", (unsigned)ex, (unsigned long long)pc);
+    dump_regs("ARM64 exception");
     stopped = true;
     jit64->HaltExecution();
   }
@@ -76792,6 +76814,32 @@ extern "C" int arm_exec_a64_image_start(uint64_t entry, uint64_t sp, ImageTrap64
         do {
           image_current64 = (image_current64 + 1) % image_threads64.size();
         } while (!image_threads64[image_current64].runnable() && image_current64 != prev);
+        /* LUNARIA_THREAD_DUMP=<path>: creating the file <path>-<pid> prints every guest thread of that
+         * process (state, registers and frame chain) the next time all of them wait. */
+        static const char *dump_base = getenv("LUNARIA_THREAD_DUMP");
+        char dump_path[1024];
+        if (dump_base && *dump_base && !image_threads64[image_current64].runnable() &&
+            snprintf(dump_path, sizeof dump_path, "%s-%d", dump_base, (int)getpid()) < (int)sizeof dump_path &&
+            access(dump_path, F_OK) == 0) {
+          unlink(dump_path);
+          fprintf(stderr, "[threads] pid %d\n", (int)getpid());
+          for (size_t t = 0; t < image_threads64.size(); ++t) {
+            const auto &th = image_threads64[t];
+            fprintf(stderr, "[threads] %zu exited=%d parked=%d susp=%u wait=%#x pc=%#llx lr=%#llx x16=%lld x0=%#llx x1=%#llx x2=%#llx x3=%#llx\n  frames:",
+                    t, th.exited, th.parked, th.suspend_count, th.wait_port, (unsigned long long)th.pc,
+                    (unsigned long long)th.regs[30], (long long)th.regs[16], (unsigned long long)th.regs[0],
+                    (unsigned long long)th.regs[1], (unsigned long long)th.regs[2], (unsigned long long)th.regs[3]);
+            uint64_t fp = th.regs[29];
+            for (int i = 0; i < 40 && fp; ++i) {
+              const uint64_t *f = (const uint64_t *)arm_exec_a64_image_pointer(fp, 16, 1);
+              if (!f) break;
+              fprintf(stderr, " %#llx", (unsigned long long)f[1]);
+              if (f[0] <= fp) break;
+              fp = f[0];
+            }
+            fputc('\n', stderr);
+          }
+        }
       } while (!image_threads64[image_current64].runnable() && poll_events(1) > 0);
       if (!image_threads64[image_current64].runnable()) {
         if (std::all_of(image_threads64.begin(), image_threads64.end(),

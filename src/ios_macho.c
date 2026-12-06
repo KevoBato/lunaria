@@ -197,6 +197,9 @@ static plist_t ios_main_manifest, ios_shared_preference_writes;
 #include "lunaria_os.h"
 #include "ios_metal.h"
 extern int64_t ios_metal_call(uint64_t op, uint64_t args);
+extern int64_t ios_al_call(uint64_t op, uint64_t block);
+extern int64_t ios_gles_call(uint64_t op, uint64_t args);
+#include "ios_gles.h"
 #include "ios_host.h"
 #include "ios_objc.h"
 extern void ios_foundation_init(void);
@@ -2688,7 +2691,11 @@ static void *ios_dnssd_thread(void *arg)
                 struct addrinfo hint = {.ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM}, *list = NULL, *a;
                 if (protocol == 1) hint.ai_family = AF_INET;
                 else if (protocol == 2) hint.ai_family = AF_INET6;
-                int rc = luna_socket_dns(name, NULL, &hint, &list);
+                /* LUNARIA_IOS_OFFLINE=1: no name resolves, as on a device with no connection, so a game's
+                 * online services fail at once instead of waiting on servers that are long gone. */
+                const char *offline = getenv("LUNARIA_IOS_OFFLINE");
+                int rc = offline && *offline && strcmp(offline, "0") ? EAI_NONAME :
+                         luna_socket_dns(name, NULL, &hint, &list);
                 if (trace) {
                     char text[64] = "";
                     if (!rc && list && list->ai_family == AF_INET) inet_ntop(AF_INET, &((struct sockaddr_in *)list->ai_addr)->sin_addr, text, sizeof text);
@@ -3692,11 +3699,56 @@ struct ios_service_link {
 static struct ios_service_link *ios_links;
 static int ios_service_socket = -1;
 
-/* fd 3 belongs to the service launcher only in a --ios-xpc-service child. */
+/* fd 3 belongs to the service launcher only in a --ios-xpc-service child.
+ *
+ * Each process starts the services it sends to as its own children, so daemons that call on one
+ * another (apsd and identityservicesd do) would start copies of each other without end, each a
+ * whole process, until memory runs out. Services are started only to a depth, by default by the app
+ * alone (LUNARIA_IOS_SERVICE_DEPTH raises it): a daemon's request to a service it would have had to
+ * start fails as to one that is not running. */
+static int ios_service_depth_reached(void)
+{
+    static int depth = -1, limit = 1;
+    if (depth < 0) {
+        const char *d = getenv("LUNARIA_IOS_SERVICE_LEVEL"), *m = getenv("LUNARIA_IOS_SERVICE_DEPTH");
+        depth = d ? atoi(d) : 0;
+        if (depth < 0) depth = 0;
+        if (m && atoi(m) > 0) limit = atoi(m);
+        char next[16];
+        snprintf(next, sizeof next, "%d", depth+1);
+        setenv("LUNARIA_IOS_SERVICE_LEVEL", next, 1);
+    }
+    return depth >= limit;
+}
+
+/* Services that are not offered at all, answered as launchd answers a name with no job: a game's calls
+ * to them fail at once. accountsd serves social and cloud accounts, which a console has none of, and
+ * its start-up (a data migration and identity services) never completes here, leaving its callers
+ * waiting forever. LUNARIA_IOS_ABSENT_SERVICES replaces the list (comma-separated names). */
+static int ios_service_absent(const char *service)
+{
+    const char *list = getenv("LUNARIA_IOS_ABSENT_SERVICES");
+    if (!list) list = "com.apple.accountsd.accountmanager";
+    size_t n = strlen(service);
+    for (const char *p = list; *p; ) {
+        const char *end = strchr(p, ',');
+        size_t len = end ? (size_t)(end-p) : strlen(p);
+        if (len == n && !strncmp(p, service, n)) return 1;
+        if (!end) break;
+        p = end+1;
+    }
+    return 0;
+}
+
 static struct ios_service_link *ios_start_service(const char *path)
 {
     for (struct ios_service_link *l = ios_links; l; l = l->next)
         if (l->path && !strcmp(l->path,path)) return l;
+    if (ios_service_depth_reached()) {
+        if (getenv("LUNARIA_TRACE_SVC"))
+            fprintf(stderr, "[ios] %s: not starting %s (service depth)\n", ios_proc_comm, path);
+        return NULL;
+    }
     int pair[2];
     if (socketpair(AF_UNIX,SOCK_SEQPACKET | SOCK_CLOEXEC,0,pair)) return NULL;
     struct ios_service_link *link = calloc(1,sizeof *link);
@@ -3941,6 +3993,22 @@ static int ios_bootstrap_reply(const uint8_t *payload, size_t length, uint32_t r
         const char *program = plist_get_string_ptr(plist_dict_get_item(
             process_lookup ? ios_service_paths : ios_daemon_paths, service), NULL);
         int guest_mapdb = program && host_port == &ios_mapdb_service;
+        if (item && !process_lookup && ios_service_absent(service)) {
+            if (getenv("LUNARIA_TRACE_SVC"))
+                fprintf(stderr, "[ios] %s: %s is not offered\n", ios_proc_comm, service);
+            item = NULL;
+        }
+        if (item && program && (!host_port || guest_mapdb) &&
+            !(ios_main_member && !strcmp(program,ios_main_member)) && ios_service_depth_reached()) {
+            int running = 0;
+            for (struct ios_service_link *l = ios_links; l; l = l->next)
+                if (l->path && !strcmp(l->path,program)) running = 1;
+            if (!running) {
+                if (getenv("LUNARIA_TRACE_SVC"))
+                    fprintf(stderr, "[ios] %s: %s is past the service depth: unknown\n", ios_proc_comm, service);
+                item = NULL;
+            }
+        }
         if (item) {
             uint64_t port = 0;
             plist_get_uint_val(item, &port);
@@ -3969,7 +4037,11 @@ static int ios_bootstrap_reply(const uint8_t *payload, size_t length, uint32_t r
         }
     }
     if ((routine == 207 || routine == 804) && getenv("LUNARIA_TRACE_SVC"))
-        fprintf(stderr, "[ios] bootstrap lookup %s port=%#x\n", service, service_port);
+        fprintf(stderr, "[ios] bootstrap lookup %s port=%#x program=%s daemon=%s\n", service, service_port,
+                service_port && (service_port>>8) <= ios_port_count && ios_ports[(service_port>>8)-1].service_executable ?
+                ios_ports[(service_port>>8)-1].service_executable : "-",
+                plist_get_string_ptr(plist_dict_get_item(ios_daemon_paths,service),NULL) ?
+                plist_get_string_ptr(plist_dict_get_item(ios_daemon_paths,service),NULL) : "-");
     /* launchd answers a lookup of an unregistered name with BOOTSTRAP_UNKNOWN_SERVICE. */
     if (!checkin_error && !service_port && (routine == 207 || routine == 804)) checkin_error = 1102;
     if (routine == 400) {
@@ -5482,6 +5554,7 @@ extern int arm_exec_a64_image_suspend(uint32_t tid, int resume);
 extern int arm_exec_a64_image_registers(uint32_t, uint64_t *, uint64_t *, uint64_t *, uint32_t *);
 extern void arm_exec_a64_image_restart(uint32_t, uint64_t, uint64_t, const uint64_t *, uint64_t);
 extern void arm_exec_a64_image_wait_port(uint32_t);
+extern void arm_exec_a64_image_keep_registers(void);
 extern int arm_exec_a64_image_thread(uint64_t, uint64_t, const uint64_t *, uint64_t);
 extern int arm_exec_a64_image_start(uint64_t, uint64_t, int (*)(unsigned, uint64_t *, uint32_t *, uint64_t *),
                                     int (*)(int), uint64_t, const uint8_t *, size_t);
@@ -6793,7 +6866,15 @@ static int ios_last_sender(struct ios_port *p)
 #ifdef __linux__
 /* One sequenced packet carries one Mach message and its voucher attributes.
  * Names are scoped to this connection. The low bit identifies the exporting task. */
-struct ios_wire_info { uint32_t pid, bank, priority, voucher_size, uid, gid; };
+/* A packet: this header, the message, its voucher's data, then the bytes of its out-of-line memory
+ * descriptors, whose address fields hold the offset of their bytes there. */
+struct ios_wire_info { uint32_t pid, bank, priority, voucher_size, uid, gid, ool_size; };
+
+/* The size of the descriptor at d in a 64-bit message: ports are 12 bytes, out-of-line memory 16. */
+static size_t ios_descriptor_size64(const uint8_t *d)
+{
+    return d[11] == 1 || d[11] == 3 ? 16 : 12;
+}
 
 static int ios_memory_entry_fd(struct ios_port *entry)
 {
@@ -6888,6 +6969,8 @@ static int ios_link_send(uint8_t *msg, uint32_t size, uint32_t dest)
     uint8_t *copy = malloc(size);
     if (!copy) return -1;
     memcpy(copy,msg,size);
+    uint8_t *ool = NULL;
+    size_t ool_size = 0;
     struct ios_wire_info info = {.pid=(uint32_t)getpid(), .uid=ios_uid, .gid=ios_gid};
     struct ios_port *v = voucher ? &ios_ports[(voucher>>8)-1] : NULL;
     if (v) {
@@ -6895,8 +6978,7 @@ static int ios_link_send(uint8_t *msg, uint32_t size, uint32_t dest)
         info.priority = v->voucher_priority;
         info.voucher_size = v->voucher_size;
     }
-    struct iovec iov[] = {{&info,sizeof info},{copy,size},{v ? v->voucher_data : NULL,info.voucher_size}};
-    struct msghdr packet = {.msg_iov=iov,.msg_iovlen=3};
+
     union ios_rights_control control;
     int fds[253];
     unsigned nfds = 0;
@@ -6909,13 +6991,50 @@ static int ios_link_send(uint8_t *msg, uint32_t size, uint32_t dest)
         route->name = reply;
         route->token = ((++ios_reply_serial << 3) | 0x80000004u | !!link->child);
     }
+    /* Out-of-line memory travels in the packet: gather it before any right is moved. */
+    {
+        size_t off = 28;
+        for (uint32_t i=0; i<count; i++) {
+            if (off+12 > size) goto fail;
+            size_t step = ios_descriptor_size64(msg+off);
+            if (off+step > size) goto fail;
+            if (step == 16) {
+                uint64_t address = read_le64(msg+off);
+                uint32_t length = read_le32(msg+off+12);
+                const void *data = length ? arm_exec_a64_image_pointer(address,length,1) : NULL;
+                if (length && !data) goto fail;
+                size_t at = (ool_size+7) & ~(size_t)7;
+                uint8_t *grown = realloc(ool, at+length+1);
+                if (!grown) goto fail;
+                ool = grown;
+                if (length) memcpy(ool+at,data,length);
+                ool_size = at+length;
+                uint64_t offset = at;
+                memcpy(copy+off,&offset,8);
+            }
+            off += step;
+        }
+    }
+    info.ool_size = (uint32_t)ool_size;
+    struct iovec iov[] = {{&info,sizeof info},{copy,size},{v ? v->voucher_data : NULL,info.voucher_size},{ool,ool_size}};
+    struct msghdr packet = {.msg_iov=iov,.msg_iovlen=4};
     for (int commit=0; commit<2; commit++) {
         uint32_t token = reply;
         if (route) token = route->token;
         else if (ios_link_right(link,&token,local,commit)) goto fail;
         memcpy(copy+12,&token,4);
+        size_t next = 28;
         for (uint32_t i=0; i<count; i++) {
-            size_t off = 28+12*(size_t)i;
+            size_t off = next;
+            next += ios_descriptor_size64(msg+off);
+            if (ios_descriptor_size64(msg+off) == 16) {
+                /* The sender's memory goes when it asked for that, as the kernel's copy would leave it. */
+                uint64_t address = read_le64(msg+off);
+                uint32_t length = read_le32(msg+off+12);
+                if (commit && msg[off+8] && length && !(address & 16383))
+                    ios_vm_unmap64(address, (length+UINT64_C(16383)) & ~UINT64_C(16383));
+                continue;
+            }
             token = read_le32(msg+off);
             if (!msg[off+11] && (ios_port_is(token,IOS_MEMORY_ENTRY) || ios_port_is(token,IOS_FILEPORT))) {
                 struct ios_port *entry = &ios_ports[(token>>8)-1];
@@ -6974,10 +7093,12 @@ static int ios_link_send(uint8_t *msg, uint32_t size, uint32_t dest)
     if (remote == 18 && !p->send_refs && (p->link_name & 0x80000006u) == 0x80000004u)
         ios_port_retire(p);
     if (vr == 17) v->send_refs--;
+    free(ool);
     free(copy);
     return 0;
 fail:
     free(route);
+    free(ool);
     free(copy);
     return -1;
 }
@@ -7127,7 +7248,8 @@ static int ios_link_receive(struct ios_service_link *link)
     struct ios_wire_info *info = buffer;
     uint8_t *msg = (uint8_t *)(info+1);
     uint32_t size = read_le32(msg+4), bits = read_le32(msg), token = read_le32(msg+8);
-    if (size < 24 || sizeof *info+(uint64_t)size+info->voucher_size != (uint64_t)length) goto done;
+    if (size < 24 || sizeof *info+(uint64_t)size+info->voucher_size+info->ool_size != (uint64_t)length) goto done;
+    const uint8_t *ool = msg+size+info->voucher_size;
     uint32_t dest = 0;
     if ((token & 0x80000006u) == 0x80000004u && (bits & 255) == 18) {
         struct ios_reply_route **slot = &ios_reply_routes;
@@ -7167,6 +7289,9 @@ static int ios_link_receive(struct ios_service_link *link)
         }
         plist_mem_free(iter);
     }
+    if (!dest && getenv("LUNARIA_TRACE_SVC"))
+        fprintf(stderr, "[ios] %.8s link packet id=%u token %#x has no destination\n", ios_proc_comm,
+                read_le32(msg+20), token);
     if (!dest) {
         /* A queued send can cross the receive-right revocation in flight.
          * A message without transferred rights has no remaining owners. */
@@ -7178,8 +7303,26 @@ static int ios_link_receive(struct ios_service_link *link)
     if (local && !reply) goto done;
     if (bits>>31) {
         if (size < 28 || read_le32(msg+24) > (size-28)/12) goto done;
+        size_t next = 28;
         for (uint32_t i=0; i<read_le32(msg+24); i++) {
-            uint8_t *d = msg+28+12*(size_t)i;
+            uint8_t *d = msg+next;
+            if (next+12 > size || next+ios_descriptor_size64(d) > size) goto done;
+            next += ios_descriptor_size64(d);
+            if (ios_descriptor_size64(d) == 16) {
+                /* Out-of-line memory: new memory of the receiver's, as the kernel gives it. */
+                uint64_t offset = read_le64(d), address = 0;
+                uint32_t length = read_le32(d+12);
+                if (offset > info->ool_size || length > info->ool_size-offset) goto done;
+                if (length) {
+                    if (ios_vm_allocate64(&address, length, 0, 1, 3)) goto done;
+                    void *out = arm_exec_a64_image_pointer(address, length, 2);
+                    if (!out) goto done;
+                    memcpy(out, ool+offset, length);
+                }
+                memcpy(d, &address, 8);
+                d[8] = 0;
+                continue;
+            }
             if (d[11]) goto done;
             unsigned disp = ios_received_right(d[10]);
             uint32_t name, attr = read_le32(d+4);
@@ -7233,6 +7376,9 @@ static int ios_link_receive(struct ios_service_link *link)
     memcpy(msg+12,&dest,4);
     memcpy(msg+16,&voucher,4);
     result = ios_enqueue_message64(dest,msg,size);
+    if (getenv("LUNARIA_TRACE_SVC"))
+        fprintf(stderr, "[ios] %.8s link packet id=%u size=%u to %#x (token %#x) -> %d\n", ios_proc_comm,
+                read_le32(msg+20), size, dest, token, result);
     if (!result) {
         struct ios_queued_message *m = ios_ports[(dest>>8)-1].last;
         m->sender_pid = info->pid;
@@ -8212,6 +8358,23 @@ static int ios_port_receive64(uint64_t *r)
     if (!m) {
         if (!(options & 0x100) && getenv("LUNARIA_TRACE_SVC"))
             fprintf(stderr, "[ios] %.8s waits on port %#x (kind %d, %u queued)\n", ios_proc_comm, name, (int)port->kind, port->queued);
+        if (!(options & 0x100) && getenv("LUNARIA_TRACE_SVC")) {
+            if (port->kind == IOS_PORT_SET) {
+                fprintf(stderr, "[ios] %.8s   set members:", ios_proc_comm);
+                for (const struct ios_port_member *m = port->members; m; m = m->next)
+                    fprintf(stderr, " %#x(%u)", m->name, ios_ports[(m->name>>8)-1].queued);
+                fputc(10, stderr);
+            }
+            fprintf(stderr, "[ios] %.8s   wait frames:", ios_proc_comm);
+            for (uint64_t fp = r[29], n = 0; n < 24; n++) {
+                const uint8_t *frame = arm_exec_a64_image_pointer(fp,16,1);
+                if (!frame) break;
+                fprintf(stderr," %#llx",(unsigned long long)read_le64(frame+8));
+                if (read_le64(frame) <= fp) break;
+                fp = read_le64(frame);
+            }
+            fputc(10, stderr);
+        }
         if (!(options & 0x100)) arm_exec_a64_image_wait_port(name);
         else if (!waiter) return -1;
         else if (waiter->recv_wait == name && waiter->ulock_timed_out) { /* MACH_RCV_TIMEOUT expired */
@@ -8633,6 +8796,9 @@ static int ios_expire_timers(uint64_t now)
         }
         uint32_t expiration[12] = {17u<<8,48,0,name};
         p->timer_armed = 0;
+        if (getenv("LUNARIA_TRACE_TIMER"))
+            fprintf(stderr, "[ios] %.8s timer %#x fires (%u queued, limit %u, kind %d, set %#x)\n", ios_proc_comm, name,
+                    p->queued, p->queue_limit, (int)p->kind, 0);
         if (p->queued < p->queue_limit && ios_enqueue_message64(name,expiration,sizeof expiration)) return -1;
     }
     for (struct ios_knote *n = ios_workq_events; n; n = n->next) {
@@ -8860,6 +9026,19 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
         }
         pthread_mutex_unlock(&stacks_lock);
     }
+    if (immediate == 0x80 && regs[16] >= 485 && regs[16] <= 487) {
+        /* guarded_write_np, guarded_pwrite_np, guarded_writev_np(fd, guard, ...): the guard only
+         * vouches for the caller, so these are write, pwrite and writev. */
+        uint64_t slot = regs[0];
+        const void *guard = arm_exec_a64_image_pointer(regs[1], 8, 1);
+        if (!guard) return ios_bsd_result64(regs, flags, -14);
+        if (slot < ios_nofile_default && ios_fd_guards[slot].id && read_le64(guard) != ios_fd_guards[slot].id)
+            return ios_bsd_result64(regs, flags, -1);
+        regs[16] = regs[16] == 485 ? 4 : regs[16] == 486 ? 154 : 121;
+        regs[1] = regs[2];
+        regs[2] = regs[3];
+        regs[3] = regs[4];
+    }
     if (immediate == 0x80) {
         switch ((int32_t)regs[16]) {
         case 0: { /* indirect BSD syscall, number precedes its arguments */
@@ -9039,10 +9218,26 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                 }
             }
 #ifdef __linux__
-            if ((regs[1]&3) == 1 && (dest&255) == 3 && (dest>>8) && (dest>>8) <= ios_port_count &&
+            if (((regs[1]&3) == 1 || (regs[1]&3) == 3) && (dest&255) == 3 && (dest>>8) && (dest>>8) <= ios_port_count &&
                 (ios_ports[(dest>>8)-1].remote_receiver || ios_ports[(dest>>8)-1].service_executable)) {
-                if (regs[2] != read_le32(msg+4) || ios_link_send(msg,regs[2],dest)) break;
+                if (regs[2] != read_le32(msg+4) || ios_link_send(msg,regs[2],dest)) {
+                    if ((regs[1]&3) != 3) break;
+                    /* A request the daemon cannot be sent (out-of-line memory does not cross the link):
+                     * fail the send, rather than leave the caller waiting for ever for a reply. Not
+                     * MACH_SEND_INVALID_DEST: clients take that for a restarted server and retry. */
+                    if (trace) fprintf(stderr, "[ios] %.8s request id=%u to %s not delivered\n", ios_proc_comm, id,
+                                       ios_ports[(dest>>8)-1].service_executable ? ios_ports[(dest>>8)-1].service_executable : "a daemon");
+                    regs[0] = 0x1000000c; /* MACH_SEND_INVALID_MEMORY */
+                    return 0;
+                }
                 regs[0] = 0;
+                if ((regs[1]&3) == 3) {
+                    /* A request and its reply in one call (MIG): the request has gone to the daemon, so
+                     * what is left is a receive on the reply port; a retry after waiting does only that. */
+                    regs[1] &= ~(uint64_t)1;
+                    arm_exec_a64_image_keep_registers();
+                    if (ios_port_receive64(regs)) regs[0] = 0x10004002; /* MACH_RCV_INVALID_NAME */
+                }
                 return 0;
             }
 #endif
@@ -10474,13 +10669,17 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
             }
             if (dest && dest == ios_audio_service && ((id >= 54001 && id <= 54007) || id == 54010) &&
                 (bits == 0x131513 || bits == 0x1513 || bits == 0x80131513)) {
-                /* AudioSession routines that only return a status: destroy, add/remove listener,
-                 * app-will-terminate, set-active, silence, set-property, deactivate. */
-                uint32_t reply[] = {18u<<8,36,0,port,0,id+100,0,1,0,0,8};
-                if (regs[3] < sizeof reply) { regs[0] = 0x10004004; return 0; }
-                void *out = arm_exec_a64_image_pointer(regs[0],sizeof reply,2);
+                /* AudioSession routines that return a status: destroy, add/remove listener,
+                 * app-will-terminate, set-active, silence, set-property, deactivate. All but
+                 * app-will-terminate and silence also return one word after it, and their client
+                 * takes a reply without that word for a failed call (MIG_TYPE_ERROR otherwise). */
+                int word = id != 54004 && id != 54006;
+                uint32_t reply[] = {18u<<8,36+4*word,0,port,0,id+100,0,1,0,0,0,8};
+                if (!word) { reply[10] = 8; reply[11] = 0; }
+                if (regs[3] < sizeof reply - 4*!word) { regs[0] = 0x10004004; return 0; }
+                void *out = arm_exec_a64_image_pointer(regs[0],sizeof reply - 4*!word,2);
                 if (!out) { regs[0] = 0x10004008; return 0; }
-                memcpy(out,reply,sizeof reply);
+                memcpy(out,reply,sizeof reply - 4*!word);
                 regs[0] = 0;
                 return 0;
             }
@@ -10662,6 +10861,35 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                 uint32_t count = read_le32(msg+36), size = count < 8 ? 36 : 72;
                 uint32_t reply[20] = {18u<<8,size,0,port,0,id+100,0,1,count < 8 ? 4 : 0,8};
                 if (count >= 8) ios_audit_token(reply+10,(uint32_t)getpid(),ios_uid,ios_gid);
+                reply[size/4] = 0;
+                reply[size/4+1] = 8;
+                if (regs[3] < size+8) { regs[0] = 0x10004004; return 0; }
+                void *out = arm_exec_a64_image_pointer(regs[0],size+8,2);
+                if (!out) { regs[0] = 0x10004008; return 0; }
+                memcpy(out,reply,size+8);
+                regs[0] = 0;
+                return 0;
+            }
+            if (id == 3405 && regs[2] == 40 && bits == 0x1513 && ios_port_is(dest,IOS_TASK)) {
+                /* task_info's other flavors: the basic and time figures games read for their memory
+                 * use; any flavor not kept here is KERN_INVALID_ARGUMENT, as for a kernel without it. */
+                uint32_t flavor = read_le32(msg+32), capacity = read_le32(msg+36), info[12] = {0}, count = 0;
+                int64_t resident = resident_bytes32();
+                uint64_t rss = resident > 0 ? (uint64_t)resident : 0, virt = UINT64_C(4) << 30;
+                if (flavor == 18) { /* TASK_BASIC_INFO_64: suspend, virtual, resident, user, system, policy */
+                    count = 10;
+                    memcpy(info+1, &virt, 8); memcpy(info+3, &rss, 8);
+                    info[9] = 1; /* POLICY_TIMESHARE */
+                } else if (flavor == 20) { /* MACH_TASK_BASIC_INFO: virtual, resident, resident max, user, system, policy, suspend */
+                    count = 12;
+                    memcpy(info, &virt, 8); memcpy(info+2, &rss, 8); memcpy(info+4, &rss, 8);
+                    info[10] = 1;
+                } else if (flavor == 3) count = 4; /* TASK_THREAD_TIMES_INFO */
+                else if (flavor == 2) count = 8;   /* TASK_EVENTS_INFO */
+                uint32_t code = !count ? 4 : capacity < count ? 5 : 0;
+                uint32_t size = code ? 36 : 40 + 4*count;
+                uint32_t reply[26] = {18u<<8,size,0,port,0,id+100,0,1,code,count};
+                if (!code) memcpy(reply+10, info, 4*count);
                 reply[size/4] = 0;
                 reply[size/4+1] = 8;
                 if (regs[3] < size+8) { regs[0] = 0x10004004; return 0; }
@@ -10985,6 +11213,30 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                 uint32_t size = code ? 36 : 40 + sizeof info;
                 uint32_t reply[24] = {18u<<8, size, 0, port, 0, id+100, 0, 1, code, 12};
                 if (!code) memcpy(reply+10, info, sizeof info);
+                reply[size/4] = 0; reply[size/4+1] = 8;
+                if (regs[3] < size+8) { regs[0] = 0x10004004; return 0; }
+                void *out = arm_exec_a64_image_pointer(regs[0], size+8, 2);
+                if (!out) { regs[0] = 0x10004008; return 0; }
+                memcpy(out, reply, size+8);
+                regs[0] = 0;
+                return 0;
+            }
+            if ((id == 216 || id == 219) && regs[2] == 40 && read_le32(msg) == 0x1513 &&
+                ios_port_is(read_le32(msg+8), IOS_HOST)) {
+                /* host_statistics, host_statistics64: an A7 with a gigabyte of memory in 16 KB pages, a
+                 * good part of it free, and idle processors. Games read them for their memory budget. */
+                uint32_t flavor = read_le32(msg+32), count = read_le32(msg+36), info[38] = {0}, words = 0;
+                if (flavor == 2 && id == 216) { /* HOST_VM_INFO: vm_statistics */
+                    words = 15;
+                    info[0] = 32768; info[1] = 16384; info[2] = 8192; info[3] = 8192; /* free, active, inactive, wired */
+                } else if (flavor == 4 && id == 219) { /* HOST_VM_INFO64: vm_statistics64 */
+                    words = 38;
+                    info[0] = 32768; info[1] = 16384; info[2] = 8192; info[3] = 8192;
+                } else if (flavor == 3) words = 4; /* HOST_CPU_LOAD_INFO */
+                uint32_t code = !words ? 4 : count < words ? 5 : 0; /* KERN_INVALID_ARGUMENT, KERN_NO_SPACE */
+                uint32_t size = code ? 36 : 40 + 4*words;
+                uint32_t reply[60] = {18u<<8, size, 0, port, 0, id+100, 0, 1, code, words};
+                if (!code) memcpy(reply+10, info, 4*words);
                 reply[size/4] = 0; reply[size/4+1] = 8;
                 if (regs[3] < size+8) { regs[0] = 0x10004004; return 0; }
                 void *out = arm_exec_a64_image_pointer(regs[0], size+8, 2);
@@ -11883,13 +12135,24 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
                 if (trace && !error) fprintf(stderr,"[ios] sandbox check %s filter=%llu\n",operation,
                                              (unsigned long long)read_le64(check+24));
                 uint64_t filter = read_le64(check+24);
-                if (filter != 6 && filter != 28 && filter != 34) break;
+                if (filter != 1 && filter != 6 && filter != 28 && filter != 34) break;
                 if (!error) error = ios_path64(read_le64(check+32), service);
 
                 if (error) return ios_bsd_result64(regs, flags, error);
                 /* Literal allow rules from the iOS 10 container profile. */
                 uint64_t denied = 0;
-                if (ios_sandbox.data) {
+                if (filter == 1) {
+                    /* Path checks (NSBundle asks before opening the main bundle).
+                     * The container profile lets an app read its bundle and the system,
+                     * and write only inside its data container. */
+                    if (!strncmp(operation, "file-read", 9)) denied = 0;
+                    else if (!strncmp(operation, "file-write", 10)) {
+                        const char *data = ios_host_data_virtual(), *path = service;
+                        if (!strncmp(path, "/private/", 9) && strncmp(data, "/private/", 9)) path += 8;
+                        size_t n = strlen(data);
+                        denied = strncmp(path, data, n) || (path[n] && path[n] != '/');
+                    } else break;
+                } else if (ios_sandbox.data) {
                     unsigned op;
                     if (filter==6 && !strcmp(operation,"mach-lookup")) op=77;
                     else if (filter==34 && !strcmp(operation,"system-info")) op=122;
@@ -12025,7 +12288,9 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
             return 0;
         }
         case -61: /* thread_switch(thread, option, time): the options only shape priority and timing */
-            if (regs[1] > 3) { regs[0] = 4; return 0; } /* KERN_INVALID_ARGUMENT */
+            /* 4 and 5 are SWITCH_OPTION_OSLOCK_DEPRESS and _WAIT, which os_unfair_lock and the handoff
+             * locks pass while their owner runs: refusing them leaves the waiter spinning without yielding. */
+            if (regs[1] > 5) { regs[0] = 4; return 0; } /* KERN_INVALID_ARGUMENT */
             arm_exec_a64_image_yield(0);
             regs[0] = 0;
             return 0;
@@ -12656,6 +12921,28 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
             memcpy(out, limit, sizeof limit);
             return ios_bsd_result64(regs, flags, 0);
         }
+        case 441: case 484: { /* guarded_open_np, guarded_open_dprotected_np: SQLite's opens. The guard
+                               * only protects the descriptor from stray closes, so it is not kept. */
+            char path[1024];
+            int error = ios_path64(regs[0], path);
+            if (error) return ios_bsd_result64(regs, flags, error);
+#ifdef __linux__
+            if (path[0] != '/') {
+                error = ios_at_path64(-2, path);
+                if (error) return ios_bsd_result64(regs, flags, error);
+            }
+#endif
+            int dp = regs[16] == 484;
+            const void *guard = arm_exec_a64_image_pointer(regs[1], 8, 1);
+            if (!guard) return ios_bsd_result64(regs, flags, -14);
+            int opened = ios_open_file(path, regs[3], 1, regs[dp ? 6 : 4], dp ? (unsigned)regs[4] : UINT32_MAX);
+            if (opened >= 0 && opened < (int)ios_nofile_default) {
+                ios_fd_guards[opened].id = read_le64(guard);
+                ios_fd_guards[opened].attrs = (uint32_t)regs[2];
+            }
+            if (trace) fprintf(stderr, "[ios] guarded open %s flags=%#x -> %d\n", path, (unsigned)regs[3], opened);
+            return ios_bsd_result64(regs, flags, opened);
+        }
         case 5: case 216: case 398: case 463: case 464: {
             unsigned at = regs[16] == 463 || regs[16] == 464;
             char path[1024];
@@ -12681,6 +12968,21 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
             regs[0] = ios_metal_call(regs[0], regs[1]);
             *flags &= ~(1u << 29);
             return 0;
+        case IOS_GLES_SYSCALL: /* host OpenGL ES: the guest's gl* functions and EAGLContext */
+            regs[0] = regs[0] >= AL_CALL ? ios_al_call(regs[0], regs[1]) : ios_gles_call(regs[0], regs[1]);
+            *flags &= ~(1u << 29);
+            return 0;
+        case 191: case 192: { /* pathconf, fpathconf: the limits of Darwin's file systems (APFS/HFS+) */
+            static const int64_t limits[] = {0, 32767, 1024, 1024, 255, 1024, 512, 200112, 200112, 0xff};
+            int64_t name = (int64_t)regs[1];
+            if (regs[16] == 191) {
+                char path[1024];
+                int error = ios_path64(regs[0], path);
+                if (error) return ios_bsd_result64(regs, flags, error);
+            }
+            return ios_bsd_result64(regs, flags, name > 0 && name < (int64_t)(sizeof limits / sizeof *limits) ?
+                                    limits[name] : -22 /* EINVAL */);
+        }
         case 15: { /* chmod */
             char path[1024];
             int error = ios_path64(regs[0], path);
@@ -13107,6 +13409,56 @@ static int ios_svc64(unsigned immediate, uint64_t *regs, uint32_t *flags, uint64
             if (getenv("LUNARIA_TRACE_SVC"))
                 fprintf(stderr, "[ios] %s: message id=%u to an unserved service %#x dropped\n",
                         ios_proc_comm, read_le32(m+20), read_le32(m+8));
+            /* The dropped message is destroyed as the kernel would destroy it: a receive right it
+             * carried dies with it, so whoever holds send rights for that port (an XPC connection's
+             * own end, say) sees a dead name and fails its calls instead of waiting forever. */
+            const uint8_t *full = (read_le32(m) & 0x80000000) && regs[2] >= 28 ?
+                arm_exec_a64_image_pointer(regs[0], regs[2], 1) : NULL;
+            if (full) {
+                uint32_t count = read_le32(full+24);
+                size_t off = 28;
+                for (uint32_t i = 0; i < count && off+12 <= regs[2]; i++) {
+                    const uint8_t *d = full+off;
+                    off += d[11] == 1 || d[11] == 3 ? 16 : 12;
+                    uint32_t name = read_le32(d);
+                    if (d[11] || d[10] != 16 || !ios_port_is(name, IOS_RECEIVE)) continue;
+                    struct ios_port *port = &ios_ports[(name>>8)-1];
+                    port->kind = port->send_refs ? IOS_DEAD_NAME : IOS_PORT_UNUSED;
+                    ios_wake_receivers(name);
+                    if (port->kind == IOS_DEAD_NAME) ios_notify_dead_name(name);
+                    if (getenv("LUNARIA_TRACE_SVC"))
+                        fprintf(stderr, "[ios] %s: receive right %#x dropped with it\n", ios_proc_comm, name);
+                }
+            }
+            regs[0] = 0;
+            return 0;
+        }
+    }
+    if (immediate == 128 && (int64_t)regs[16] == -31 && (regs[1] & 1) && regs[2] >= 24) {
+        const uint8_t *m = arm_exec_a64_image_pointer(regs[0], 24, 1);
+        uint32_t dest = m ? read_le32(m+8) : 0;
+        if (m && (dest>>8) && (dest>>8) <= ios_port_count &&
+            (ios_ports[(dest>>8)-1].kind == IOS_DEAD_NAME || ios_ports[(dest>>8)-1].kind == IOS_PORT_UNUSED)) {
+            regs[0] = 0x10000003; /* MACH_SEND_INVALID_DEST */
+            return 0;
+        }
+    }
+    /* A kernel routine on the host, task or thread port that is not kept here: the kernel answers
+     * MIG_BAD_ID, as for a routine it does not have, which MIG clients take as a failed call. */
+    if (immediate == 128 && (int64_t)regs[16] == -31 && (regs[1] & 3) == 3 && regs[2] >= 24) {
+        const uint8_t *m = arm_exec_a64_image_pointer(regs[0], 24, 1);
+        uint32_t dest = m ? read_le32(m+8) : 0, reply_port = m ? read_le32(m+12) : 0;
+        if (m && reply_port && (read_le32(m) & 0x1f00) == 0x1500 &&
+            (ios_port_is(dest, IOS_HOST) || ios_port_is(dest, IOS_TASK) || ios_port_is(dest, IOS_THREAD) ||
+             /* mach_voucher_attr_command and the voucher's other routines: a pasteboard or persona
+              * attribute command the kernel's attribute managers would answer. */
+             ios_port_is(dest, IOS_DATA_VOUCHER) || ios_port_is(dest, IOS_DEFAULT_BANK_VOUCHER))) {
+            uint32_t id = read_le32(m+20);
+            uint32_t reply[] = {18u<<8,36,0,reply_port,0,id+100,0,1,(uint32_t)-303,0,8};
+            if (regs[3] < sizeof reply) { regs[0] = 0x10004004; return 0; }
+            void *out = arm_exec_a64_image_pointer(regs[0], sizeof reply, 2);
+            if (!out) { regs[0] = 0x10004008; return 0; }
+            memcpy(out, reply, sizeof reply);
             regs[0] = 0;
             return 0;
         }

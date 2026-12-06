@@ -6,6 +6,10 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+#ifdef __linux__
+#include <sys/prctl.h>
+#include <signal.h>
+#endif
 #include <stdio.h>
 #include <stdint.h>
 #include <stdatomic.h>
@@ -2988,6 +2992,12 @@ main(int argc, const char *argv[])
   if ((argc == 3 || (argc == 4 && !strcmp(argv[3], "--mach-socket"))) &&
       !strcmp(argv[1], "--ios-xpc-service")) {
     extern int luna_ios_launch_service(const char *, int);
+#ifdef __linux__
+    /* A daemon serves the process that started it (as launchd's jobs end with the device): it goes
+     * when that process does, rather than run on after the game has been closed. */
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    if (getppid() == 1) return EXIT_FAILURE;
+#endif
     return luna_ios_launch_service(argv[2], argc == 4);
   }
 #endif
