@@ -691,6 +691,13 @@ static void direct_region_release(void *handle)
   arm_exec_release_guest_direct_buffer((uint32_t)(uintptr_t)handle);
 }
 
+/* Whether Java code may write to the buffer. */
+static bool dvm_buffer_read_only(struct dvm *vm, dvm_ref r)
+{
+  union dvm_value readonly = {0};
+  return (dvm_get_field)(vm, r, "readOnly", "Z", &readonly) && readonly.i != 0;
+}
+
 /* The guest-backed handle for this buffer, allocated once and remembered on
  * the object, with the VM's bytes copied into it. */
 static uint32_t dvm_direct_buffer_to_host(struct dvm *vm, JNIEnv *env, dvm_ref r)
@@ -747,6 +754,23 @@ static uint32_t dvm_direct_buffer_to_host(struct dvm *vm, JNIEnv *env, dvm_ref r
     array->data = dst;
     array->data_owner = (void *)(uintptr_t)handle;
     array->data_destroy = direct_region_release;
+  } else if (array && array->data == src && array->data_destroy &&
+             array->data_destroy != direct_region_release && dvm_buffer_read_only(vm, r) &&
+             (*env)->NewGlobalRef(env, (jobject)(uintptr_t)handle)) {
+    /* A read-only buffer whose bytes belong to something else: a file
+     * mapping from FileChannel.map(), which is how libGDX hands FreeType its
+     * fonts.  Native code may keep the address it was given for as long as
+     * the buffer lives (FT_New_Memory_Face reads glyphs from it later), so a
+     * copy made for one call is not enough.  Once the call's references were
+     * gone the region was handed out again, and FreeType read whatever was
+     * put there.  The bytes cannot change, so the guest region takes over
+     * from the old storage here as well. */
+    void (*old_destroy)(void *) = array->data_destroy;
+    void *old_owner = array->data_owner;
+    array->data = dst;
+    array->data_owner = (void *)(uintptr_t)handle;
+    array->data_destroy = direct_region_release;
+    old_destroy(old_owner);
   }
   return handle;
 }
