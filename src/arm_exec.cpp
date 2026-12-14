@@ -20277,8 +20277,10 @@ static void poll_glfw_events() {
   if (on_glfw_thread()) glfwPollEvents();
 }
 
+static void apply_fullscreen_toggle(void);
 extern "C" void arm_exec_pause_poll(void) {
   if (on_glfw_thread()) {
+    apply_fullscreen_toggle();
     poll_glfw_events();
     luna_os_touch_pump();
     luna_menu_tick();
@@ -72477,6 +72479,25 @@ extern "C" void arm_exec_request_screenshot(const char *path) {
   }
   g_menu_shot.store(true);
 }
+static void apply_fullscreen_toggle(void) {
+  if (g_glfw && g_fullscreen_toggle.exchange(false)) {
+    GLFWmonitor *mon = glfwGetWindowMonitor(g_glfw);
+    if (mon) {
+      glfwSetWindowMonitor(g_glfw, nullptr, g_windowed_rect[0], g_windowed_rect[1],
+                           g_windowed_rect[2], g_windowed_rect[3], GLFW_DONT_CARE);
+      g_fullscreen.store(false);
+    } else if ((mon = glfwGetPrimaryMonitor()) != nullptr) {
+      glfwGetWindowPos(g_glfw, &g_windowed_rect[0], &g_windowed_rect[1]);
+      glfwGetWindowSize(g_glfw, &g_windowed_rect[2], &g_windowed_rect[3]);
+      const GLFWvidmode *mode = glfwGetVideoMode(mon);
+      if (mode) {
+        glfwSetWindowMonitor(g_glfw, mon, 0, 0, mode->width, mode->height, mode->refreshRate);
+        g_fullscreen.store(true);
+      }
+    }
+  }
+}
+
 extern "C" void arm_exec_toggle_fullscreen(void) {
   g_fullscreen_toggle.store(true);
 }
@@ -72515,22 +72536,7 @@ extern "C" void arm_exec_glfw_poll(void) {
   if (luna_ime_active() || luna_overlay_guest_keys_captured() || luna_overlay_menu_showing())
     keymap_release();
   clipboard_flush_pending();
-  if (g_glfw && g_fullscreen_toggle.exchange(false)) {
-    GLFWmonitor *mon = glfwGetWindowMonitor(g_glfw);
-    if (mon) {
-      glfwSetWindowMonitor(g_glfw, nullptr, g_windowed_rect[0], g_windowed_rect[1],
-                           g_windowed_rect[2], g_windowed_rect[3], GLFW_DONT_CARE);
-      g_fullscreen.store(false);
-    } else if ((mon = glfwGetPrimaryMonitor()) != nullptr) {
-      glfwGetWindowPos(g_glfw, &g_windowed_rect[0], &g_windowed_rect[1]);
-      glfwGetWindowSize(g_glfw, &g_windowed_rect[2], &g_windowed_rect[3]);
-      const GLFWvidmode *mode = glfwGetVideoMode(mon);
-      if (mode) {
-        glfwSetWindowMonitor(g_glfw, mon, 0, 0, mode->width, mode->height, mode->refreshRate);
-        g_fullscreen.store(true);
-      }
-    }
-  }
+  apply_fullscreen_toggle();
   luna_menu_tick();
   gamepad_poll();
   keymap_tick();

@@ -6195,6 +6195,45 @@ done:
     return result;
 }
 
+/* The cache is keyed by bundle identifier, so two IPAs of one app (4.0.90 and 4.1.2, say) share it.
+ * The marker holds a fingerprint of the IPA it was unpacked from: the entry count and a hash of the
+ * bundle's Info.plist. When it differs, the old Payload is replaced; data/ (saves) is kept. */
+static unsigned long long ios_unpack_stamp(struct zip *archive)
+{
+    unsigned long long h = 1469598103934665603ull;
+    size_t count = 0;
+    for (size_t i = 0; ; i++) {
+        const char *name = luna_archive_name(archive, i);
+        if (!name) break;
+        count++;
+        const char *app = strncmp(name, "Payload/", 8) ? NULL : strchr(name + 8, '/');
+        if (!app || strcmp(app, "/Info.plist")) continue;
+        size_t size;
+        unsigned char *data = luna_archive_read(archive, name, &size);
+        if (!data) continue;
+        for (size_t k = 0; k < size; k++) { h ^= data[k]; h *= 1099511628211ull; }
+        free(data);
+    }
+    return h ^ count;
+}
+static void ios_remove_tree(const char *path)
+{
+    DIR *dir = opendir(path);
+    if (dir) {
+        struct dirent *e;
+        char sub[2048];
+        while ((e = readdir(dir))) {
+            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+            if (snprintf(sub, sizeof sub, "%s/%s", path, e->d_name) >= (int)sizeof sub) continue;
+            struct stat st;
+            if (!lstat(sub, &st) && S_ISDIR(st.st_mode)) ios_remove_tree(sub);
+            else unlink(sub);
+        }
+        closedir(dir);
+    }
+    rmdir(path);
+}
+
 static int ios_host_unpack(struct zip *archive, const char *identifier)
 {
     const char *home = getenv("HOME");
@@ -6215,6 +6254,20 @@ static int ios_host_unpack(struct zip *archive, const char *identifier)
             if (mkdir(base, 0755) && errno != EEXIST) return -1;
             *p = c;
             if (!c) break;
+        }
+    }
+    char stamp[32], seen[32] = "";
+    snprintf(stamp, sizeof stamp, "%016llx", ios_unpack_stamp(archive));
+    FILE *old_marker = fopen(marker, "rb");
+    if (old_marker) {
+        size_t got = fread(seen, 1, sizeof seen - 1, old_marker);
+        seen[got] = 0;
+        fclose(old_marker);
+        if (strcmp(seen, stamp)) {               /* another build of the same app: unpack it afresh */
+            fprintf(stderr, "[ios] cached bundle %s is from another IPA; unpacking again\n", identifier);
+            unlink(marker);
+            snprintf(path, sizeof path, "%s/Payload", base);
+            ios_remove_tree(path);
         }
     }
     if (access(marker, F_OK)) {
@@ -6243,6 +6296,7 @@ static int ios_host_unpack(struct zip *archive, const char *identifier)
         }
         FILE *m = fopen(marker, "wb");
         if (!m) return -1;
+        fputs(stamp, m);
         fclose(m);
     }
     char data[1100];

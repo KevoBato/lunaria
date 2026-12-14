@@ -842,6 +842,29 @@ static const char *bundle_app_name(void)
     }
     return name;
 }
+/* LUNARIA_WIDTH/HEIGHT name a surface of one shape for every game (a launcher passes the TV's 1920x1080).
+ * An iOS game lays itself out for the screen it is given, so a portrait-only game on that surface comes
+ * up squashed sideways. When the game's orientation and the size disagree, keep the long side's length
+ * and give the game a 9:16 (or 16:9) surface, scaled into the window with bars at the sides. */
+static void fit_screen_to_orientation(void)
+{
+    const char *ew = getenv("LUNARIA_WIDTH"), *eh = getenv("LUNARIA_HEIGHT");
+    long w = ew ? strtol(ew, NULL, 10) : 0, h = eh ? strtol(eh, NULL, 10) : 0;
+    if (w < 64 || h < 64) return;
+    int portrait = interface_orientation <= 2;
+    if (portrait == (h >= w)) return;
+    long side = portrait ? h : w;                       /* the screen's short side becomes the game's long side */
+    long other = ((side * 9 / 16) + 1) & ~1L;
+    char nw[16], nh[16];
+    snprintf(nw, sizeof nw, "%ld", portrait ? other : side);
+    snprintf(nh, sizeof nh, "%ld", portrait ? side : other);
+    fprintf(stderr, "[ios] %s game on a %ldx%ld screen: surface %sx%s, scaled into the window\n",
+            portrait ? "portrait" : "landscape", w, h, nw, nh);
+    setenv("LUNARIA_WIDTH", nw, 1);
+    setenv("LUNARIA_HEIGHT", nh, 1);
+    setenv("LUNARIA_RESIZE_MODE", "scale", 0);
+}
+
 static char app_dir_name[256];
 static plist_t bundle_manifest;
 void ios_uikit_set_bundle(const char *name, plist_t manifest)
@@ -862,6 +885,7 @@ void ios_uikit_set_bundle(const char *name, plist_t manifest)
     char rotation[8];
     snprintf(rotation, sizeof rotation, "%d", host_orientation());
     setenv("ANDROID_SCREEN_ORIENTATION", rotation, 1);
+    fit_screen_to_orientation();
 }
 
 extern plist_t ns_property_list(ios_va);
