@@ -1936,6 +1936,26 @@ pump_run_frame(void (*run_threads)(void))
   }
 }
 
+/* Leaving the game (the exit combo, a closed window) is the player sending it
+ * away, and an Android game saves in onPause: Shattered Pixel Dungeon and the
+ * rest of libGDX write their progress there.  Run onPause and give the game's
+ * threads and renderer a second to finish it, or the run since the last floor
+ * is lost.  LUNARIA_EXIT_PAUSE_FRAMES=0 skips it. */
+static void
+dex_pause_before_exit(void (*run_threads)(void))
+{
+  struct dvm *vm = dvm_jni_vm();
+  const char *e = getenv("LUNARIA_EXIT_PAUSE_FRAMES");
+  const int frames = (e && *e) ? atoi(e) : 60;
+  if (!vm || frames <= 0 || arm_exec_guest_abort_count()) return;
+  fprintf(stderr, "[loader] exit: pausing the activity so it can save\n");
+  dvm_activity_pause(vm);
+  for (int i = 0; i < frames; ++i) {
+    if (process_exit_status(NULL) || arm_exec_guest_abort_count()) return;
+    pump_run_frame(run_threads);
+  }
+}
+
 /* Calls one no-argument (or single-null-argument) lifecycle method through the
  * ordinary JNI entry points, which route into the bytecode VM whenever the dex
  * defines the method.  Returns 0 when there is no such method. */
@@ -2337,6 +2357,7 @@ run_dex_activity(struct jvm *jvm, int is_a64)
       fprintf(stderr, "[loader] dex pump frame %d\n", frame);
     if (arm_exec_glfw_should_close()) {
       fprintf(stderr, "[loader] window closed — stopping dex loop (frame %d)\n", frame);
+      dex_pause_before_exit(run_threads);
       break;
     }
   }
@@ -2991,6 +3012,26 @@ host_abort_report(int sig)
 }
 #endif
 
+#ifndef _WIN32
+void arm_exec_request_quit_from_signal(void);
+/* SIGTERM/SIGINT/SIGHUP to the app: Batocera's Hotkey+Start (lunaria-exit.sh)
+ * and batocera-launch stopping the game both arrive this way.  Leave the way
+ * a closed window does, so the game is paused first and can save; a second
+ * signal, or the SIGKILL the exit script sends after a few seconds, still
+ * ends a game that has hung. */
+static void quit_signal(int sig)
+{
+  static volatile sig_atomic_t asked;
+  if (asked) {
+    signal(sig, SIG_DFL);
+    raise(sig);
+    return;
+  }
+  asked = 1;
+  arm_exec_request_quit_from_signal();
+}
+#endif
+
 #ifdef _WIN32
 static int
 lunaria_main(int argc, const char *argv[])
@@ -3027,6 +3068,20 @@ main(int argc, const char *argv[])
   dump_action.sa_flags=SA_RESTART;
   sigemptyset(&dump_action.sa_mask);
   if(sigaction(SIGUSR1,&dump_action,NULL))perror("SIGUSR1 diagnostic handler");
+  /* Only the app's own process: component processes are stopped with
+   * SIGTERM by their parent and have no window loop to leave. */
+  {
+    const char *main_pid = getenv("LUNARIA_MAIN_PID");
+    if (main_pid && atoi(main_pid) == (int)getpid()) {
+      struct sigaction quit_action;
+      memset(&quit_action, 0, sizeof quit_action);
+      quit_action.sa_handler = quit_signal;
+      sigemptyset(&quit_action.sa_mask);
+      sigaction(SIGTERM, &quit_action, NULL);
+      sigaction(SIGINT, &quit_action, NULL);
+      sigaction(SIGHUP, &quit_action, NULL);
+    }
+  }
 #endif
 
   /* Descriptors 0, 1 and 2 are always open in an Android process: zygote

@@ -72923,6 +72923,13 @@ extern "C" void arm_exec_request_quit(void) {
   g_guest_quit.store(true);
 }
 
+/* The same request from a signal handler: only the lock-free flag, which the
+ * pump loops poll.  A guest paused by the overlay menu stays paused until the
+ * loop notices, which is enough for it to stop. */
+extern "C" void arm_exec_request_quit_from_signal(void) {
+  g_guest_quit.store(true);
+}
+
 
 extern "C" int arm_exec_glfw_should_close(void) {
   if (g_guest_quit.load()) return 1;
