@@ -48082,6 +48082,132 @@ GL_LOCATION(gl_getAttribLocation, glGetAttribLocation)
 GL_LOCATION(gl_getUniformLocation, glGetUniformLocation)
 #undef GL_LOCATION
 
+/* The rest of what libGDX's AndroidGL20 calls.  libGDX draws through the
+ * Java binding rather than the NDK, so a libGDX game asks for all of these on
+ * its first frame; with them missing the stubs answered 0 and its first
+ * shader "failed" to compile (glGetShaderiv left GL_COMPILE_STATUS at 0).
+ *
+ * The Buffer forms take the buffer at its position, like nio_buffer_ptr();
+ * IntBuffer is added here because its storage can be an int[] or a
+ * ByteBuffer's bytes at an offset (asIntBuffer()), which nio_buffer_ptr()
+ * does not know about. */
+static void *gl_nio_ptr(struct dvm *vm, dvm_ref buf)
+{
+  if (!buf) return NULL;
+  struct dvm_class *c = dvm_object_class(vm, buf);
+  if (c && c->desc && !strcmp(c->desc, "Ljava/nio/IntBuffer;")) {
+    uint8_t *data = IntBuffer_data(vm, buf);
+    int32_t pos = sb_field(vm, buf, "pos");
+    return data && pos >= 0 ? data + (size_t)pos * 4u : NULL;
+  }
+  return nio_buffer_ptr(vm, buf);
+}
+
+#define GLX_V(fn, body)                                                       \
+   static bool fn(struct dvm *vm, dvm_ref self, const union dvm_value *args,  \
+                  int nargs, union dvm_value *out)                            \
+   { (void)vm; (void)self; (void)args; (void)nargs; body; RETV(); }
+
+GLX_V(gl_blendFunc,         glBlendFunc((GLenum)ARG(0).i, (GLenum)ARG(1).i))
+GLX_V(gl_blendFuncSeparate, glBlendFuncSeparate((GLenum)ARG(0).i,
+      (GLenum)ARG(1).i, (GLenum)ARG(2).i, (GLenum)ARG(3).i))
+GLX_V(gl_depthMask,         glDepthMask(ARG(0).i != 0))
+GLX_V(gl_generateMipmap,    glGenerateMipmap(gl_target(ARG(0).i)))
+GLX_V(gl_scissor,           glScissor(ARG(0).i, ARG(1).i, ARG(2).i, ARG(3).i))
+GLX_V(gl_texParameterf,     glTexParameterf(gl_target(ARG(0).i),
+      (GLenum)ARG(1).i, ARG(2).f))
+GLX_V(gl_uniform4f,         glUniform4f(ARG(0).i, ARG(1).f, ARG(2).f,
+      ARG(3).f, ARG(4).f))
+/* (mode, count, type, offset): the indices come from the bound
+ * GL_ELEMENT_ARRAY_BUFFER, so the last argument is an offset into it. */
+GLX_V(gl_drawElementsOffset, glDrawElements((GLenum)ARG(0).i, ARG(1).i,
+      (GLenum)ARG(2).i, (const void *)(uintptr_t)(uint32_t)ARG(3).i))
+GLX_V(gl_drawElementsBuffer, glDrawElements((GLenum)ARG(0).i, ARG(1).i,
+      (GLenum)ARG(2).i, gl_nio_ptr(vm, ARG(3).l)))
+GLX_V(gl_vertexAttribPtrBuffer, glVertexAttribPointer((GLuint)ARG(0).i,
+      ARG(1).i, (GLenum)ARG(2).i, ARG(3).i != 0, ARG(4).i,
+      gl_nio_ptr(vm, ARG(5).l)))
+GLX_V(gl_bufferSubData,     glBufferSubData((GLenum)ARG(0).i,
+      (GLintptr)ARG(1).i, (GLsizeiptr)ARG(2).i, gl_nio_ptr(vm, ARG(3).l)))
+GLX_V(gl_compressedTexImage2D, glCompressedTexImage2D(gl_target(ARG(0).i),
+      ARG(1).i, (GLenum)ARG(2).i, ARG(3).i, ARG(4).i, ARG(5).i, ARG(6).i,
+      gl_nio_ptr(vm, ARG(7).l)))
+GLX_V(gl_texSubImage2D,     glTexSubImage2D(gl_target(ARG(0).i), ARG(1).i,
+      ARG(2).i, ARG(3).i, ARG(4).i, ARG(5).i, (GLenum)ARG(6).i,
+      (GLenum)ARG(7).i, gl_nio_ptr(vm, ARG(8).l)))
+#undef GLX_V
+
+/* glGet*v into a buffer at its position. */
+#define GL_GETV_BUF(fn, call, nid, T)                                         \
+   static bool fn(struct dvm *vm, dvm_ref self, const union dvm_value *args,  \
+                  int nargs, union dvm_value *out)                            \
+   {                                                                          \
+      (void)self; (void)nargs;                                                \
+      T *p = gl_nio_ptr(vm, ARG(nid).l);                                      \
+      if (!p) {                                                               \
+         dvm__throw(vm, "java/lang/IllegalArgumentException", "params == null"); \
+         return false;                                                        \
+      }                                                                       \
+      call;                                                                   \
+      RETV();                                                                 \
+   }
+GL_GETV_BUF(gl_getIntegervBuf, glGetIntegerv((GLenum)ARG(0).i, p), 1, GLint)
+GL_GETV_BUF(gl_getFloatvBuf, glGetFloatv((GLenum)ARG(0).i, p), 1, GLfloat)
+GL_GETV_BUF(gl_getProgramivBuf,
+            glGetProgramiv((GLuint)ARG(0).i, (GLenum)ARG(1).i, p), 2, GLint)
+GL_GETV_BUF(gl_getShaderivBuf,
+            glGetShaderiv((GLuint)ARG(0).i, (GLenum)ARG(1).i, p), 2, GLint)
+#undef GL_GETV_BUF
+
+/* (location, count, transpose, float[], offset) */
+static bool gl_uniformMatrix4fv(struct dvm *vm, dvm_ref self,
+                                const union dvm_value *args, int nargs,
+                                union dvm_value *out)
+{
+  (void)self;
+  (void)nargs;
+  int32_t count = ARG(1).i, off = ARG(4).i;
+  dvm_ref arr = ARG(3).l;
+  if (!arr || count < 0 || off < 0 ||
+      (uint64_t)off + (uint64_t)count * 16u > dvm_array_length(vm, arr)) {
+    dvm__throw(vm, "java/lang/IllegalArgumentException",
+               "length - offset < count*16");
+    return false;
+  }
+  const float *v = dvm_array_data(vm, arr);
+  glUniformMatrix4fv(ARG(0).i, count, ARG(2).i != 0, v + off);
+  RETV();
+}
+
+/* (program, index, bufsize, int[] length, off, int[] size, off,
+ *  int[] type, off, byte[] name, off) — what ShaderProgram's
+ * fetchAttributes()/fetchUniforms() use to learn the names. */
+#define GL_GET_ACTIVE(fn, call)                                               \
+   static bool fn(struct dvm *vm, dvm_ref self, const union dvm_value *args,  \
+                  int nargs, union dvm_value *out)                            \
+   {                                                                          \
+      (void)self; (void)nargs;                                                \
+      int32_t bufsize = ARG(2).i, noff = ARG(10).i;                           \
+      int32_t *len = ARG(3).l ? gl_int_slots(vm, ARG(3).l, ARG(4).i, 1) : NULL; \
+      int32_t *size = gl_int_slots(vm, ARG(5).l, ARG(6).i, 1);                \
+      int32_t *type = gl_int_slots(vm, ARG(7).l, ARG(8).i, 1);                \
+      dvm_ref name = ARG(9).l;                                                \
+      if (!size || !type || !name || bufsize < 0 || noff < 0 ||               \
+          (uint64_t)noff + (uint64_t)bufsize > dvm_array_length(vm, name)) {  \
+         dvm__throw(vm, "java/lang/IllegalArgumentException",                 \
+                    "bad array or offset");                                   \
+         return false;                                                        \
+      }                                                                       \
+      GLsizei got = 0;                                                        \
+      call((GLuint)ARG(0).i, (GLuint)ARG(1).i, bufsize, &got, (GLint *)size,  \
+           (GLenum *)type, (GLchar *)dvm_array_data(vm, name) + noff);        \
+      if (len) *len = got;                                                    \
+      RETV();                                                                 \
+   }
+GL_GET_ACTIVE(gl_getActiveAttrib, glGetActiveAttrib)
+GL_GET_ACTIVE(gl_getActiveUniform, glGetActiveUniform)
+#undef GL_GET_ACTIVE
+
 static bool gl_getString(struct dvm *vm, dvm_ref self,
                          const union dvm_value *args, int nargs,
                          union dvm_value *out)
@@ -48200,6 +48326,28 @@ static const struct rt_method rt_gles[] = {
   SM("glUseProgram", "(I)V", gl_useProgram),
   SM("glVertexAttribPointer", "(IIIZII)V", gl_vertexAttribPtr),
   SM("glViewport", "(IIII)V", gl_viewport),
+  SM("glBlendFunc", "(II)V", gl_blendFunc),
+  SM("glBlendFuncSeparate", "(IIII)V", gl_blendFuncSeparate),
+  SM("glBufferSubData", "(IIILjava/nio/Buffer;)V", gl_bufferSubData),
+  SM("glCompressedTexImage2D", "(IIIIIIILjava/nio/Buffer;)V",
+  gl_compressedTexImage2D),
+  SM("glDepthMask", "(Z)V", gl_depthMask),
+  SM("glDrawElements", "(IIII)V", gl_drawElementsOffset),
+  SM("glDrawElements", "(IIILjava/nio/Buffer;)V", gl_drawElementsBuffer),
+  SM("glGenerateMipmap", "(I)V", gl_generateMipmap),
+  SM("glGetActiveAttrib", "(III[II[II[II[BI)V", gl_getActiveAttrib),
+  SM("glGetActiveUniform", "(III[II[II[II[BI)V", gl_getActiveUniform),
+  SM("glGetFloatv", "(ILjava/nio/FloatBuffer;)V", gl_getFloatvBuf),
+  SM("glGetIntegerv", "(ILjava/nio/IntBuffer;)V", gl_getIntegervBuf),
+  SM("glGetProgramiv", "(IILjava/nio/IntBuffer;)V", gl_getProgramivBuf),
+  SM("glGetShaderiv", "(IILjava/nio/IntBuffer;)V", gl_getShaderivBuf),
+  SM("glScissor", "(IIII)V", gl_scissor),
+  SM("glTexParameterf", "(IIF)V", gl_texParameterf),
+  SM("glTexSubImage2D", "(IIIIIIIILjava/nio/Buffer;)V", gl_texSubImage2D),
+  SM("glUniform4f", "(IFFFF)V", gl_uniform4f),
+  SM("glUniformMatrix4fv", "(IIZ[FI)V", gl_uniformMatrix4fv),
+  SM("glVertexAttribPointer", "(IIIZILjava/nio/Buffer;)V",
+  gl_vertexAttribPtrBuffer),
   M_END,
 };
 
@@ -53678,6 +53826,78 @@ static const struct rt_method rt_audio_attributes[] = {
   M("isContentSpatialized", "()Z", aattr_is_content_spatialized),
   M("getSpatializationBehavior", "()I", aattr_get_spatialization_behavior),
   M("getVolumeControlStream", "()I", ret_zero),
+  M_END,
+};
+
+/* android.media.SoundPool and its Builder.
+ *
+ * libGDX (and so every game built on it) creates a SoundPool in its
+ * Activity's onCreate().  With the class absent, SoundPool.Builder's first
+ * setter resolved to a null reference, the next link in the chain threw
+ * NullPointerException, and the game never got past its launcher.
+ *
+ * Sound effects are accepted but not played yet: load() hands out sample ids
+ * and play() stream ids, so the game's own bookkeeping holds, and everything
+ * else is a no-op.  Music goes through MediaPlayer, which is unaffected. */
+static const struct rt_field rt_sound_pool_fields[] = {
+  { "nextId", "I" }, F_END,
+};
+
+static bool sound_pool_next_id(struct dvm *vm, dvm_ref self,
+                               const union dvm_value *args, int nargs,
+                               union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  union dvm_value v = { 0 };
+  (void)(dvm_get_field)(vm, self, "nextId", "I", &v);
+  v.i = v.i > 0 ? v.i + 1 : 1;
+  (void)(dvm_set_field)(vm, self, "nextId", "I", v);
+  RETI(v.i);
+}
+
+static bool sound_pool_build(struct dvm *vm, dvm_ref self,
+                             const union dvm_value *args, int nargs,
+                             union dvm_value *out)
+{
+  (void)self;
+  (void)args;
+  (void)nargs;
+  struct dvm_class *c = dvm__class_by_desc(vm, "Landroid/media/SoundPool;");
+  RETL(c ? dvm_new_object(vm, c) : 0);
+}
+
+static const struct rt_method rt_sound_pool_builder[] = {
+  M("<init>", "()V", nop_void),
+  M("setMaxStreams", "(I)Landroid/media/SoundPool$Builder;", return_self),
+  M("setAudioAttributes",
+  "(Landroid/media/AudioAttributes;)Landroid/media/SoundPool$Builder;",
+  return_self),
+  M("build", "()Landroid/media/SoundPool;", sound_pool_build),
+  M_END,
+};
+
+static const struct rt_method rt_sound_pool[] = {
+  M("<init>", "(III)V", nop_void),
+  M("load", "(Ljava/lang/String;I)I", sound_pool_next_id),
+  M("load", "(Landroid/content/Context;II)I", sound_pool_next_id),
+  M("load", "(Landroid/content/res/AssetFileDescriptor;I)I",
+  sound_pool_next_id),
+  M("load", "(Ljava/io/FileDescriptor;JJI)I", sound_pool_next_id),
+  M("unload", "(I)Z", ret_true),
+  M("play", "(IFFIIF)I", sound_pool_next_id),
+  M("pause", "(I)V", nop_void),
+  M("resume", "(I)V", nop_void),
+  M("stop", "(I)V", nop_void),
+  M("autoPause", "()V", nop_void),
+  M("autoResume", "()V", nop_void),
+  M("setVolume", "(IFF)V", nop_void),
+  M("setRate", "(IF)V", nop_void),
+  M("setLoop", "(II)V", nop_void),
+  M("setPriority", "(II)V", nop_void),
+  M("setOnLoadCompleteListener",
+  "(Landroid/media/SoundPool$OnLoadCompleteListener;)V", nop_void),
+  M("release", "()V", nop_void),
   M_END,
 };
 
@@ -102364,6 +102584,12 @@ static const struct rt_class rt_classes[] = {
   { "Landroid/media/AudioTrack$Builder;", "Ljava/lang/Object;", rt_audio_track_builder, rt_audio_track_builder_fields, NULL },
   { "Landroid/media/AudioFocusRequest;", "Ljava/lang/Object;",
     rt_audio_focus_request, rt_audio_focus_request_fields, NULL
+  },
+  { "Landroid/media/SoundPool;", "Ljava/lang/Object;",
+    rt_sound_pool, rt_sound_pool_fields, NULL
+  },
+  { "Landroid/media/SoundPool$Builder;", "Ljava/lang/Object;",
+    rt_sound_pool_builder, NULL, NULL
   },
   { "Landroid/media/AudioFocusRequest$Builder;", "Ljava/lang/Object;",
     rt_audio_focus_request_builder, rt_audio_focus_request_fields, NULL
