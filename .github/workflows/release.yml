@@ -24,8 +24,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: x86_64,  runner: ubuntu-22.04 }
-          - { arch: aarch64, runner: ubuntu-22.04-arm }
+          - { arch: x86_64,  runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
     runs-on: ${{ matrix.runner }}
     env:
       LB_ICU: "0"
@@ -35,8 +35,10 @@ jobs:
           submodules: recursive
           fetch-depth: 0   # `git describe` for the version string
 
-      # Build on the oldest supported distribution: the bundle uses the host's
-      # C library, so a newer build host would not start on older machines.
+      # Build on the oldest distribution that still builds it: the bundle uses
+      # the host's C library, so a newer build host would not start on older
+      # machines. 22.04's libplist is too old for the iOS code, so 24.04
+      # (glibc 2.39; Batocera 43 has 2.40).
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -45,6 +47,9 @@ jobs:
             libasound2-dev libbsd-dev libunwind-dev zlib1g-dev libboost-dev libvulkan-dev \
             libplist-dev libglib2.0-dev \
             libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev
+          # The iOS guest libraries link with lld's Mach-O flavour, which
+          # Ubuntu installs only under the LLVM directory.
+          sudo ln -sf "$(ls /usr/lib/llvm-*/bin/ld64.lld | sort -V | tail -n1)" /usr/local/bin/ld64.lld
 
       - name: Build dynarmic
         run: make dynarmic-build
