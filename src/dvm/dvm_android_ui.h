@@ -12126,6 +12126,9 @@ static bool window_dispatch_key_callback(struct dvm *vm,dvm_ref self,const union
     flags.i|=FLAG_TRACKING;
     (void)(dvm_set_field)(vm,event,"flags","I",flags);
   }
+  bool listened=false;
+  if(!input_listener_offer(vm,self,true,event,code.i,&listened)) return false;
+  if(listened) RETI(1);
   union dvm_value key[2]= {{.i=code.i},{.l=event}};
   if(!am_vcall(vm,self,action.i ? "onKeyUp" : "onKeyDown","(ILandroid/view/KeyEvent;)Z",key,2,out)) return false;
   if(action.i==0 && out->i) {

@@ -66232,6 +66232,22 @@ static bool view_set_input_listener(struct dvm *vm,dvm_ref self,
                       touch ? "Landroid/view/View$OnTouchListener;" : "Landroid/view/View$OnFocusChangeListener;",ARG(0));
   RETV();
 }
+/* The listeners input_listener_offer() hands key and joystick events to. */
+static bool view_set_key_listener(struct dvm *vm,dvm_ref self,
+                                  const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  (void)nargs;
+  (void)(dvm_set_field)(vm,self,"keyListener","Landroid/view/View$OnKeyListener;",ARG(0));
+  RETV();
+}
+static bool view_set_generic_motion_listener(struct dvm *vm,dvm_ref self,
+    const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  (void)nargs;
+  (void)(dvm_set_field)(vm,self,"genericMotionListener",
+                      "Landroid/view/View$OnGenericMotionListener;",ARG(0));
+  RETV();
+}
 static bool view_has_click_listeners(struct dvm *vm, dvm_ref self,
                                      const union dvm_value *args, int nargs,
                                      union dvm_value *out)
@@ -67703,6 +67719,8 @@ static const struct rt_field rt_view_fields[] = {
   { "bgTintList", "Landroid/content/res/ColorStateList;" }, { "bgTintMode", "Landroid/graphics/PorterDuff$Mode;" },
   { "longClickListener", "Landroid/view/View$OnLongClickListener;" }, { "longClickable", "Z" }, { "layerType", "I" },
   { "touchListener", "Landroid/view/View$OnTouchListener;" },
+  { "keyListener", "Landroid/view/View$OnKeyListener;" },
+  { "genericMotionListener", "Landroid/view/View$OnGenericMotionListener;" },
   { "id", "I" }, { "focusable", "Z" }, { "visibility", "I" },
   { "fitsSystemWindows", "Z" },
   { "paddingLeft", "I" }, { "paddingTop", "I" },
@@ -69518,6 +69536,8 @@ static bool view_hardware_accelerated(struct dvm *vm,dvm_ref self,
 /* dispatchGenericMotionEvent(): a joystick event goes to the receiver's own
  * onGenericMotionEvent(), which a game's Activity or view overrides.  Like
  * this runtime's key dispatch, it does not walk the view tree first. */
+static bool input_listener_offer(struct dvm *vm, dvm_ref self, bool key,
+                                 dvm_ref event, int32_t keycode, bool *handled);
 static bool generic_motion_dispatch(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)nargs;
@@ -69525,6 +69545,9 @@ static bool generic_motion_dispatch(struct dvm *vm,dvm_ref self,const union dvm_
     dvm__throw(vm,"java/lang/NullPointerException","event");
     return false;
   }
+  bool handled=false;
+  if (!input_listener_offer(vm,self,false,ARG(0).l,0,&handled)) return false;
+  if (handled) RETI(1);
   union dvm_value arg = { .l = ARG(0).l };
   return am_vcall(vm,self,"onGenericMotionEvent","(Landroid/view/MotionEvent;)Z",&arg,1,out);
 }
@@ -69622,7 +69645,9 @@ static const struct rt_method rt_view[] = {
   M("jumpDrawablesToCurrentState", "()V", nop_void),
   M("setLayerType", "(ILandroid/graphics/Paint;)V", nop_void),
   M("setLongClickable", "(Z)V", nop_void),
-  M("setOnKeyListener", "(Landroid/view/View$OnKeyListener;)V", nop_void),
+  M("setOnKeyListener", "(Landroid/view/View$OnKeyListener;)V", view_set_key_listener),
+  M("setOnGenericMotionListener", "(Landroid/view/View$OnGenericMotionListener;)V",
+  view_set_generic_motion_listener),
   M("awakenScrollBars", "()Z", ret_false),
   M("setEnabled", "(Z)V", view_set_enabled),
   M("isEnabled", "()Z", view_is_enabled),
@@ -73896,6 +73921,64 @@ static bool ui_capture_draws_children(struct dvm *vm,dvm_ref view)
 }
 
 #include "dvm_android_ui.h"
+
+/* Android offers a key or joystick event to the view tree before the
+ * Activity's own onKeyDown() or onGenericMotionEvent(): the focused view's
+ * OnKeyListener or OnGenericMotionListener sees it first.  libGDX takes every
+ * key and controller event that way (AndroidInput, gdx-controllers), so with
+ * the setters as no-ops a libGDX game never heard from the keyboard or pad.
+ * This runtime keeps no focus chain: the first view holding such a listener,
+ * depth first from the decor view (or from the view itself), stands in for
+ * the focused one. */
+#define INPUT_LISTENER_KIDS 64
+static dvm_ref input_listener_view(struct dvm *vm, dvm_ref view,
+                                   const char *field, const char *type,
+                                   int depth)
+{
+  if (!view || depth > 32 || ui_gone(vm, view)) return 0;
+  if (ui_obj(vm, view, field, type)) return view;
+  dvm_ref kids[INPUT_LISTENER_KIDS];
+  const uint32_t n = ui_children(vm, view, kids, INPUT_LISTENER_KIDS);
+  for (uint32_t i = 0; i < n; ++i) {
+    dvm_ref v = input_listener_view(vm, kids[i], field, type, depth + 1);
+    if (v) return v;
+  }
+  return 0;
+}
+
+static bool input_listener_offer(struct dvm *vm, dvm_ref self, bool key,
+                                 dvm_ref event, int32_t keycode, bool *handled)
+{
+  *handled = false;
+  const char *field = key ? "keyListener" : "genericMotionListener";
+  const char *type = key ? "Landroid/view/View$OnKeyListener;"
+                         : "Landroid/view/View$OnGenericMotionListener;";
+  dvm_ref root = self;
+  dvm_ref window = ui_obj(vm, self, "window", "Landroid/view/Window;");
+  if (window) root = ui_obj(vm, window, "decorView", "Landroid/view/View;");
+  dvm_ref view = input_listener_view(vm, root, field, type, 0);
+  dvm_ref listener = view ? ui_obj(vm, view, field, type) : 0;
+  struct dvm_class *c = listener ? dvm_object_class(vm, listener) : NULL;
+  struct dvm_method *m = c ? dvm_find_method(vm, c,
+      key ? "onKey" : "onGenericMotion",
+      key ? "(Landroid/view/View;ILandroid/view/KeyEvent;)Z"
+          : "(Landroid/view/View;Landroid/view/MotionEvent;)Z") : NULL;
+  if (!m) return true;
+  union dvm_value a[3] = { { .l = view } }, out = { 0 };
+  if (key) {
+    a[1].i = keycode;
+    a[2].l = event;
+  } else {
+    a[1].l = event;
+  }
+  if (!dvm_call(vm, m, listener, a, key ? 3 : 2, &out)) return false;
+  *handled = out.i != 0;
+  if (dvm__env("LUNARIA_TRACE_INPUT"))
+    fprintf(stderr, "[input] %s %d -> %s.%s handled=%d\n", key ? "key" : "motion",
+            key ? keycode : 0, c->name ? c->name : "?", key ? "onKey" : "onGenericMotion",
+            (int)*handled);
+  return true;
+}
 #include "dvm_dom.h"
 #include "dvm_sax.h"
 #include "dvm_http_message.h"
@@ -75939,10 +76022,12 @@ bool dvm_ui_dispatch_key(struct dvm *vm, int action, int keycode, int meta, int 
  * through dispatchGenericMotionEvent().  On Android a Java view also gets
  * the DPAD_* keys the framework makes from the hat; the producer sends those
  * as keys already. */
+static void input_announce_pad(struct dvm *vm);
 bool dvm_ui_dispatch_pad(struct dvm *vm, const struct luna_pad_event *pad)
 {
   if (!vm || !pad) return false;
   dvm_gil_acquire(vm);
+  input_announce_pad(vm);
   dvm_ref window = g_ui_vm == vm ? g_ui_focused_window : 0;
   bool handled = false;
   dvm_ref event = 0;
@@ -80022,19 +80107,72 @@ static bool input_getInputDeviceIds(struct dvm *vm, dvm_ref self,
   return input_device_ids(vm, self, args, nargs, out);
 }
 
+/* InputDeviceListeners.  The controller is usually found after the game has
+ * listed its devices (the host pad shows up once the window does), so a game
+ * that builds its controller list at startup and then waits for
+ * onInputDeviceAdded() — libGDX's gdx-controllers does — would never see it.
+ * dvm_ui_dispatch_pad() announces the pad to these listeners before its first
+ * event reaches Java, which keeps Android's order: added, then events. */
+#define INPUT_DEVICE_LISTENERS 8
+static dvm_ref g_input_device_listeners[INPUT_DEVICE_LISTENERS];
+static bool g_input_pad_announced;
+
+static bool input_register_device_listener(struct dvm *vm, dvm_ref self,
+    const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)self;
+  (void)nargs;
+  dvm_ref l = ARG(0).l;
+  if (!l) RETV();
+  int free_slot = -1;
+  for (int i = 0; i < INPUT_DEVICE_LISTENERS; ++i) {
+    if (g_input_device_listeners[i] == l) RETV();
+    if (!g_input_device_listeners[i] && free_slot < 0) free_slot = i;
+  }
+  if (free_slot >= 0) {
+    dvm_pin(vm, l);
+    g_input_device_listeners[free_slot] = l;
+  }
+  RETV();
+}
+
+static bool input_unregister_device_listener(struct dvm *vm, dvm_ref self,
+    const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)self;
+  (void)nargs;
+  for (int i = 0; i < INPUT_DEVICE_LISTENERS; ++i)
+    if (ARG(0).l && g_input_device_listeners[i] == ARG(0).l) {
+      g_input_device_listeners[i] = 0;
+      dvm_unpin(vm, ARG(0).l);
+    }
+  RETV();
+}
+
+/* Called with the GIL held. */
+static void input_announce_pad(struct dvm *vm)
+{
+  if (g_input_pad_announced || !luna_gamepad_get(NULL)) return;
+  g_input_pad_announced = true;
+  for (int i = 0; i < INPUT_DEVICE_LISTENERS; ++i) {
+    dvm_ref l = g_input_device_listeners[i];
+    if (!l) continue;
+    union dvm_value id = { .i = LUNA_PAD_DEVICE_ID }, ignored = { 0 };
+    (void)am_vcall(vm, l, "onInputDeviceAdded", "(I)V", &id, 1, &ignored);
+    if (dvm_exception(vm)) ui_report_exception(vm, "onInputDeviceAdded");
+  }
+}
+
 static const struct rt_method rt_input_manager[] = {
   M("getInputDeviceIds", "()[I", input_getInputDeviceIds),
   M("getInputDevice", "(I)Landroid/view/InputDevice;", input_device_get),
-  /* Listeners are accepted but not called: a controller plugged in later is
-     found by the next getInputDeviceIds() / InputDevice.getDevice(), which
-     is how games that check per event already find it. */
   M("registerInputDeviceListener",
   "(Landroid/hardware/input/InputManager$InputDeviceListener;"
   "Landroid/os/Handler;)V",
-  empty_void),
+  input_register_device_listener),
   M("unregisterInputDeviceListener",
   "(Landroid/hardware/input/InputManager$InputDeviceListener;)V",
-  empty_void),
+  input_unregister_device_listener),
   M_END,
 };
 
@@ -88293,7 +88431,23 @@ static bool keyevent_unicode(struct dvm *vm, dvm_ref self, const union dvm_value
   RETI(ch);
 }
 
+/* KeyEvent.isGamepadButton(): KEYCODE_BUTTON_A..KEYCODE_BUTTON_MODE (96-110)
+ * and KEYCODE_BUTTON_1..KEYCODE_BUTTON_16 (188-203), as on Android.  libGDX's
+ * gdx-controllers ignores every key it says false for, so a pad's buttons
+ * never reached a libGDX game. */
+static bool keyevent_is_gamepad_button(struct dvm *vm, dvm_ref self,
+                                       const union dvm_value *args, int nargs,
+                                       union dvm_value *out)
+{
+  (void)vm;
+  (void)self;
+  (void)nargs;
+  const int32_t k = ARG(0).i;
+  RETI((k >= 96 && k <= 110) || (k >= 188 && k <= 203));
+}
+
 static const struct rt_method rt_key_event[] = {
+  SM("isGamepadButton", "(I)Z", keyevent_is_gamepad_button),
   SM("getDeadChar", "(II)I", keyevent_getDeadChar),
   SM("keyCodeToString", "(I)Ljava/lang/String;", keyevent_keyCodeToString),
   SM("keyCodeFromString", "(Ljava/lang/String;)I", keyevent_keyCodeFromString),
