@@ -608,6 +608,8 @@ Coordinates are 0–1 of screen width/height (radius against the shorter side). 
 
 Plug in or pair a controller (Xbox, PlayStation, Switch Pro and others GLFW recognises). The log prints `[input] gamepad: <name> (vendor:product)` when one is found.
 
+Native controller support comes from [rmach89](https://github.com/rmach89)'s [android-tl-project-batocera](https://github.com/rmach89/android-tl-project-batocera).
+
 - **No keymap (the default): the game sees a real Android controller.** It is an `InputDevice` with `SOURCE_GAMEPAD | SOURCE_DPAD | SOURCE_JOYSTICK`, a name and USB vendor/product ids, and motion ranges for every axis. Buttons arrive as `KEYCODE_BUTTON_*` key events. Sticks, triggers and the d-pad arrive as joystick `MotionEvent`s (`AXIS_X/Y`, `AXIS_Z/RZ`, `AXIS_LTRIGGER/RTRIGGER` plus `BRAKE/GAS`, `AXIS_HAT_X/Y`). NativeActivity games (Unreal) read them from their `AInputQueue`. Java Activities (Unity) get `dispatchKeyEvent` and `dispatchGenericMotionEvent`, plus the `DPAD_*` keys Android makes from the hat. Games with built-in controller support use it as they would on a phone.
 - **With a keymap loaded**, the controller drives touches instead: buttons tap touch points, the left stick moves the `stick` joystick with analog strength, and the right stick turns the camera by dragging from the `look` point. Buttons the keymap does not bind still reach the game as controller keys. The bundled Genshin and Cross Worlds maps include controller layouts; choose **Keyboard Controls → Off** in the menu to switch to native controller input.
 - **In Android dialogs**, the d-pad moves focus, **A** chooses and **B** goes back.
