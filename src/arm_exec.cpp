@@ -20373,7 +20373,14 @@ static bool ensure_glfw_window() {
   else {
     int fbw = 0, fbh = 0;
     glfwGetFramebufferSize(g_glfw, &fbw, &fbh);
-    if (fbw > 0 && fbh > 0 && (fbw != g_fb_w || fbh != g_fb_h)) {
+    /* A window manager may hand back another size (Openbox fills the screen). When the
+     * window will scale the display, the guest keeps the size it asked for. */
+    const char *resize_mode = LUNARIA_ENV("LUNARIA_RESIZE_MODE");
+    const bool keep_size = resize_mode && luna_streq(resize_mode, "scale");
+    if (keep_size && fbw > 0 && fbh > 0 && (fbw != g_fb_w || fbh != g_fb_h))
+      fprintf(stderr, "[arm_exec] GLFW framebuffer %dx%d; the display stays %dx%d, scaled into it\n",
+              fbw, fbh, g_fb_w, g_fb_h);
+    else if (fbw > 0 && fbh > 0 && (fbw != g_fb_w || fbh != g_fb_h)) {
       fprintf(stderr, "[arm_exec] GLFW framebuffer %dx%d (requested %dx%d) — syncing FB\n",
               fbw, fbh, g_fb_w, g_fb_h);
       g_fb_w = fbw;

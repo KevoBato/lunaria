@@ -842,24 +842,24 @@ static const char *bundle_app_name(void)
     }
     return name;
 }
-/* LUNARIA_WIDTH/HEIGHT name a surface of one shape for every game (a launcher passes the TV's 1920x1080).
- * An iOS game lays itself out for the screen it is given, so a portrait-only game on that surface comes
- * up squashed sideways. When the game's orientation and the size disagree, keep the long side's length
- * and give the game a 9:16 (or 16:9) surface, scaled into the window with bars at the sides. */
+/* LUNARIA_WIDTH/HEIGHT name a surface of one size for every game (a launcher passes the TV's, 1920x1080 or
+ * 1080x1920 on a turned screen). An iOS game is told its screen is SCREEN_W x SCREEN_H points at
+ * SCREEN_SCALE, and many games turn a touch's points into pixels with that scale, so a drawable of any
+ * other size puts their buttons somewhere other than where the taps land (and a portrait game on a
+ * landscape surface comes up squashed). Give the game the drawable it expects, in its own orientation,
+ * and scale it into the window, with bars where the shapes differ. */
 static void fit_screen_to_orientation(void)
 {
     const char *ew = getenv("LUNARIA_WIDTH"), *eh = getenv("LUNARIA_HEIGHT");
     long w = ew ? strtol(ew, NULL, 10) : 0, h = eh ? strtol(eh, NULL, 10) : 0;
     if (w < 64 || h < 64) return;
-    int portrait = interface_orientation <= 2;
-    if (portrait == (h >= w)) return;
-    long side = portrait ? h : w;                       /* the screen's short side becomes the game's long side */
-    long other = ((side * 9 / 16) + 1) & ~1L;
+    long gw = (long)(SCREEN_W * SCREEN_SCALE), gh = (long)(SCREEN_H * SCREEN_SCALE);
+    if (w == gw && h == gh) return;
     char nw[16], nh[16];
-    snprintf(nw, sizeof nw, "%ld", portrait ? other : side);
-    snprintf(nh, sizeof nh, "%ld", portrait ? side : other);
-    fprintf(stderr, "[ios] %s game on a %ldx%ld screen: surface %sx%s, scaled into the window\n",
-            portrait ? "portrait" : "landscape", w, h, nw, nh);
+    snprintf(nw, sizeof nw, "%ld", gw);
+    snprintf(nh, sizeof nh, "%ld", gh);
+    fprintf(stderr, "[ios] %s game on a %ldx%ld screen: it draws at %sx%s, scaled into the window\n",
+            interface_orientation <= 2 ? "portrait" : "landscape", w, h, nw, nh);
     setenv("LUNARIA_WIDTH", nw, 1);
     setenv("LUNARIA_HEIGHT", nh, 1);
     setenv("LUNARIA_RESIZE_MODE", "scale", 0);
