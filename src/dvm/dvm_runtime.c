@@ -2590,6 +2590,36 @@ static bool sb_delete(struct dvm *vm, dvm_ref self, const union dvm_value *args,
 }
 
 static bool sb_insert(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                      int nargs, union dvm_value *out);
+
+/* insert(int, char) is insert(int, String.valueOf(c)). */
+static bool sb_insert_char(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                           int nargs, union dvm_value *out)
+{
+  uint32_t c = (uint16_t)ARG(1).i;
+  char utf8[4];
+  size_t n;
+  if (c < 0x80) {
+    utf8[0] = (char)c;
+    n = 1;
+  } else if (c < 0x800) {
+    utf8[0] = (char)(0xC0 | (c >> 6));
+    utf8[1] = (char)(0x80 | (c & 0x3F));
+    n = 2;
+  } else {
+    utf8[0] = (char)(0xE0 | (c >> 12));
+    utf8[1] = (char)(0x80 | ((c >> 6) & 0x3F));
+    utf8[2] = (char)(0x80 | (c & 0x3F));
+    n = 3;
+  }
+  utf8[n] = 0;
+  dvm_ref str = dvm_new_string(vm, utf8);
+  if (!str) return false;
+  union dvm_value two[2] = { ARG(0), { .l = str } };
+  return sb_insert(vm, self, two, nargs, out);
+}
+
+static bool sb_insert(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                       int nargs, union dvm_value *out)
 {
   (void)nargs;
@@ -9204,6 +9234,7 @@ static const struct rt_method rt_sb[] = {
   M("replace", "(IILjava/lang/String;)Ljava/lang/StringBuilder;", sb_replace),
   M("insert", "(ILjava/lang/String;)Ljava/lang/StringBuilder;", sb_insert),
   M("insert", "(ILjava/lang/Object;)Ljava/lang/StringBuilder;", sb_insert),
+  M("insert", "(IC)Ljava/lang/StringBuilder;", sb_insert_char),
   M("indexOf", "(Ljava/lang/String;)I", sb_indexOf),
   M("lastIndexOf", "(Ljava/lang/String;)I", sb_lastIndexOf),
   M("lastIndexOf", "(Ljava/lang/String;I)I", sb_lastIndexOf),
@@ -9244,6 +9275,7 @@ static const struct rt_method rt_sbuf[] = {
   M("replace", "(IILjava/lang/String;)Ljava/lang/StringBuffer;", sb_replace),
   M("insert", "(ILjava/lang/String;)Ljava/lang/StringBuffer;", sb_insert),
   M("insert", "(ILjava/lang/Object;)Ljava/lang/StringBuffer;", sb_insert),
+  M("insert", "(IC)Ljava/lang/StringBuffer;", sb_insert_char),
   M("indexOf", "(Ljava/lang/String;)I", sb_indexOf),
   M("lastIndexOf", "(Ljava/lang/String;)I", sb_lastIndexOf),
   M("lastIndexOf", "(Ljava/lang/String;I)I", sb_lastIndexOf),
@@ -15217,6 +15249,18 @@ static bool ch_forDigit(struct dvm *vm, dvm_ref self,
   RETI(d < 10 ? '0' + d : 'a' + d - 10);
 }
 
+/* Character.isSpace(char), deprecated since Java 1.1: space, tab, newline,
+ * form feed and carriage return. */
+static bool ch_isSpace(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                       int nargs, union dvm_value *out)
+{
+  (void)vm;
+  (void)self;
+  (void)nargs;
+  uint16_t c = (uint16_t)ARG(0).i;
+  RETI(c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r');
+}
+
 static const struct rt_method rt_character[] = {
   M("toString", "()Ljava/lang/String;", c_toString),
   SM("toString", "(C)Ljava/lang/String;", c_toString),
@@ -15247,6 +15291,7 @@ static const struct rt_method rt_character[] = {
   SM("isWhitespace", "(C)Z", ch_isWhitespace),
   SM("isWhitespace", "(I)Z", ch_isWhitespace),
   SM("isSpaceChar", "(C)Z", ch_isSpaceChar),
+  SM("isSpace", "(C)Z", ch_isSpace),
   SM("isSpaceChar", "(I)Z", ch_isSpaceChar),
   SM("isISOControl", "(C)Z", ch_isISOControl),
   SM("isISOControl", "(I)Z", ch_isISOControl),
@@ -19948,7 +19993,28 @@ static bool list_sublist(struct dvm *, dvm_ref, const union dvm_value *, int, un
 
 #include "dvm_stream.h"
 
+/* clone() for the list-backed collections (ArrayList, HashSet and their
+ * subclasses).  Object.clone copies the instance fields, but the elements live
+ * in native storage it does not see, so a clone came back empty -- Shattered
+ * Pixel Dungeon builds every level from a clone of its room list and could not
+ * leave the title screen.  The copy gets its own storage with the same
+ * elements, as AbstractCollection's shallow clone does. */
+static bool list_clone(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                       int nargs, union dvm_value *out)
+{
+  union dvm_value copy = { 0 }, ignored = { 0 };
+  if (!o_clone(vm, self, args, nargs, &copy) || !copy.l) return false;
+  dvm_pin(vm, copy.l);
+  bool ok = list_init(vm, copy.l, NULL, 0, &ignored);
+  union dvm_value src = { .l = self };
+  if (ok) ok = list_addAll(vm, copy.l, &src, 1, &ignored);
+  dvm_unpin(vm, copy.l);
+  if (!ok) return false;
+  RETL(copy.l);
+}
+
 static const struct rt_method rt_list_methods[] = {
+  M("clone", "()Ljava/lang/Object;", list_clone),
   M("stream", "()Ljava/util/stream/Stream;", coll_stream),
   M("toString", "()Ljava/lang/String;", list_toString),
   M("subList", "(II)Ljava/util/List;", list_sublist),
@@ -26033,7 +26099,24 @@ static const struct rt_method rt_class_value[] = {
   M_END
 };
 
+/* clone() for HashMap and its subclasses, for the same reason as list_clone:
+ * the entries are in native storage that Object.clone does not copy. */
+static bool map_clone(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                      int nargs, union dvm_value *out)
+{
+  union dvm_value copy = { 0 }, ignored = { 0 };
+  if (!o_clone(vm, self, args, nargs, &copy) || !copy.l) return false;
+  dvm_pin(vm, copy.l);
+  bool ok = map_init(vm, copy.l, NULL, 0, &ignored);
+  union dvm_value src = { .l = self };
+  if (ok) ok = map_putAll(vm, copy.l, &src, 1, &ignored);
+  dvm_unpin(vm, copy.l);
+  if (!ok) return false;
+  RETL(copy.l);
+}
+
 #define RT_MAP_METHODS \
+   M("clone", "()Ljava/lang/Object;", map_clone), \
    M("<init>", "()V", map_init), \
    M("<init>", "(I)V", map_init), \
    M("<init>", "(IF)V", map_init), \
@@ -41866,6 +41949,41 @@ static bool fb_get(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   RETF(v);
 }
 
+/* get(int): absolute read; the position does not move. */
+static bool fb_get_at(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                      int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  struct dvm_object *b = stream_buf(vm, self);
+  int32_t i = ARG(0).i;
+  if (!b || !b->data || i < 0 || ((uint32_t)i + 1u) * 4u > b->length) {
+    dvm__throw(vm, "java/lang/IndexOutOfBoundsException", "index %d", i);
+    return false;
+  }
+  float v;
+  memcpy(&v, (uint8_t *)b->data + (size_t)i * 4u, 4);
+  RETF(v);
+}
+
+/* limit(int): these views report their capacity as the limit, so a new limit
+ * is only checked and the position kept inside it, as the framework does. */
+static bool fb_set_limit(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                         int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  struct dvm_object *b = stream_buf(vm, self);
+  int32_t cap = b ? (int32_t)(b->length / 4u) : 0;
+  int32_t limit = ARG(0).i;
+  if (limit < 0 || limit > cap) {
+    dvm__throw(vm, "java/lang/IllegalArgumentException", "limit %d", limit);
+    return false;
+  }
+  int32_t pos = 0;
+  (void)stream_field(vm, self, "pos", &pos);
+  if (pos > limit) stream_set_field(vm, self, "pos", limit);
+  RETL(self);
+}
+
 static bool fb_rewind(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                       int nargs, union dvm_value *out)
 {
@@ -41879,10 +41997,13 @@ static const struct rt_method rt_floatbuffer[] = {
   M("put", "([F)Ljava/nio/FloatBuffer;", fb_put_array),
   M("put", "(F)Ljava/nio/FloatBuffer;", fb_put_float),
   M("get", "()F", fb_get),
+  M("get", "(I)F", fb_get_at),
   M("position", "()I", fb_position),
   M("position", "(I)Ljava/nio/Buffer;", fb_position),
   M("capacity", "()I", fb_capacity),
   M("limit", "()I", fb_capacity),
+  M("limit", "(I)Ljava/nio/Buffer;", fb_set_limit),
+  M("limit", "(I)Ljava/nio/FloatBuffer;", fb_set_limit),
   M("rewind", "()Ljava/nio/Buffer;", fb_rewind),
   M("clear", "()Ljava/nio/Buffer;", fb_rewind),
   M("flip", "()Ljava/nio/Buffer;", fb_rewind),
