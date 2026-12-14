@@ -77,7 +77,9 @@ static void rect_ret(ios_reg *r, double x, double y, double w, double h)
 static void pair_ret(ios_reg *r, double a, double b)                        /* CGPoint / CGSize */
 {
     if (ios_guest64) { const double d[2] = { a, b }; ios_ret_hfa(d, 2); return; }
-    r[0] = fbits((float)a); r[1] = fbits((float)b);
+    /* A 32-bit guest returns an 8-byte struct in memory: objc_msgSend_stret hands the handler the
+     * result address in r[12], as for rect_ret. */
+    ios_wr32(r[12], fbits((float)a)); ios_wr32(r[12] + 4, fbits((float)b));
 }
 static void cg_ret(ios_reg *r, double v)
 {
@@ -1960,16 +1962,36 @@ static int view_contains(ios_va view, double x, double y)
 }
 static void view_pointInside(ios_reg *r) { r[0] = view_contains(r[0], cg_arg(r, 0, 2), cg_arg(r, 1, 3)); }
 /* The deepest visible, interactive view under a point given in the view's own space. */
+/* A 32-bit guest that overrides -hitTest:withEvent: or -pointInside:withEvent: decides for itself (a GL view
+ * that lets touches through to the view beneath it, say): CGPoint travels in r2/r3 as float bits there.
+ * A 64-bit guest would need the point in d0/d1, which ios_call cannot pass, so it keeps the host test. */
+static ios_va hit_test(ios_va view, double x, double y);
+static int point_inside(ios_va view, double x, double y)
+{
+    if (!ios_guest64) {
+        ios_va sel = ios_objc_sel("pointInside:withEvent:"), imp = ios_objc_imp(view, sel);
+        if (imp) return ios_call(imp, view, sel, fbits((float)x), fbits((float)y), (ios_va[]){ the_event }, 1) & 0xff;
+    }
+    return view_contains(view, x, y);
+}
 static ios_va hit_view(ios_va view, double x, double y)
 {
     struct view_state *s = VS(view);
-    if ((s->flags & 6) || !view_contains(view, x, y)) return 0;
+    if ((s->flags & 6) || !point_inside(view, x, y)) return 0;
     for (ios_va n = s->subviews ? ns_array_count(s->subviews) : 0; n; n--) {
         ios_va sub = ns_array_at(s->subviews, n - 1);
-        ios_va hit = hit_view(sub, x - VS(sub)->x, y - VS(sub)->y);
+        ios_va hit = hit_test(sub, x - VS(sub)->x, y - VS(sub)->y);
         if (hit) return hit;
     }
     return view;
+}
+static ios_va hit_test(ios_va view, double x, double y)
+{
+    if (!ios_guest64) {
+        ios_va sel = ios_objc_sel("hitTest:withEvent:"), imp = ios_objc_imp(view, sel);
+        if (imp) return ios_call(imp, view, sel, fbits((float)x), fbits((float)y), (ios_va[]){ the_event }, 1);
+    }
+    return hit_view(view, x, y);
 }
 static void view_hitTest(ios_reg *r) { r[0] = hit_view(r[0], cg_arg(r, 0, 2), cg_arg(r, 1, 3)); }
 
@@ -2073,7 +2095,7 @@ static void dispatch_pointers(void)
         t->tap_count = tap_count;
         t->timestamp = now_s;
         ios_va sel = ios_objc_sel(name);
-        ios_va view = action == 0 ? hit_view(the_window, px, py) : t->view;
+        ios_va view = action == 0 ? hit_test(the_window, px, py) : t->view;
         t->view = view;
         while (view && !ios_objc_imp(view,sel)) view = VS(view)->superview;
         if (getenv("LUNARIA_TRACE_IOS_TOUCH")) fprintf(stderr,"[touch] %s to %s\n",name,view ? ios_objc_class_name(ios_objc_isa(view)) : "(none)");
