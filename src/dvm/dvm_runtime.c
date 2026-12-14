@@ -3019,6 +3019,18 @@ static bool box_init(struct dvm *vm, dvm_ref self, const union dvm_value *args,
   RETV();
 }
 
+/* new Long(String), as Long.parseLong(String) and then new Long(long). */
+static bool l_parseLong(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                        int nargs, union dvm_value *out);
+static bool long_init_string(struct dvm *vm, dvm_ref self,
+                             const union dvm_value *args, int nargs,
+                             union dvm_value *out)
+{
+  union dvm_value parsed = { 0 };
+  if (!l_parseLong(vm, 0, args, nargs, &parsed)) return false;
+  return box_init(vm, self, &parsed, 1, out);
+}
+
 static union dvm_value box_get(struct dvm *vm, dvm_ref self)
 {
   struct dvm_object *o = dvm__obj(vm, self);
@@ -14841,6 +14853,7 @@ static const struct rt_method rt_long[] = {
   SM("getLong", "(Ljava/lang/String;Ljava/lang/Long;)Ljava/lang/Long;",
   box_getInteger),
   M("<init>", "(J)V", box_init),
+  M("<init>", "(Ljava/lang/String;)V", long_init_string),
   SM("valueOf", "(J)Ljava/lang/Long;", l_valueOf),
   SM("parseLong", "(Ljava/lang/String;)J", l_parseLong),
   SM("parseLong", "(Ljava/lang/String;I)J", l_parseLong),
@@ -80586,6 +80599,18 @@ static bool vibrator_manager_getDefault(struct dvm *vm, dvm_ref self,
   RETL(vc ? dvm_new_object(vm, vc) : 0);
 }
 
+/* No vibration motor behind the Android API: games ask hasVibrator() before
+ * offering a rumble option, and vibrate()/cancel() do nothing. */
+static const struct rt_method rt_vibrator[] = {
+  M("hasVibrator", "()Z", ret_false),
+  M("hasAmplitudeControl", "()Z", ret_false),
+  M("vibrate", "(J)V", empty_void),
+  M("vibrate", "([JI)V", empty_void),
+  M("vibrate", "(Landroid/os/VibrationEffect;)V", empty_void),
+  M("cancel", "()V", empty_void),
+  M_END,
+};
+
 static const struct rt_method rt_vibrator_manager[] = {
   M("getDefaultVibrator", "()Landroid/os/Vibrator;",
   vibrator_manager_getDefault),
@@ -105151,7 +105176,7 @@ static const struct rt_class rt_classes[] = {
   { "Landroid/os/VibratorManager;", "Ljava/lang/Object;",
     rt_vibrator_manager, NULL, NULL
   },
-  { "Landroid/os/Vibrator;", "Ljava/lang/Object;", NULL, NULL, NULL },
+  { "Landroid/os/Vibrator;", "Ljava/lang/Object;", rt_vibrator, NULL, NULL },
   { "Lcom/android/internal/os/PowerProfile;", "Ljava/lang/Object;", rt_power_profile, NULL, NULL },
   { "Landroid/os/BatteryManager;", "Ljava/lang/Object;", rt_battery_manager, NULL, NULL },
   { "Landroid/os/PowerManager;", "Ljava/lang/Object;",
