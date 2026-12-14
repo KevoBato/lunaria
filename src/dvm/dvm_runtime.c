@@ -29213,6 +29213,25 @@ static bool gzip_out_finish(struct dvm *vm, dvm_ref self,
   RETV();
 }
 
+/* close(): finish(), then close the stream underneath, as
+ * DeflaterOutputStream.close() does.  Only finishing left a file open. */
+static bool gzip_out_close(struct dvm *vm, dvm_ref self,
+                           const union dvm_value *args, int nargs,
+                           union dvm_value *out)
+{
+  int32_t finished = 0;
+  (void)stream_field(vm, self, "finished", &finished);
+  if (!finished && !gzip_out_finish(vm, self, args, nargs, out)) return false;
+  union dvm_value target = { 0 };
+  (void)(dvm_get_field)(vm, self, "out", "Ljava/io/OutputStream;", &target);
+  stream_set_field(vm, self, "finished", 2);
+  if (finished == 2 || !target.l || target.l == self) RETV();
+  struct dvm_class *c = dvm_object_class(vm, target.l);
+  struct dvm_method *m = c ? dvm_find_method(vm, c, "close", "()V") : NULL;
+  if (m) return dvm_call(vm, m, target.l, NULL, 0, out);
+  RETV();
+}
+
 static const struct rt_field rt_gzip_out_fields[] = {
   { "out", "Ljava/io/OutputStream;" }, { "buf", "[B" }, { "count", "I" },
   { "pos", "I" }, { "mark", "I" }, { "finished", "I" }, F_END
@@ -29228,7 +29247,7 @@ static const struct rt_method rt_gzip_out[] = {
   M("write", "([BII)V", st_write),
   M("flush", "()V", nop_void),
   M("finish", "()V", gzip_out_finish),
-  M("close", "()V", gzip_out_finish),
+  M("close", "()V", gzip_out_close),
   M_END,
 };
 
@@ -30683,16 +30702,29 @@ static bool writer_append_seq(struct dvm *vm, dvm_ref self,
   RETL(self);
 }
 
+/* flush()/close() of the stream under a writer, through the stream's own
+ * class.  Calling the generic stream handlers directly skipped what a
+ * built-in stream does there: GZIPOutputStream compresses and writes all of
+ * its data in close(), so a BufferedWriter over a GZIPOutputStream over a
+ * file (how Shattered Pixel Dungeon saves) left the file empty. */
+static bool writer_stream_call(struct dvm *vm, dvm_ref stream, const char *name,
+                               union dvm_value *out)
+{
+  struct dvm_class *c = dvm_object_class(vm, stream);
+  struct dvm_method *m = c ? dvm_find_method(vm, c, name, "()V") : NULL;
+  if (m) return dvm_call(vm, m, stream, NULL, 0, out);
+  if (!strcmp(name, "flush")) return st_flush(vm, stream, NULL, 0, out);
+  return st_close(vm, stream, NULL, 0, out);
+}
+
 static bool writer_flush(struct dvm *vm, dvm_ref self,
                          const union dvm_value *args, int nargs,
                          union dvm_value *out)
 {
+  (void)args;
+  (void)nargs;
   dvm_ref stream = writer_stream(vm, self);
-  if (stream) {
-    bool ok = true;
-    if (stream_dex_call(vm, stream, "flush", "()V", NULL, 0, out, &ok)) return ok;
-    return st_flush(vm, stream, args, nargs, out);
-  }
+  if (stream) return writer_stream_call(vm, stream, "flush", out);
   RETV();
 }
 
@@ -30700,12 +30732,10 @@ static bool writer_close(struct dvm *vm, dvm_ref self,
                          const union dvm_value *args, int nargs,
                          union dvm_value *out)
 {
+  (void)args;
+  (void)nargs;
   dvm_ref stream = writer_stream(vm, self);
-  if (stream) {
-    bool ok = true;
-    if (stream_dex_call(vm, stream, "close", "()V", NULL, 0, out, &ok)) return ok;
-    return st_close(vm, stream, args, nargs, out);
-  }
+  if (stream) return writer_stream_call(vm, stream, "close", out);
   RETV();
 }
 
@@ -31101,6 +31131,33 @@ static const struct rt_method rt_json_writer[] = {
 
 /* StringWriter is a Writer whose sink is memory.  The VM's StringBuilder
  * backing already has exactly the required growable UTF-8 storage. */
+/* StringWriter.getBuffer(): a StringBuffer with the text written so far.
+ * The text lives in this object's own builder storage, so the buffer is a
+ * copy taken now rather than the live one; callers read it right away
+ * (toString(), length()).  Without it libGDX-style JSON writers that return
+ * getBuffer().toString() produced null -- Shattered Pixel Dungeon wrote every
+ * save as an empty file and lost it on the next start. */
+static bool string_writer_getBuffer(struct dvm *vm, dvm_ref self,
+                                    const union dvm_value *args, int nargs,
+                                    union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  union dvm_value text = { 0 }, ignored = { 0 };
+  if (!sb_toString(vm, self, NULL, 0, &text)) return false;
+  struct dvm_class *c = dvm__class_by_desc(vm, "Ljava/lang/StringBuffer;");
+  dvm_ref buffer = c ? dvm_new_object(vm, c) : 0;
+  if (!buffer) return false;
+  dvm_pin(vm, buffer);
+  dvm_pin(vm, text.l);
+  bool ok = sb_init(vm, buffer, NULL, 0, &ignored);
+  if (ok && text.l) ok = sb_append_str(vm, buffer, &text, 1, &ignored);
+  dvm_unpin(vm, text.l);
+  dvm_unpin(vm, buffer);
+  if (!ok) return false;
+  RETL(buffer);
+}
+
 static const struct rt_method rt_string_writer[] = {
   M("<init>", "()V", sb_init),
   M("<init>", "(I)V", sb_init),
@@ -31108,6 +31165,7 @@ static const struct rt_method rt_string_writer[] = {
   M("append", "(Ljava/lang/CharSequence;)Ljava/io/Writer;", sb_append_str),
   M("append", "(C)Ljava/io/Writer;", sb_append_char),
   M("toString", "()Ljava/lang/String;", sb_toString),
+  M("getBuffer", "()Ljava/lang/StringBuffer;", string_writer_getBuffer),
   M("flush", "()V", empty_void),
   M("close", "()V", empty_void),
   M_END,
