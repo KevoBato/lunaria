@@ -900,6 +900,19 @@ static void h_vsnprintf_chk(ios_reg *r) /* (dst, len, flag, slen, fmt, ap) */
     struct va a = { NULL, 0, 0, stack_arg(r, 1) };
     sprintf_common(r, r[0], r[1], stack_arg(r, 0), a);
 }
+/* asprintf/vasprintf: format, then hand back a malloc'd guest copy through *out. */
+static void asprintf_common(ios_reg *r, ios_va out, ios_va fmt, struct va a)
+{
+    char buf[4096];
+    int n = guest_format(buf, sizeof buf, gp(fmt), &a);
+    ios_va d = (n >= 0 && n < (int)sizeof buf) ? ios_malloc((ios_va)n + 1) : 0;
+    if (!d) { ios_wrp(out, 0); r[0] = (ios_va)-1; return; }
+    memcpy(gp(d), buf, (size_t)n + 1);
+    ios_wrp(out, d);
+    r[0] = (ios_va)n;
+}
+static void h_asprintf(ios_reg *r) { struct va a = { r, r[13], 2, 0 }; asprintf_common(r, r[0], r[1], a); }
+static void h_vasprintf(ios_reg *r) { struct va a = { NULL, 0, 0, r[2] }; asprintf_common(r, r[0], r[1], a); }
 static void h_printf(ios_reg *r)
 {
     char buf[4096];
@@ -3001,7 +3014,7 @@ static const struct host_symbol table[] = {
     { "___floatundidf", h_floatundidf }, { "___stack_chk_fail", h_stack_chk_fail },
     { "__Unwind_SjLj_Register", h_sjlj_register }, { "__Unwind_SjLj_Unregister", h_sjlj_unregister },
     H(snprintf), H(sprintf), { "___snprintf_chk", h_snprintf_chk }, { "_snprintf_l", h_snprintf_l }, { "___sprintf_chk", h_sprintf_chk },
-    H(vsnprintf), H(vsprintf), { "___vsnprintf_chk", h_vsnprintf_chk }, H(printf), H(puts),
+    H(vsnprintf), H(vsprintf), H(asprintf), H(vasprintf), { "___vsnprintf_chk", h_vsnprintf_chk }, H(printf), H(puts),
     H(memchr), H(memcmp), H(memset_pattern16), H(strncpy), H(strcasecmp), H(strcspn),
     H(strchr), H(strrchr), H(strstr), H(strdup), H(strerror), H(strtod), H(strtol),
     H(strtoll), H(strtoull), H(rand), { "_random", h_rand }, H(srand), { "_srandom", h_srand },

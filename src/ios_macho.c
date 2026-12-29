@@ -4566,18 +4566,27 @@ static int ios_madvise(uint32_t addr, uint32_t length, uint32_t advice)
     return 0;
 }
 
+static int ios_process_path(pid_t pid, char *out, size_t cap);
 static int ios_short_bsdinfo(uint32_t pid_arg, uint64_t length, uint32_t fields[16], int wide)
 {
     uint32_t pid = (uint32_t)getpid();
-    if (pid_arg != pid) return -3;
+    char comm[16] = {0};
+    if (pid_arg != pid) {
+        /* Another process of this device (the app, a daemon): daemons such as assertiond look the app up
+         * by pid before they let it be the foreground app. */
+        char path[PATH_MAX];
+        if ((int32_t)pid_arg <= 0 || ios_process_path((pid_t)pid_arg, path, sizeof path)) return -3;
+        const char *name = strrchr(path, '/');
+        snprintf(comm, sizeof comm, "%s", name ? name+1 : path);
+    } else memcpy(comm, ios_proc_comm, sizeof comm);
     if (length < 64) return -12;
-    fields[0] = fields[2] = pid;
+    fields[0] = fields[2] = pid_arg;
     fields[1] = 1;
     fields[3] = 2;
     fields[8] = wide ? 0x10 : 0; /* SRUN, launchd child */
     fields[9] = fields[11] = fields[13] = ios_uid;
     fields[10] = fields[12] = fields[14] = ios_gid;
-    memcpy(fields+4, ios_proc_comm, sizeof ios_proc_comm);
+    memcpy(fields+4, comm, sizeof comm);
     fields[15] = 0;
     return 64;
 }
@@ -6598,7 +6607,23 @@ static int ios_open_path64(const char *path, int flags)
         errno = saved;
         return fd;
     }
-    return ios_root_open(path, flags);
+    int fd = ios_root_open(path, flags);
+    if (fd >= 0) return fd;
+    /* A folder above the app's bundle or data container (/var/containers/Bundle/Application, say) exists on
+     * a device, and realpath() walks through it: dyld needs that to expand @executable_path. When the system
+     * image has no such folder, the container's own folder stands in for it. */
+    int saved = errno;
+    const char *guest = !strncmp(path, "/private/var/", 13) ? path+8 : path;
+    size_t length = strlen(guest);
+    while (length > 1 && guest[length-1] == '/') length--;
+    for (unsigned i = 0; i < 2; i++) {
+        if (length < 2 || strncmp(mounts[i], guest, length) || mounts[i][length] != '/') continue;
+        char host[PATH_MAX];
+        ios_host_path(mounts[i], host, sizeof host);
+        return open(host, (flags & ~(O_ACCMODE | O_CREAT | O_TRUNC | O_EXCL)) | O_RDONLY | O_DIRECTORY);
+    }
+    errno = saved;
+    return -1;
 }
 
 #ifdef __linux__

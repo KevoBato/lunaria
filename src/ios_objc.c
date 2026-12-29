@@ -989,6 +989,7 @@ static const struct { const char *name; ios_host_fn fn; } functions[] = {
     { "_objc_release", h_release },
     { "_objc_autorelease", h_autorelease },
     { "_objc_retainAutoreleasedReturnValue", h_retain },
+    { "_objc_claimAutoreleasedReturnValue", h_retain },
     { "_objc_autoreleaseReturnValue", h_autorelease },
     { "_objc_autoreleasePoolPush", h_pool_push },
     { "_objc_autoreleasePoolPop", h_pool_pop },
