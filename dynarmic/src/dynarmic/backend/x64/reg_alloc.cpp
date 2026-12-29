@@ -35,7 +35,7 @@ static bool CanExchange(HostLoc a, HostLoc b) {
 }
 
 // Minimum number of bits required to represent a type
-static size_t GetBitWidth(IR::Type type) {
+static u32 GetBitWidth(IR::Type type) {
     switch (type) {
     case IR::Type::A32Reg:
     case IR::Type::A32ExtReg:
@@ -275,10 +275,9 @@ bool Argument::IsInMemory() const {
     return HostLocIsSpill(*reg_alloc.ValueLocation(value.GetInst()));
 }
 
-RegAlloc::RegAlloc(BlockOfCode& code, std::vector<HostLoc> gpr_order, std::vector<HostLoc> xmm_order)
+RegAlloc::RegAlloc(BlockOfCode& code, std::span<const HostLoc> gpr_order, std::span<const HostLoc> xmm_order)
         : gpr_order(gpr_order)
         , xmm_order(xmm_order)
-        , hostloc_info(NonSpillHostLocCount + SpillCount)
         , code(code) {
     static_assert(NonSpillHostLocCount + SpillCount <= 64 * DYNARMIC_REG_LOCATION_WORDS);
 }
@@ -346,7 +345,7 @@ OpArg RegAlloc::UseOpArg(Argument& arg, int bits) {
 void RegAlloc::Use(Argument& arg, HostLoc host_loc) {
     ASSERT(!arg.allocated);
     arg.allocated = true;
-    UseImpl(arg.value, {host_loc});
+    UseImpl(arg.value, {&host_loc, 1});
 }
 
 Xbyak::Reg64 RegAlloc::UseScratchGpr(Argument& arg) {
@@ -364,7 +363,12 @@ Xbyak::Xmm RegAlloc::UseScratchXmm(Argument& arg) {
 void RegAlloc::UseScratch(Argument& arg, HostLoc host_loc) {
     ASSERT(!arg.allocated);
     arg.allocated = true;
-    UseScratchImpl(arg.value, {host_loc});
+    UseScratchImpl(arg.value, {&host_loc, 1});
+}
+
+HostLoc RegAlloc::CurrentLocation(const Argument& arg) const {
+    ASSERT(!arg.IsImmediate());
+    return *ValueLocation(arg.value.GetInst());
 }
 
 void RegAlloc::DefineValue(IR::Inst* inst, const Xbyak::Reg& reg) {
@@ -390,7 +394,7 @@ Xbyak::Reg64 RegAlloc::ScratchGpr() {
 }
 
 Xbyak::Reg64 RegAlloc::ScratchGpr(HostLoc desired_location) {
-    return HostLocToReg64(ScratchImpl({desired_location}));
+    return HostLocToReg64(ScratchImpl({&desired_location, 1}));
 }
 
 Xbyak::Xmm RegAlloc::ScratchXmm() {
@@ -398,10 +402,10 @@ Xbyak::Xmm RegAlloc::ScratchXmm() {
 }
 
 Xbyak::Xmm RegAlloc::ScratchXmm(HostLoc desired_location) {
-    return HostLocToXmm(ScratchImpl({desired_location}));
+    return HostLocToXmm(ScratchImpl({&desired_location, 1}));
 }
 
-HostLoc RegAlloc::UseImpl(IR::Value use_value, const std::vector<HostLoc>& desired_locations,
+HostLoc RegAlloc::UseImpl(IR::Value use_value, std::span<const HostLoc> desired_locations,
                          bool allow_dword_spill) {
     if (use_value.IsImmediate()) {
         return LoadImmediate(use_value, ScratchImpl(desired_locations));
@@ -435,7 +439,7 @@ HostLoc RegAlloc::UseImpl(IR::Value use_value, const std::vector<HostLoc>& desir
     return destination_location;
 }
 
-HostLoc RegAlloc::UseScratchImpl(IR::Value use_value, const std::vector<HostLoc>& desired_locations) {
+HostLoc RegAlloc::UseScratchImpl(IR::Value use_value, std::span<const HostLoc> desired_locations) {
     if (use_value.IsImmediate()) {
         return LoadImmediate(use_value, ScratchImpl(desired_locations));
     }
@@ -475,7 +479,7 @@ HostLoc RegAlloc::UseScratchImpl(IR::Value use_value, const std::vector<HostLoc>
     return destination_location;
 }
 
-HostLoc RegAlloc::ScratchImpl(const std::vector<HostLoc>& desired_locations) {
+HostLoc RegAlloc::ScratchImpl(std::span<const HostLoc> desired_locations) {
     const HostLoc location = SelectARegister(desired_locations);
     MoveOutOfTheWay(location);
     LocInfo(location).WriteLock();
@@ -490,17 +494,6 @@ void RegAlloc::HostCall(IR::Inst* result_def,
     constexpr size_t args_count = 4;
     constexpr std::array<HostLoc, args_count> args_hostloc = {ABI_PARAM1, ABI_PARAM2, ABI_PARAM3, ABI_PARAM4};
     const std::array<std::optional<Argument::copyable_reference>, args_count> args = {arg0, arg1, arg2, arg3};
-
-    static const std::vector<HostLoc> other_caller_save = [args_hostloc]() {
-        std::vector<HostLoc> ret(ABI_ALL_CALLER_SAVE.begin(), ABI_ALL_CALLER_SAVE.end());
-
-        ret.erase(std::find(ret.begin(), ret.end(), ABI_RETURN));
-        for (auto hostloc : args_hostloc) {
-            ret.erase(std::find(ret.begin(), ret.end(), hostloc));
-        }
-
-        return ret;
-    }();
 
     ScratchGpr(ABI_RETURN);
     if (result_def) {
@@ -536,8 +529,10 @@ void RegAlloc::HostCall(IR::Inst* result_def,
         }
     }
 
-    for (HostLoc caller_saved : other_caller_save) {
-        ScratchImpl({caller_saved});
+    for (const HostLoc caller_saved : ABI_ALL_CALLER_SAVE) {
+        if (caller_saved != ABI_RETURN && std::find(args_hostloc.begin(), args_hostloc.end(), caller_saved) == args_hostloc.end()) {
+            ScratchImpl({&caller_saved, 1});
+        }
     }
 }
 
@@ -579,7 +574,7 @@ void RegAlloc::EmitVerboseDebuggingOutput() {
     }
 }
 
-HostLoc RegAlloc::SelectARegister(const std::vector<HostLoc>& desired_locations) const {
+HostLoc RegAlloc::SelectARegister(std::span<const HostLoc> desired_locations) const {
     // The first location, in the caller's order, that is free and holds no
     // value; failing that the first that is free.  The order is the caller's
     // preference (see any_gpr): std::partition used here before does not keep
@@ -655,7 +650,7 @@ HostLoc RegAlloc::LoadImmediate(IR::Value imm, HostLoc host_loc) {
     if (HostLocIsGPR(host_loc)) {
         const Xbyak::Reg64 reg = HostLocToReg64(host_loc);
         const u64 imm_value = imm.GetImmediateAsU64();
-        if (imm_value == 0) {
+        if (imm_value == 0 && !preserve_host_flags) {
             code.xor_(reg.cvt32(), reg.cvt32());
         } else {
             code.mov(reg, imm_value);
@@ -746,13 +741,13 @@ HostLoc RegAlloc::FindFreeSpill() const {
 }
 
 HostLocInfo& RegAlloc::LocInfo(HostLoc loc) {
-    ASSERT(loc != HostLoc::RSP && loc != HostLoc::R15);
+    DEBUG_ASSERT(loc != HostLoc::RSP && loc != HostLoc::R15);
     dynarmic_reg_location_touch(&locations, static_cast<unsigned>(loc));
     return hostloc_info[static_cast<size_t>(loc)];
 }
 
 const HostLocInfo& RegAlloc::LocInfo(HostLoc loc) const {
-    ASSERT(loc != HostLoc::RSP && loc != HostLoc::R15);
+    DEBUG_ASSERT(loc != HostLoc::RSP && loc != HostLoc::R15);
     return hostloc_info[static_cast<size_t>(loc)];
 }
 
@@ -845,7 +840,7 @@ void RegAlloc::EmitExchange(HostLoc a, HostLoc b) {
     }
 }
 
-Xbyak::Address RegAlloc::SpillToOpArg(HostLoc loc) {
+Xbyak::Address RegAlloc::SpillToOpArg(HostLoc loc) const {
     ASSERT(HostLocIsSpill(loc));
 
     size_t i = static_cast<size_t>(loc) - static_cast<size_t>(HostLoc::FirstSpill);

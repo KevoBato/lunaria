@@ -1092,7 +1092,8 @@ static bool pm_activity_candidates(struct dvm *vm, dvm_ref intent, int flags,
     char *enabled_text=luna_strsep(&row,"|"), *exported_text=luna_strsep(&row,"|");
     char *process=luna_strsep(&row,"|");
     (void)luna_strsep(&row,"|");   /* launchMode: act_start_common reads it from the table */
-    const char *permission=row ? row : "";
+    char *permission=luna_strsep(&row,"|");
+    const char *parent_activity=row ? row : "";
     bool enabled=enabled_text && atoi(enabled_text)!=0;
     if (!enabled && !(flags & 0x200)) continue;
     int priority=0;
@@ -1123,8 +1124,12 @@ static bool pm_activity_candidates(struct dvm *vm, dvm_ref intent, int flags,
       .l=dvm_new_string(vm,process && *process ? process : package)
     });
     (dvm_set_field)(vm,info,"permission","Ljava/lang/String;",(union dvm_value) {
-      .l=*permission ? dvm_new_string(vm,permission) : 0
+      .l=permission && *permission ? dvm_new_string(vm,permission) : 0
     });
+    if (parent_activity && *parent_activity)
+      (dvm_set_field)(vm,info,"parentActivityName","Ljava/lang/String;",(union dvm_value) {
+        .l=dvm_new_string(vm,parent_activity)
+      });
     struct lunaria_android_package installed;
     if (lunaria_android_package_find(package,&installed))
       (dvm_set_field)(vm,info,"applicationInfo","Landroid/content/pm/ApplicationInfo;",
@@ -1166,6 +1171,39 @@ static bool pm_activity_candidates(struct dvm *vm, dvm_ref intent, int flags,
  * installed system browser; act_start_common() opens such a component in it. */
 #define LUNA_BROWSER_PACKAGE "com.android.browser"
 #define LUNA_BROWSER_ACTIVITY "com.android.browser.BrowserActivity"
+
+static dvm_ref pm_browser_filter(struct dvm *vm)
+{
+  dvm_ref filter=dvm_new_object(vm,dvm__class_by_desc(vm,"Landroid/content/IntentFilter;"));
+  if (!filter) return 0;
+  dvm_ref actions=coll_new_list(vm,"Ljava/util/ArrayList;");
+  dvm_ref categories=coll_new_list(vm,"Ljava/util/ArrayList;");
+  dvm_ref schemes=coll_new_list(vm,"Ljava/util/ArrayList;");
+  if (!actions || !categories || !schemes) return 0;
+  union dvm_value ignored={0};
+  const char *acts[]={"android.intent.action.VIEW"};
+  const char *cats[]={"android.intent.category.BROWSABLE"};
+  const char *schemes_v[]={"http","https"};
+  for (size_t i=0;i<sizeof acts/sizeof acts[0];++i) {
+    union dvm_value v={.l=dvm_new_string(vm,acts[i])};
+    if (!list_add(vm,actions,&v,1,&ignored)) return 0;
+  }
+  for (size_t i=0;i<sizeof cats/sizeof cats[0];++i) {
+    union dvm_value v={.l=dvm_new_string(vm,cats[i])};
+    if (!list_add(vm,categories,&v,1,&ignored)) return 0;
+  }
+  for (size_t i=0;i<sizeof schemes_v/sizeof schemes_v[0];++i) {
+    union dvm_value v={.l=dvm_new_string(vm,schemes_v[i])};
+    if (!list_add(vm,schemes,&v,1,&ignored)) return 0;
+  }
+  (dvm_set_field)(vm,filter,"actions","Ljava/util/List;",(union dvm_value){.l=actions});
+  (dvm_set_field)(vm,filter,"categories","Ljava/util/List;",(union dvm_value){.l=categories});
+  (dvm_set_field)(vm,filter,"schemes","Ljava/util/List;",(union dvm_value){.l=schemes});
+  (dvm_set_field)(vm,filter,"action","Ljava/lang/String;",(union dvm_value){.l=dvm_new_string(vm,"android.intent.action.VIEW")});
+  (dvm_set_field)(vm,filter,"scheme","Ljava/lang/String;",(union dvm_value){.l=dvm_new_string(vm,"http")});
+  return filter;
+}
+
 static bool pm_browser_candidate(struct dvm *vm, dvm_ref intent, dvm_ref list,
     const char *wanted, const char *name)
 {
@@ -1178,7 +1216,7 @@ static bool pm_browser_candidate(struct dvm *vm, dvm_ref intent, dvm_ref list,
   if (data.l) (dvm_get_field)(vm,data.l,"uri","Ljava/lang/String;",&text);
   const char *u=text.l ? dvm_string_utf8(vm,text.l) : NULL;
   if (!a || strcmp(a,"android.intent.action.VIEW") || !u ||
-      (strncasecmp(u,"http://",7) && strncasecmp(u,"https://",8))) return true;
+      (strncasecmp(u,"http:",5) && strncasecmp(u,"https:",6))) return true;
   dvm_ref resolve=resolve_info_new(vm);
   dvm_ref info=pm_component_info(vm,"Landroid/content/pm/ActivityInfo;");
   if (!resolve || !info) return false;
@@ -1188,6 +1226,9 @@ static bool pm_browser_candidate(struct dvm *vm, dvm_ref intent, dvm_ref list,
   (dvm_set_field)(vm,info,"enabled","Z",(union dvm_value){.i=1});
   (dvm_set_field)(vm,info,"exported","Z",(union dvm_value){.i=1});
   (dvm_set_field)(vm,resolve,"activityInfo","Landroid/content/pm/ActivityInfo;",(union dvm_value){.l=info});
+  dvm_ref filter=pm_browser_filter(vm);
+  if (!filter) return false;
+  (dvm_set_field)(vm,resolve,"filter","Landroid/content/IntentFilter;",(union dvm_value){.l=filter});
   union dvm_value item={.l=resolve}, ignored={0};
   return list_add(vm,list,&item,1,&ignored);
 }

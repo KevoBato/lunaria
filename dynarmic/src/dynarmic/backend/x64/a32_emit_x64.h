@@ -16,6 +16,7 @@
 #include "dynarmic/backend/block_range_information.h"
 #include "dynarmic/backend/x64/a32_jitstate.h"
 #include "dynarmic/backend/x64/emit_x64.h"
+#include "dynarmic/backend/x64/reg_alloc.h"
 #include "dynarmic/frontend/A32/a32_location_descriptor.h"
 #include "dynarmic/interface/A32/a32.h"
 #include "dynarmic/interface/A32/config.h"
@@ -49,7 +50,7 @@ public:
      * Emit host machine code for a basic block with intermediate representation `block`.
      * @note block is modified.
      */
-    BlockDescriptor Emit(IR::Block& block);
+    CodePtr Emit(IR::Block& block);
 
     void ClearCache() override;
 
@@ -57,6 +58,7 @@ public:
 
 protected:
     const A32::UserConfig conf;
+    const std::vector<HostLoc> gpr_order = GprOrder(conf);
     A32::Jit* jit_interface;
     BlockRangeInformation<u32> block_ranges;
 
@@ -80,6 +82,15 @@ protected:
     void (*write_fallbacks[2][5][16][16])() = {};
     void (*exclusive_write_fallbacks[2][5][16][16])() = {};
     void GenFastmemFallbacks();
+    void (*ReadFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx) const)() {
+        return read_fallbacks[ordered][FastmemFallbackSizeIndex(bitsize)][vaddr_idx][value_idx];
+    }
+    void (*WriteFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx) const)() {
+        return write_fallbacks[ordered][FastmemFallbackSizeIndex(bitsize)][vaddr_idx][value_idx];
+    }
+    void (*ExclusiveWriteFallback(bool ordered, size_t bitsize, int vaddr_idx, int value_idx) const)() {
+        return exclusive_write_fallbacks[ordered][FastmemFallbackSizeIndex(bitsize)][vaddr_idx][value_idx];
+    }
 
     const void* terminal_handler_pop_rsb_hint;
     const void* terminal_handler_fast_dispatch_hint = nullptr;
@@ -99,17 +110,8 @@ protected:
     std::string LocationDescriptorToFriendlyName(const IR::LocationDescriptor&) const override;
 
     // Fastmem information
-    using DoNotFastmemMarker = std::tuple<IR::LocationDescriptor, unsigned>;
-    struct FastmemPatchInfo {
-        u64 resume_rip;
-        u64 callback;
-        DoNotFastmemMarker marker;
-        bool recompile;
-    };
-    tsl::robin_map<u64, FastmemPatchInfo> fastmem_patch_info;
-    std::set<DoNotFastmemMarker> do_not_fastmem;
     std::optional<DoNotFastmemMarker> ShouldFastmem(A32EmitContext& ctx, IR::Inst* inst) const;
-    FakeCall FastmemCallback(u64 rip);
+    void EmitFastmemFallback(Xbyak::Label& abort, void (*wrapped_fn)(), Xbyak::Reg64 vaddr, s32 disp, CodePtr location, const DoNotFastmemMarker& marker);
 
     // Memory access helpers
     void EmitCheckMemoryAbort(A32EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);
@@ -142,7 +144,6 @@ protected:
     void Unpatch(const IR::LocationDescriptor& target_desc) override;
     void EmitPatchJg(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;
     void EmitPatchJz(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;
-    void EmitPatchJmp(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;
     void EmitPatchMovRcx(CodePtr target_code_ptr = nullptr) override;
 };
 

@@ -286,6 +286,11 @@ struct jvm_class {
 struct jvm_method {
   jclass klass;
   struct jvm_string name, signature;
+  /* Stored in the space already reserved for MotionEvent in the union.
+   * NULL is a cached DEX fallback. A new DEX invalidates it lazily. */
+  void *stub;
+  unsigned stub_epoch;
+  bool resolved;
 };
 
 struct jvm_object {
@@ -323,8 +328,8 @@ struct jvm_object {
   int refs;
   int array_refs; /* Strong array edges, excluded from JNI-local ownership. */
   int global_refs; /* JNI global ownership, included in refs. */
-  bool bridge_owned; /* Opaque bridge instances are reclaimable at zero refs. */
   int bridge_pending; /* Bridge-held local refs not yet released or deleted by native code. */
+  bool bridge_owned; /* Opaque bridge instances are reclaimable at zero refs. */
   bool weak_pinned;   /* Kept alive past its last strong reference only because a weak global names it. */
 
   /* JNI MonitorEnter/Exit state.  Access is serialized by the bridge's
@@ -332,6 +337,7 @@ struct jvm_object {
    * representation in this public C structure. */
   uint64_t monitor_owner;
   uint32_t monitor_depth;
+  uint32_t intern_prev; /* Previous slot + 1, or zero at the bucket head. */
 };
 
 struct jvm_native_method {
@@ -390,36 +396,13 @@ struct jvm {
   jthrowable pending_exception;
   char pending_exception_class[128];
   char pending_exception_msg[256];
-  /* jvm_wrap_method() resolves a method to its hand-written stub by forming a
-   * symbol name and asking dlsym(RTLD_DEFAULT) for it, walking up the class
-   * hierarchy when the derived class has no stub of its own.  That is up to
-   * eighteen dlsym misses — each one a search of every loaded object — plus a
-   * dvm_jni_super_name() per hop, which takes the interpreter lock and walks
-   * the dex.  It used to do all of that on *every* JNI call: this UE title
-   * polls MediaPlayer.getCurrentPosition two thousand times a second, and
-   * each call spent about 42 us here before the method body even started.
-   *
-   * The answer depends only on the method object and the class hierarchy,
-   * both fixed once the dexes are in, so resolve it once per method id.  NULL
-   * is a real answer — "no stub, hand it to the dvm" — so the resolved flag
-   * is separate, and the whole table is dropped when a dex arrives.
-   *
-   * Deliberately last in the struct.  Putting it between objects[] and
-   * next_object made the emulator fault at the first bytecode call, which
-   * means something writes past the end of objects[] and has been landing on
-   * the fields that follow it.  That is worth finding, but it is not this
-   * change's to fix; appending leaves every existing offset relationship
-   * exactly as it was. */
-  void    *wrap_cache[65536];
-  bool     wrap_cached[65536];
-  unsigned wrap_epoch;
 
   /* Hash index over the interned object types (see jvm_find_object): chains
-   * of slot numbers + 1, 0 ending a chain.  Appended last for the same
-   * reason as wrap_cache above. */
-  uint32_t intern_head[1u << 17];
+   * of slot numbers + 1, 0 ending a chain. */
+  uint32_t intern_head[65536];
   uint32_t intern_next[65536];
   uint32_t intern_hash[65536];
+  size_t object_limit; /* One past the highest slot ever allocated. */
 };
 
 /* Raise a JNI exception of `class_name` ("java/lang/ClassNotFoundException")
@@ -487,6 +470,9 @@ bool jvm_bridge_take_pending(struct jvm *jvm, jobject object);
 
 void
 jvm_init(struct jvm *jvm);
+
+/* For static storage, either fresh or reset by jvm_release(). */
+void jvm_init_zeroed(struct jvm *jvm);
 
 /* Immutable Android MotionEvent payload.  Each injected touch gets its own
  * JVM_OBJECT_MOTION instance; getters read only that object, never global

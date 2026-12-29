@@ -17,10 +17,11 @@
 #include <stdatomic.h>
 #include "lunaria_os.h"
 #include "jvm.h"
-#include "trace.h"
+#include "linker/linker_debug.h"
 #include "dvm/dvm.h"
 #include "dvm/dvm_lib.h"
 #include "arm.h"
+#include "luna_vm.h"
 
 _Static_assert(sizeof(jclass) == sizeof(jobject), "We assume jclass and jobject are both same internally for the call methods");
 
@@ -33,9 +34,27 @@ _Static_assert(sizeof(jclass) == sizeof(jobject), "We assume jclass and jobject 
       fprintf(stderr, "[jvm] unimplemented JNI entry: %s\n", __func__);      \
 } while (0)
 
-static pthread_mutex_t g_jni_monitor_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t  g_jni_monitor_cond  = PTHREAD_COND_INITIALIZER;
-static _Atomic uint64_t g_next_jni_monitor_token = 1;
+/* Per-VM state of this module (see luna_vm.h). */
+struct jvm_vm_state {
+  pthread_mutex_t g_jni_monitor_mutex;
+  _Atomic uint64_t g_next_jni_monitor_token;
+  pthread_cond_t g_jni_monitor_cond;
+};
+static void jvm_vm_init(void *p)
+{
+  struct jvm_vm_state *s = p;
+  (void)s;
+  { static pthread_mutex_t tmp_g_jni_monitor_mutex = PTHREAD_MUTEX_INITIALIZER; memcpy(&s->g_jni_monitor_mutex, &tmp_g_jni_monitor_mutex, sizeof tmp_g_jni_monitor_mutex); }
+  { static pthread_cond_t tmp_g_jni_monitor_cond = PTHREAD_COND_INITIALIZER; memcpy(&s->g_jni_monitor_cond, &tmp_g_jni_monitor_cond, sizeof tmp_g_jni_monitor_cond); }
+  { static _Atomic uint64_t tmp_g_next_jni_monitor_token = 1; memcpy(&s->g_next_jni_monitor_token, &tmp_g_next_jni_monitor_token, sizeof tmp_g_next_jni_monitor_token); }
+}
+static inline struct jvm_vm_state *jvm_vm(void)
+{
+  return luna_vm_module(LUNA_VM_JVM, sizeof(struct jvm_vm_state), jvm_vm_init);
+}
+#define g_jni_monitor_mutex (jvm_vm()->g_jni_monitor_mutex)
+#define g_next_jni_monitor_token (jvm_vm()->g_next_jni_monitor_token)
+#define g_jni_monitor_cond (jvm_vm()->g_jni_monitor_cond)
 static _Thread_local uint64_t g_jni_monitor_token;
 
 /* Pending exceptions belong to the attached thread, even though VM object
@@ -91,9 +110,6 @@ static void jvm_meta_unlock(void)
 {
   pthread_mutex_unlock(&g_jvm_meta_mutex);
 }
-
-void jvm_binding_collection_begin(void) { jvm_meta_lock(); }
-void jvm_binding_collection_end(void) { jvm_meta_unlock(); }
 
 static uint64_t jni_monitor_token(void)
 {
@@ -331,24 +347,35 @@ jvm_index_add(struct jvm *jvm, uintptr_t i)
     return;
   const uint32_t h = jvm_object_hash(&jvm->objects[i]);
   jvm->intern_hash[i] = h;
-  jvm->intern_next[i] = jvm->intern_head[h & JVM_INTERN_MASK];
-  jvm->intern_head[h & JVM_INTERN_MASK] = (uint32_t)(i + 1);
+  uint32_t *head = &jvm->intern_head[h & JVM_INTERN_MASK];
+  jvm->objects[i].intern_prev = 0;
+  jvm->intern_next[i] = *head;
+  if (*head) jvm->objects[*head - 1].intern_prev = (uint32_t)(i + 1);
+  *head = (uint32_t)(i + 1);
 }
 
+void jvm_binding_collection_begin(void)
+{
+  jvm_meta_lock();
+}
+
+void jvm_binding_collection_end(void)
+{
+  jvm_meta_unlock();
+}
+
+/* Same-class instances share a bucket. Unlink in constant time even when
+ * a sweep releases thousands of them in allocation order. */
 static void
 jvm_index_remove(struct jvm *jvm, uintptr_t i)
 {
   if (!jvm_object_interned(&jvm->objects[i]))
     return;
-  uint32_t *link = &jvm->intern_head[jvm->intern_hash[i] & JVM_INTERN_MASK];
-  while (*link) {
-    if (*link == (uint32_t)(i + 1)) {
-      *link = jvm->intern_next[i];
-      jvm->intern_next[i] = 0;
-      return;
-    }
-    link = &jvm->intern_next[*link - 1];
-  }
+  uint32_t prev = jvm->objects[i].intern_prev, next = jvm->intern_next[i];
+  if (prev) jvm->intern_next[prev - 1] = next;
+  else jvm->intern_head[jvm->intern_hash[i] & JVM_INTERN_MASK] = next;
+  if (next) jvm->objects[next - 1].intern_prev = prev;
+  jvm->objects[i].intern_prev = jvm->intern_next[i] = 0;
 }
 
 static jobject
@@ -382,7 +409,7 @@ jvm_find_object(struct jvm *jvm, const struct jvm_object *o)
     return (jobject)best;
   }
 
-  for (uintptr_t i = 0; i < ARRAY_SIZE(jvm->objects); ++i) {
+  for (uintptr_t i = 0; i < jvm->object_limit; ++i) {
     if (o->type != jvm->objects[i].type)
       continue;
     if (comparator[o->type](o, &jvm->objects[i]))
@@ -472,6 +499,7 @@ jvm_add_object(struct jvm *jvm, const struct jvm_object *o)
     return NULL;
   }
   jvm->next_object = i + 1;
+  if (i >= jvm->object_limit) jvm->object_limit = i + 1;
   jvm->objects[i] = *o;
   jvm_slot_trace("ALLOC", i, o);
   ++jvm->live_objects;
@@ -479,10 +507,6 @@ jvm_add_object(struct jvm *jvm, const struct jvm_object *o)
   ++jvm->object_generation[i];
   jvm->object_weak_refs[i] = 0;
   jvm->objects[i].refs = 1;
-  /* Slots are recycled, so a stale stub pointer from the previous tenant
-   * would otherwise be handed to a different method. */
-  jvm->wrap_cached[i] = false;
-  jvm->wrap_cache[i] = NULL;
   jvm_index_add(jvm, i);
 
   if (!jvm->objects[i].this_klass)
@@ -671,7 +695,7 @@ void jvm_report_live_classes(struct jvm *jvm)
         unsigned long long refs, globals;
       } tally[256] = {0};
       size_t ntally = 0;
-      for (size_t k = 0; k < ARRAY_SIZE(jvm->objects); ++k) {
+      for (size_t k = 0; k < jvm->object_limit; ++k) {
         if (jvm->objects[k].type != JVM_OBJECT_OPAQUE) continue;
         struct jvm_object *ko =
           jvm_get_object(jvm, jvm->objects[k].this_klass);
@@ -766,8 +790,6 @@ jvm_release_bridge_local(struct jvm *jvm, jobject object)
   jvm_array_release_refs(jvm, o);
   jvm_object_release(o);
   --jvm->live_objects;
-  jvm->wrap_cached[idx] = false;
-  jvm->wrap_cache[idx] = NULL;
   if (idx < jvm->next_object) jvm->next_object = idx;
   jvm_meta_unlock();
   return true;
@@ -1851,11 +1873,10 @@ jstring java_lang_StringBuilder_toString(JNIEnv *env, jobject obj, va_list args)
 }
 
 static void
-jvm_form_symbol(struct jvm *jvm, const struct jvm_method *method, char *symbol, const size_t symbol_sz)
+jvm_form_symbol(const char *klass, const struct jvm_method *method, char *symbol, size_t symbol_sz)
 {
-  assert(jvm && method);
-  verbose("%s::%s::%s", jvm_get_object_of_type(jvm, method->klass, JVM_OBJECT_CLASS)->klass.name.data, method->name.data, method->signature.data);
-  snprintf(symbol, symbol_sz, "%s_%s", jvm_get_object_of_type(jvm, method->klass, JVM_OBJECT_CLASS)->klass.name.data, method->name.data);
+  verbose("%s::%s::%s", klass, method->name.data, method->signature.data);
+  snprintf(symbol, symbol_sz, "%s_%s", klass, method->name.data);
   cstr_replace(symbol, "./$", '_');
 }
 
@@ -1887,6 +1908,10 @@ jvm_framework_super(const char *name)
     { "android/view/View",                "java/lang/Object" },
     { "android/os/Bundle",                "android/os/BaseBundle" },
     { "android/os/BaseBundle",            "java/lang/Object" },
+    { "dalvik/system/PathClassLoader",    "dalvik/system/BaseDexClassLoader" },
+    { "dalvik/system/DexClassLoader",     "dalvik/system/BaseDexClassLoader" },
+    { "dalvik/system/BaseDexClassLoader", "java/lang/ClassLoader" },
+    { "java/lang/ClassLoader",            "java/lang/Object" },
     { "java/lang/String",                 "java/lang/Object" },
     { "java/lang/Integer",                "java/lang/Number" },
     { "java/lang/Long",                   "java/lang/Number" },
@@ -1896,17 +1921,9 @@ jvm_framework_super(const char *name)
     { "java/lang/Double",                 "java/lang/Number" },
     { "java/lang/Number",                 "java/lang/Object" },
   };
-  /* jvm_make_class() stores names dotted, the dex and this table use slashes;
-   * compare with both separators treated as the same character. */
-  for (size_t i = 0; i < sizeof chain / sizeof chain[0]; ++i) {
-    const char *a = name, *b = chain[i].cls;
-    for (; *a && *b; ++a, ++b) {
-      char ca = (*a == '.') ? '/' : *a;
-      if (ca != *b) break;
-    }
-    if (!*a && !*b)
+  for (size_t i = 0; i < ARRAY_SIZE(chain); ++i)
+    if (jvm_name_eq(name, chain[i].cls))
       return chain[i].super;
-  }
   return NULL;
 }
 
@@ -1942,57 +1959,34 @@ static void*
 jvm_wrap_method_uncached(struct jvm *jvm, jmethodID method_id)
 {
   char symbol[255];
-  {
-    struct jvm_object *mo = jvm_get_object(jvm, method_id);
-    if (!mo || mo->type != JVM_OBJECT_METHOD)
-      fprintf(stderr, "[jvm] DIAG method id %p is type %d\n", (void*)method_id, mo ? (int)mo->type : -1);
-  }
-  struct jvm_method method = jvm_get_object_of_type(jvm, method_id, JVM_OBJECT_METHOD)->method;
-  struct jvm_object *owner = jvm_get_object_of_type(jvm, method.klass, JVM_OBJECT_CLASS);
+  const struct jvm_object *mo = jvm_get_object(jvm, method_id);
+  if (!mo || mo->type != JVM_OBJECT_METHOD) return NULL;
+  const struct jvm_method *method = &mo->method;
+  const struct jvm_object *owner = jvm_get_object_of_type(jvm, method->klass, JVM_OBJECT_CLASS);
   /* A host fallback must not replace Java supplied by the application.
    * Cache this decision with the DEX epoch, including the NULL result, so
    * JNI dispatch reaches bytecode without repeating hierarchy searches. */
-  if (owner && method.name.data && method.signature.data &&
-      dvm_jni_method_in_dex(owner->klass.name.data, method.name.data,
-                            method.signature.data))
+  if (!owner || !owner->klass.name.data || !method->name.data || !method->signature.data)
     return NULL;
-  jvm_form_symbol(jvm, &method, symbol, sizeof(symbol));
+  const char *name = owner->klass.name.data;
+  if (dvm_jni_method_in_dex(name, method->name.data, method->signature.data))
+    return NULL;
 
-  void *sym;
-  if ((sym=jvm_host_overload(symbol,method.signature.data))) return sym;
-  if ((sym = wrapper_create(symbol, luna_os_library_symbol(NULL, symbol))))
-    return sym;
-
-  /* Walk up to the class that declares the method. */
-  {
-    struct jvm_object *ko =
-      jvm_get_object_of_type(jvm, method.klass, JVM_OBJECT_CLASS);
-    const char *name = ko ? ko->klass.name.data : NULL;
-    for (int hops = 0; name && hops < 16; ++hops) {
-      const char *super = dvm_jni_super_name(name);
-      if (!super)
-        super = jvm_framework_super(name);
-      if (!super || !strcmp(super, "java/lang/Object"))
-        break;
-      method.klass = jvm_make_class(jvm, super);
-      jvm_form_symbol(jvm, &method, symbol, sizeof(symbol));
-      if ((sym=jvm_host_overload(symbol,method.signature.data))) return sym;
-      if ((sym = wrapper_create(symbol, luna_os_library_symbol(NULL, symbol))))
-        return sym;
-      name = super;
-    }
+  /* Symbol lookup only needs names. Avoid interning every superclass. */
+  for (int hops = 0; name && hops <= 16; ++hops) {
+    jvm_form_symbol(name, method, symbol, sizeof symbol);
+    void *sym = jvm_host_overload(symbol, method->signature.data);
+    if (sym) return sym;
+    sym = wrapper_create(symbol, luna_os_library_symbol(NULL, symbol));
+    if (sym) return sym;
+    if (hops == 16) break;
+    const char *super = dvm_jni_super_name(name);
+    name = super ? super : jvm_framework_super(name);
+    if (name && !strcmp(name, "java/lang/Object")) break;
   }
 
-  method.klass = jvm_make_class(jvm, "java/lang/Object");
-  jvm_form_symbol(jvm, &method, symbol, sizeof(symbol));
-
-  if ((sym = wrapper_create(symbol, luna_os_library_symbol(NULL, symbol))))
-    return sym;
-
-  /* Class methods belong to Class instances, not arbitrary receivers that
-   * happen to use the same method name. An unrelated getName(), for example
-   * HttpCookie.getName(), must reach its own VM implementation. */
-  return NULL;
+  jvm_form_symbol("java/lang/Object", method, symbol, sizeof symbol);
+  return wrapper_create(symbol, luna_os_library_symbol(NULL, symbol));
 }
 
 /* How much work the cache is saving: resolves that actually ran, the time they
@@ -2016,7 +2010,6 @@ static unsigned long long wrap_now_ns(void)
   return (unsigned long long)t.tv_sec * 1000000000ull + (unsigned long long)t.tv_nsec;
 }
 
-/* See jvm::wrap_cache. */
 static void*
 jvm_wrap_method(struct jvm *jvm, jmethodID method_id)
 {
@@ -2029,19 +2022,16 @@ jvm_wrap_method(struct jvm *jvm, jmethodID method_id)
     const char *e = getenv("LUNARIA_JNI_WRAP_CACHE");
     off = (e && (e[0] == '0' || e[0] == 'n' || e[0] == 'N')) ? 1 : 0;
   }
-  const bool cacheable = !off && jvm && idx > 0 && idx <= ARRAY_SIZE(jvm->objects);
-  const unsigned epoch = cacheable ? dvm_jni_dex_epoch() : 0;
-  if (cacheable) {
-    if (jvm->wrap_epoch != epoch) {
-      memset(jvm->wrap_cached, 0, sizeof jvm->wrap_cached);
-      jvm->wrap_epoch = epoch;
-    }
-    if (jvm->wrap_cached[idx - 1]) {
-      ++g_wrap_hits;
-      void *r = jvm->wrap_cache[idx - 1];
-      jvm_meta_unlock();
-      return r;
-    }
+  struct jvm_method *cache = NULL;
+  if (!off && jvm && idx && idx <= ARRAY_SIZE(jvm->objects) &&
+      jvm->objects[idx - 1].type == JVM_OBJECT_METHOD)
+    cache = &jvm->objects[idx - 1].method;
+  const unsigned epoch = cache ? dvm_jni_dex_epoch() : 0;
+  if (cache && cache->resolved && cache->stub_epoch == epoch) {
+    ++g_wrap_hits;
+    void *r = cache->stub;
+    jvm_meta_unlock();
+    return r;
   }
   /* Resolution walks the dex hierarchy and therefore takes the DVM GIL.
    * Do not hold the metadata lock across it: bytecode threads may already
@@ -2054,9 +2044,10 @@ jvm_wrap_method(struct jvm *jvm, jmethodID method_id)
   jvm_meta_lock();
   g_wrap_resolve_ns += wrap_now_ns() - t0;
   ++g_wrap_resolves;
-  if (cacheable && jvm->wrap_epoch == epoch && dvm_jni_dex_epoch() == epoch) {
-    jvm->wrap_cache[idx - 1] = r;
-    jvm->wrap_cached[idx - 1] = true;
+  if (cache && dvm_jni_dex_epoch() == epoch) {
+    cache->stub = r;
+    cache->stub_epoch = epoch;
+    cache->resolved = true;
   }
   jvm_meta_unlock();
   return r;
@@ -2449,8 +2440,22 @@ struct jvm_stored_field {
   jfieldID field;
   uint64_t bits;
 };
-static struct jvm_stored_field stored_fields[1024];
-static size_t stored_field_count;
+/* Per-VM state of this module (see luna_vm.h). */
+struct jvm_fields_vm_state {
+  struct jvm_stored_field stored_fields[1024];
+  size_t stored_field_count;
+};
+static void jvm_fields_vm_init(void *p)
+{
+  struct jvm_fields_vm_state *s = p;
+  (void)s;
+}
+static inline struct jvm_fields_vm_state *jvm_fields_vmst(void)
+{
+  return luna_vm_module(LUNA_VM_JVM_FIELDS, sizeof(struct jvm_fields_vm_state), jvm_fields_vm_init);
+}
+#define stored_fields (jvm_fields_vmst()->stored_fields)
+#define stored_field_count (jvm_fields_vmst()->stored_field_count)
 
 static bool
 jvm_get_field_bits(struct jvm *jvm, jobject object, jfieldID field, uint64_t *bits)
@@ -2879,19 +2884,28 @@ JNIEnv_GetStringUTFLength(JNIEnv* p0, jstring p1)
 }
 
 static jobject
-jvm_new_array(struct jvm *jvm, const size_t size, const size_t element_sz, const char *klass)
+jvm_new_array(struct jvm *jvm, jsize length, size_t element_sz, const char *klass)
 {
   assert(jvm && klass);
+  if (length < 0) {
+    jvm_throw_new(jvm, "java/lang/NegativeArraySizeException", "Negative array size");
+    return NULL;
+  }
+  size_t size = (size_t)length;
   struct jvm_object o = { .array = { .size = size, .element_sz = element_sz,
                                        .reference_elements = klass[0] == '[' && (klass[1] == 'L' || klass[1] == '[')
                                      },
                             .type = JVM_OBJECT_ARRAY
   };
   o.this_klass = jvm_make_class(jvm, klass);
-  o.array.data = calloc(size, element_sz);
-  assert(o.array.data);
+  o.array.data = o.this_klass ? calloc(size ? size : 1, element_sz) : NULL;
   /* Arrays are mutable objects: equal contents do not imply identity. */
-  return jvm_add_object(jvm, &o);
+  jobject result = o.array.data ? jvm_add_object(jvm, &o) : NULL;
+  if (!result) {
+    free(o.array.data);
+    jvm_throw_new(jvm, "java/lang/OutOfMemoryError", "Cannot allocate array");
+  }
+  return result;
 }
 
 static jsize
@@ -2925,8 +2939,7 @@ JNIEnv_NewObjectArray(JNIEnv* p0, jsize p1, jclass p2, jobject p3)
     slash[i] = '\0';
     snprintf(desc, sizeof desc, "[L%s;", slash);
   }
-  jobjectArray arr = (jobjectArray)jvm_new_array(jvm, (size_t)(p1 < 0 ? 0 : p1),
-                     sizeof(jobject), desc);
+  jobjectArray arr = jvm_new_array(jvm, p1, sizeof(jobject), desc);
   if (arr && p3 && p1 > 0) {
     for (jsize i = 0; i < p1; ++i)
       JNIEnv_SetObjectArrayElement(p0, arr, i, p3);
@@ -2990,7 +3003,6 @@ jvm_get_array_elements(struct jvm *jvm, jobject array, jboolean *is_copy)
   if (is_copy)
     *is_copy = JNI_FALSE;
 
-  if (getenv("LUNARIA_DBG_VID")) { const struct jvm_array *ar=&jvm_get_object_of_type(jvm, array, JVM_OBJECT_ARRAY)->array; if (ar->size==16 && ar->element_sz==4) { const float *f=ar->data; fprintf(stderr,"[viddbg] jvm.c get_array_elements F16: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g\n",f[0],f[1],f[2],f[3],f[4],f[5],f[6],f[7],f[8],f[9],f[10],f[11],f[12],f[13],f[14],f[15]); } }
   return jvm_get_object_of_type(jvm, array, JVM_OBJECT_ARRAY)->array.data;
 }
 
@@ -3074,7 +3086,6 @@ JNIEnv_GetLongArrayElements(JNIEnv* p0, jlongArray p1, jboolean* p2)
 static jfloat*
 JNIEnv_GetFloatArrayElements(JNIEnv* p0, jfloatArray p1, jboolean* p2)
 {
-  if (getenv("LUNARIA_DBG_VID")) fprintf(stderr,"[viddbg] jvm.c GetFloatArrayElements\n");
   return jvm_get_array_elements(jnienv_get_jvm(p0), p1, p2);
 }
 
@@ -3180,7 +3191,6 @@ JNIEnv_GetLongArrayRegion(JNIEnv* p0, jlongArray p1, jsize p2, jsize p3, jlong* 
 static void
 JNIEnv_GetFloatArrayRegion(JNIEnv* p0, jfloatArray p1, jsize p2, jsize p3, jfloat* p4)
 {
-  if (getenv("LUNARIA_DBG_VID") && p3==16) { const struct jvm_array *ar=&jvm_get_object_of_type(jnienv_get_jvm(p0), p1, JVM_OBJECT_ARRAY)->array; const float *f=ar->data; fprintf(stderr,"[viddbg] jvm.c GetFloatArrayRegion size=%zu esz=%zu data: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g buf=%p\n",ar->size,ar->element_sz,f[0],f[1],f[2],f[3],f[4],f[5],f[6],f[7],f[8],f[9],f[10],f[11],f[12],f[13],f[14],f[15],(void*)p4); }
   jvm_get_array_region(jnienv_get_jvm(p0), p1, p2, p3, p4);
 }
 
@@ -3959,7 +3969,8 @@ jvm_release(struct jvm *jvm)
   }
 
 
-  for (size_t i = 0; i < ARRAY_SIZE(jvm->objects); ++i)
+  const size_t limit = jvm->object_limit;
+  for (size_t i = 0; i < limit; ++i)
     jvm_object_release(&jvm->objects[i]);
   free(jvm->weak_refs);
 
@@ -3968,23 +3979,43 @@ jvm_release(struct jvm *jvm)
     jvm_string_release(&jvm->methods[i].method.signature);
   }
 
-  /* Avoid a JVM-sized temporary on the host stack in debug builds. */
-  memset(jvm, 0, sizeof *jvm);
+  /* Only allocated slots can have metadata. Every nonempty bucket has
+   * at least one slot with its hash, even when several keys collide. */
+  if (limit < ARRAY_SIZE(jvm->intern_head) / 16) {
+    for (size_t i = 0; i < limit; ++i)
+      jvm->intern_head[jvm->intern_hash[i] & JVM_INTERN_MASK] = 0;
+  } else {
+    memset(jvm->intern_head, 0, sizeof jvm->intern_head);
+  }
+  memset(jvm->intern_hash, 0, limit * sizeof *jvm->intern_hash);
+  memset(jvm->intern_next, 0, limit * sizeof *jvm->intern_next);
+  memset(jvm->object_generation, 0, limit * sizeof *jvm->object_generation);
+  memset(jvm->object_weak_refs, 0, limit * sizeof *jvm->object_weak_refs);
+  jvm->object_limit = 0;
+  memset(jvm, 0, offsetof(struct jvm, objects));
+  memset((unsigned char *)jvm + offsetof(struct jvm, weak_refs), 0,
+         offsetof(struct jvm, intern_head) - offsetof(struct jvm, weak_refs));
 }
 
 void
-jvm_init(struct jvm *jvm)
+jvm_init_zeroed(struct jvm *jvm)
 {
   assert(jvm);
   for (size_t i = 0; i < ARRAY_SIZE(g_guest_jni_exceptions); ++i)
     if (g_guest_jni_exceptions[i].owner == jvm)
       memset(&g_guest_jni_exceptions[i], 0, sizeof g_guest_jni_exceptions[i]);
   if (g_jni_exception.owner == jvm) memset(&g_jni_exception, 0, sizeof g_jni_exception);
-  /* Avoid a JVM-sized temporary on the host stack in debug builds. */
-  memset(jvm, 0, sizeof *jvm);
   vm_init(&jvm->vm, &jvm->invoke);
   env_init(&jvm->env, &jvm->native);
   jvm_make_class(jvm, "java/lang/Class");
+}
+
+void
+jvm_init(struct jvm *jvm)
+{
+  assert(jvm);
+  memset(jvm, 0, sizeof *jvm);
+  jvm_init_zeroed(jvm);
 }
 
 /* ---- Process Application startup ---- */

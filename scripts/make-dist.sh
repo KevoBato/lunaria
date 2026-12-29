@@ -16,7 +16,7 @@
 #   runtime/    the Android shim libraries.  They are loaded by name, and the
 #               launcher puts the bundle's own directory first.
 #   lib/        the host libraries the executable and the shims were linked
-#               against — GLFW, EGL/GLESv2, OpenSSL, ALSA and so on.  The
+#               against — GLFW, EGL/GLESv2, ALSA and so on.  The
 #               C library itself is deliberately *not* bundled: a libc from
 #               the build machine cannot be mixed with the loader on the
 #               running one, so the bundle asks for a distribution no older
@@ -68,7 +68,10 @@ if [ "$os" = linux ]; then
     [ -f systemd/lunaria@.service ] && cp -p systemd/lunaria@.service "$stage/systemd/"
 fi
 mkdir -p "$stage/licenses"
-cp -p src/lib/musl/COPYRIGHT "$stage/licenses/musl.txt"
+# The macOS and Windows builds fetch musl ELF ABI headers.
+if [ "$os" = macos ] || [ "$os" = windows ]; then
+    cp -p LICENSE.musl "$stage/licenses/musl.txt"
+fi
 cp -p LICENSE.unicode "$stage/licenses/unicode.txt"
 if [ "$os" = macos ]; then
     [ -s "${MAC_DEPS:-.deps}/lib/harfbuzz-LICENSE.txt" ] || err 'missing HarfBuzz license; run make macos-deps'
@@ -81,15 +84,26 @@ if [ "$os" = windows ]; then
 else
     cp -p runtime/*.so "$stage/runtime/" 2>/dev/null || true
     cp -p runtime/*.dylib "$stage/runtime/" 2>/dev/null || true
+    # A Linux build leaves ELF libraries (liblunaria_video.so, libopenh264.so)
+    # in runtime/; a macOS bundle may only carry Mach-O ones.
+    if [ "$os" = macos ]; then
+        for _f in "$stage"/runtime/*.so; do
+            [ -e "$_f" ] || continue
+            case $(od -An -tx1 -N4 "$_f" | tr -d ' \n') in
+                cffaedfe|cafebabe|feedfacf) ;;
+                *) rm -f "$_f" ;;
+            esac
+        done
+    fi
 fi
 [ -z "$decoder" ] || cp -p "$decoder" "$stage/runtime/"
-# Android framework resources (scripts/install-framework.py): the emulator reads them from
+# Android framework resources (scripts/install-framework.sh): the emulator reads them from
 # runtime/framework-res next to itself; without them the layouts of Java UI such as a
 # WebView dialog cannot be inflated.
 if [ -s runtime/framework-res/resources.arsc ]; then
     cp -R runtime/framework-res "$stage/runtime/"
 else
-    echo 'warning: runtime/framework-res is missing (run scripts/install-framework.py); the bundle will not show WebView dialogs' >&2
+    echo 'warning: runtime/framework-res is missing (run scripts/install-framework.sh); the bundle will not show WebView dialogs' >&2
 fi
 
 # luna-browser, the WebView engine used when no Chrome is installed (and the
@@ -155,8 +169,8 @@ bundle_linux() {
 
 case "$os" in
     linux) bundle_linux "$stage/lib" ;;
-    macos) python3 scripts/bundle-macos.py "$stage" ;;
-    windows) python3 scripts/bundle-windows.py "$stage" ;;
+    macos) bash scripts/bundle-macos.sh "$stage" ;;
+    windows) bash scripts/bundle-windows.sh "$stage" ;;
     *)     err "unknown os \"$os\"" ;;
 esac
 

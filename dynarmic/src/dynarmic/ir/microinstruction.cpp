@@ -546,6 +546,13 @@ bool Inst::IsCoprocessorInstruction() const {
     }
 }
 
+bool Inst::IsExitStore() const {
+    return op == Opcode::A64ExitStoreW
+        || op == Opcode::A64ExitStoreX
+        || op == Opcode::A64ExitStoreSP
+        || op == Opcode::A64ExitStoreNZCV;
+}
+
 bool Inst::IsSetCheckBitOperation() const {
     return op == Opcode::A32SetCheckBit
         || op == Opcode::A64SetCheckBit;
@@ -567,7 +574,9 @@ bool Inst::MayHaveSideEffects() const {
         || WritesToFPSR()
         || AltersExclusiveState()
         || op == Opcode::A64ExitIfCond
+        || op == Opcode::A64ExitIfCondNZCV
         || op == Opcode::A64ExitIfBit
+        || IsExitStore()
         || IsMemoryWrite()
         || IsCoprocessorInstruction();
 }
@@ -632,16 +641,6 @@ Inst* Inst::GetAssociatedPseudoOperation(Opcode opcode) {
         pseudoop = pseudoop->next_pseudoop;
     }
     return nullptr;
-}
-
-Type Inst::GetType() const {
-    if (op == Opcode::Identity)
-        return args[0].GetType();
-    return GetTypeOf(op);
-}
-
-size_t Inst::NumArgs() const {
-    return GetNumArgsOf(op);
 }
 
 #ifndef NDEBUG

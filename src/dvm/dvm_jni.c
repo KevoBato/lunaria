@@ -18,13 +18,38 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "luna_vm.h"
 
-static struct dvm *g_vm;
+/* Per-VM state of this module (see luna_vm.h). */
+struct dvm_jni_vm_state {
+  struct dvm *g_vm;
+  bool g_tried;
+  enum dvm_jni_mode g_mode;
+  JNIEnv *g_env_any;
+  dvm_guest_native_fn g_guest_native;
+  dvm_guest_library_fn g_guest_library;
+  dvm_guest_activity_fn g_guest_activity;
+};
+static void dvm_jni_vm_init(void *p)
+{
+  struct dvm_jni_vm_state *s = p;
+  (void)s;
+  { static enum dvm_jni_mode tmp_g_mode = DVM_JNI_FILL_GAPS; memcpy(&s->g_mode, &tmp_g_mode, sizeof tmp_g_mode); }
+}
+static inline struct dvm_jni_vm_state *dvm_jni_vmst(void)
+{
+  return luna_vm_module(LUNA_VM_DVM_JNI, sizeof(struct dvm_jni_vm_state), dvm_jni_vm_init);
+}
+#define g_vm (dvm_jni_vmst()->g_vm)
+#define g_tried (dvm_jni_vmst()->g_tried)
+#define g_mode (dvm_jni_vmst()->g_mode)
+#define g_env_any (dvm_jni_vmst()->g_env_any)
+#define g_guest_native (dvm_jni_vmst()->g_guest_native)
+#define g_guest_library (dvm_jni_vmst()->g_guest_library)
+#define g_guest_activity (dvm_jni_vmst()->g_guest_activity)
 /* A successfully loaded VM lives until process teardown; shutdown joins its
  * threads without freeing the JNI-referenced heap. Publish it after loading. */
 static _Atomic(struct dvm *) g_ready_vm;
-static bool g_tried;
-static enum dvm_jni_mode g_mode = DVM_JNI_FILL_GAPS;
 /* The env of the call currently in flight *on this thread*.
  *
  * A framework call from bytecode goes back out through this env, and it used
@@ -39,7 +64,6 @@ static enum dvm_jni_mode g_mode = DVM_JNI_FILL_GAPS;
  * There is one env in the process, so remember it and let a thread with no
  * call of its own use it. */
 static _Thread_local JNIEnv *g_env;
-static JNIEnv *g_env_any;
 
 /* The env to make outward calls through: this thread's, or the process's.
  *
@@ -69,9 +93,6 @@ static JNIEnv *current_env(void)
   }
   return e;
 }
-static dvm_guest_native_fn g_guest_native;
-static dvm_guest_library_fn g_guest_library;
-static dvm_guest_activity_fn g_guest_activity;
 static unsigned g_calls, g_native_calls, g_external_calls;
 
 /* Read on first use, not in vm_get(): the mode decides whether a call site
@@ -128,62 +149,32 @@ static bool hook_load_library(void *user, struct dvm *vm, const char *name)
  * between calls, which looks exactly like the silent-zero behaviour this
  * module exists to remove. */
 struct dvm_wrapper {
-  uint32_t host;
   dvm_ref ref;
-  uint32_t epoch;   /* the handle slot's epoch when it was bound */
+  uint32_t epoch;
 };
 
-/* Host handles are integer keys allocated throughout the process lifetime.
- * A fixed, linearly searched array made every bridge crossing O(n), then lost
- * identity completely after 8192 objects.  Keep an open-addressed table: it
- * has no per-entry allocation or lock (all access is under the DVM GIL), and
- * grows before probing becomes expensive. */
-static struct dvm_wrapper *g_wrappers;
-static size_t g_wrapper_cap, g_nwrappers;
+/* Strong JNI handles are one-based indices into jvm.objects. Weak handles
+ * are resolved before import. Allocate pages on first use under the DVM GIL. */
+enum {
+  WRAPPER_PAGE = 256,
+  WRAPPER_LIMIT = sizeof(((struct jvm *)0)->objects) / sizeof(struct jvm_object)
+};
+static struct dvm_wrapper *g_wrapper_pages[(WRAPPER_LIMIT + WRAPPER_PAGE - 1) / WRAPPER_PAGE];
+static size_t g_nwrappers;
 
-static size_t wrapper_hash(uint32_t host)
+static struct dvm_wrapper *wrapper_slot(uint32_t host, bool create)
 {
-  uint32_t x = host;
-  x ^= x >> 16;
-  x *= UINT32_C(0x7feb352d);
-  x ^= x >> 15;
-  x *= UINT32_C(0x846ca68b);
-  x ^= x >> 16;
-  return (size_t)x;
-}
-
-static struct dvm_wrapper *wrapper_slot(struct dvm_wrapper *table, size_t cap,
-                                        uint32_t host)
-{
-  if (!table || !cap) return NULL;
-  size_t i = wrapper_hash(host) & (cap - 1);
-  while (table[i].host && table[i].host != host)
-    i = (i + 1) & (cap - 1);
-  return &table[i];
-}
-
-static bool wrapper_reserve(void)
-{
-  if (g_wrapper_cap && (g_nwrappers + 1) * 10 < g_wrapper_cap * 7)
-    return true;
-  size_t cap = g_wrapper_cap ? g_wrapper_cap * 2 : 1024;
-  struct dvm_wrapper *table = calloc(cap, sizeof *table);
-  if (!table) return false;
-  for (size_t i = 0; i < g_wrapper_cap; ++i) {
-    if (!g_wrappers[i].host) continue;
-    struct dvm_wrapper *slot = wrapper_slot(table, cap, g_wrappers[i].host);
-    *slot = g_wrappers[i];
-  }
-  free(g_wrappers);
-  g_wrappers = table;
-  g_wrapper_cap = cap;
-  return true;
+  if (!host || host > WRAPPER_LIMIT) return NULL;
+  const uint32_t index = host - 1;
+  struct dvm_wrapper **page = &g_wrapper_pages[index / WRAPPER_PAGE];
+  if (create && !*page) *page = calloc(WRAPPER_PAGE, sizeof **page);
+  return *page ? &(*page)[index % WRAPPER_PAGE] : NULL;
 }
 
 static dvm_ref find_wrapper(uint32_t host)
 {
-  struct dvm_wrapper *slot = wrapper_slot(g_wrappers, g_wrapper_cap, host);
-  if (!slot || slot->host != host) return 0;
+  struct dvm_wrapper *slot = wrapper_slot(host, false);
+  if (!slot || !slot->ref) return 0;
   /* A wrapper from before the slot was recycled belongs to nothing now. */
   JNIEnv *env = current_env();
   if (env && slot->epoch != jvm_handle_epoch(jnienv_get_jvm(env), (jobject)(uintptr_t)host))
@@ -203,17 +194,14 @@ dvm_ref dvm_host_wrapper_ref(uint32_t host)
 static void remember_wrapper(uint32_t host, dvm_ref ref)
 {
   if (!host || !ref) return;
-  if (!wrapper_reserve()) {
+  struct dvm_wrapper *slot = wrapper_slot(host, true);
+  if (!slot) {
     static int warned;
-    if (warned++ < 4) fprintf(stderr,
-                                "[dvm] cannot grow wrapper table (%zu entries) — host 0x%x loses "
-                                "instance state across JNI\n", g_nwrappers, host);
+    if (warned++ < 4)
+      fprintf(stderr, "[dvm] cannot bind JNI handle 0x%x (%zu live wrappers)\n", host, g_nwrappers);
     return;
-  }  struct dvm_wrapper *slot = wrapper_slot(g_wrappers, g_wrapper_cap, host);
-  if (!slot->host) {
-    slot->host = host;
-    ++g_nwrappers;
   }
+  if (!slot->ref) ++g_nwrappers;
   slot->ref = ref;
   JNIEnv *env = current_env();
   slot->epoch = env ? jvm_handle_epoch(jnienv_get_jvm(env), (jobject)(uintptr_t)host) : 0;
@@ -223,25 +211,17 @@ static void remember_wrapper(uint32_t host, dvm_ref ref)
  * next object. Only the recorded object and generation establish identity. */
 static bool wrapper_current(JNIEnv *env, uint32_t host, dvm_ref ref)
 {
-  struct dvm_wrapper *slot = wrapper_slot(g_wrappers, g_wrapper_cap, host);
-  return slot && slot->host == host && slot->ref == ref &&
+  struct dvm_wrapper *slot = wrapper_slot(host, false);
+  return slot && ref && slot->ref == ref &&
          slot->epoch == jvm_handle_epoch(jnienv_get_jvm(env), (jobject)(uintptr_t)host);
 }
 
-/* Remove an entry without breaking the probe chain following it. */
 static void forget_wrapper(uint32_t host, dvm_ref ref)
 {
-  struct dvm_wrapper *slot = wrapper_slot(g_wrappers, g_wrapper_cap, host);
-  if (!slot || slot->host != host || slot->ref != ref) return;
-  size_t i = (size_t)(slot - g_wrappers);
-  memset(slot, 0, sizeof *slot);
+  struct dvm_wrapper *slot = wrapper_slot(host, false);
+  if (!slot || !ref || slot->ref != ref) return;
+  *slot = (struct dvm_wrapper){0};
   --g_nwrappers;
-  for (size_t j = (i + 1) & (g_wrapper_cap - 1); g_wrappers[j].host;
-       j = (j + 1) & (g_wrapper_cap - 1)) {
-    struct dvm_wrapper moved = g_wrappers[j];
-    memset(&g_wrappers[j], 0, sizeof g_wrappers[j]);
-    *wrapper_slot(g_wrappers, g_wrapper_cap, moved.host) = moved;
-  }
 }
 
 /* JNI locals made while converting bytecode arguments belong to the native
@@ -261,8 +241,18 @@ struct bridge_frame {
   struct bridge_frame *prev;
   struct bridge_local *locals;
   size_t count, capacity;
+  struct bridge_local local[4];
 };
 static _Thread_local struct bridge_frame *g_bridge_frame;
+
+static void bridge_begin(struct bridge_frame *f)
+{
+  f->prev = g_bridge_frame;
+  f->locals = f->local;
+  f->count = 0;
+  f->capacity = sizeof f->local / sizeof *f->local;
+  g_bridge_frame = f;
+}
 
 /* Fresh copies imported for a borrowing builtin belong to that invocation.
  * Existing wrappers can be referenced by Java fields, arrays or other frames
@@ -306,9 +296,11 @@ static void borrowed_import_end(struct dvm *vm,JNIEnv *env,
     struct dvm_object *object=dvm__obj(vm,item->ref);
     if(!object || object->pins!=1 || object->managed_retained ||
         object->host_handle!=(uint32_t)(uintptr_t)item->host)continue;
-    /* A weak global reference names this wrapper's handle; the object is alive
-     * on the Java side, so the handle must stay what the weak reference resolves to. */
-    if(jvm_weak_ref_count(jnienv_get_jvm(env),item->host)>0)continue;
+    /* Keep opaque Java state available through weak handles. A borrowed
+     * String is a copy of the host payload, so its temporary binding must
+     * not keep the host String alive after its last strong reference dies. */
+    if(object->kind!=DVM_OBJ_STRING &&
+       jvm_weak_ref_count(jnienv_get_jvm(env),item->host)>0)continue;
     object->host_handle=0;
     object->host_binding_owned=false;
     forget_wrapper((uint32_t)(uintptr_t)item->host,item->ref);
@@ -345,9 +337,8 @@ bool dvm_jni_release_idle_wrapper(struct dvm *vm, dvm_ref ref, uint32_t host)
   forget_wrapper(host, ref);
   (*env)->DeleteGlobalRef(env, (jobject)(uintptr_t)host);
   dvm_unpin(vm, ref);
-  /* This VM has no tracing collector. Java fields may still refer to the
-   * object after native code lets go: keep its fields, releasing only the
-   * JNI binding. Explicitly freeing it here would invalidate those fields. */
+  /* Java fields may still refer to the object after native code lets go:
+   * release only the JNI binding and leave the object to the collector. */
   static unsigned long long released;
   if (++released % 5000 == 0)
     fprintf(stderr, "[dvm-jni] released %llu idle wrappers\n", released);
@@ -366,9 +357,12 @@ static void bridge_record(jobject handle, dvm_ref source, bool direct)
   }
   if (env) jvm_mark_bridge_local(jnienv_get_jvm(env), handle);
   if (f->count == f->capacity) {
-    size_t cap = f->capacity ? f->capacity * 2 : 16;
-    struct bridge_local *p = realloc(f->locals, cap * sizeof *p);
+    if (f->capacity > SIZE_MAX / 2 / sizeof *f->locals) return;
+    size_t cap = f->capacity * 2;
+    bool first = f->locals == f->local;
+    struct bridge_local *p = realloc(first ? NULL : f->locals, cap * sizeof *p);
     if (!p) return;
+    if (first) memcpy(p, f->local, sizeof f->local);
     f->locals = p;
     f->capacity = cap;
   }
@@ -378,6 +372,8 @@ static void bridge_record(jobject handle, dvm_ref source, bool direct)
   };
 }
 
+/* `source` is only compared here: an object still bound to the handle is never collected, and one
+ * that is not bound has nothing to undo, so it must not count as a use of the object. */
 static bool bridge_release_one(struct dvm *vm, JNIEnv *env, struct jvm *jvm,
                                const struct bridge_local *local)
 {
@@ -388,7 +384,7 @@ static bool bridge_release_one(struct dvm *vm, JNIEnv *env, struct jvm *jvm,
     /* Native code deleted the incoming local itself.  Only drop the DVM
      * binding if that was the last reference and the slot is gone. */
     if (jvm_bridge_ref_count(jvm, local->handle) == 0) {
-      struct dvm_object *o = local->source ? dvm__obj(vm, local->source) : NULL;
+      struct dvm_object *o = dvm__heap_slot(vm, local->source);
       if (o && o->host_handle == (uint32_t)(uintptr_t)local->handle) {
         o->host_handle = 0;
         forget_wrapper((uint32_t)(uintptr_t)local->handle, local->source);
@@ -404,7 +400,7 @@ static bool bridge_release_one(struct dvm *vm, JNIEnv *env, struct jvm *jvm,
   /* A weak global reference (fbjni's weak_ref to a Java part) names this handle and the object is
    * alive in the VM: keep the binding so the weak reference keeps resolving to it. */
   if (jvm_weak_ref_count(jvm, local->handle) > 0) return false;
-  struct dvm_object *o = local->source ? dvm__obj(vm, local->source) : NULL;
+  struct dvm_object *o = dvm__heap_slot(vm, local->source);
   if (o && o->host_handle == (uint32_t)(uintptr_t)local->handle) {
     o->host_handle = 0;
     forget_wrapper((uint32_t)(uintptr_t)local->handle, local->source);
@@ -439,7 +435,7 @@ static void bridge_end(struct dvm *vm, JNIEnv *env, struct bridge_frame *f)
       fprintf(stderr, "[dvm-jni] released %llu bridge locals\n", total);
   }
   g_bridge_frame = f->prev;
-  free(f->locals);
+  if (f->locals != f->local) free(f->locals);
 }
 
 static dvm_ref wrapper_for(struct dvm *vm, JNIEnv *env,
@@ -590,20 +586,17 @@ static dvm_ref host_array_to_dvm(struct dvm *vm, JNIEnv *env, jobject o)
     for (; rest[i] && i + 1 < sizeof ed; ++i)
       ed[i] = (rest[i] == '.') ? '/' : rest[i];
     ed[i] = '\0';
-    dvm_ref r = dvm_new_array(vm, 'L', ed[0] ? ed : "Ljava/lang/Object;",
-                              (uint32_t)n);
-    dvm_ref *slots = r ? dvm_array_data(vm, r) : NULL;
-    for (jsize ei = 0; slots && ei < n; ++ei) {
+    dvm_ref r = dvm_new_array(vm, 'L', ed[0] ? ed : "Ljava/lang/Object;", (uint32_t)n);
+    /* Register the binding before importing the elements so that an array
+     * containing itself keeps its identity. The managed reachability pass
+     * releases the global reference when the array becomes unreachable. */
+    if (!bind_payload(vm, env, r, o)) return 0;
+    dvm_ref *slots = dvm_array_data(vm, r);
+    for (jsize ei = 0; ei < n; ++ei) {
       jobject el = (*env)->GetObjectArrayElement(env, (jobjectArray)o, ei);
       slots[ei] = from_jobject(vm, env, el);
       if (slots[ei]) dvm_keep_managed(vm, slots[ei]);
       if (el) (*env)->DeleteLocalRef(env, el);
-    }
-    struct dvm_object *ao = r ? dvm__obj(vm, r) : NULL;
-    if (ao) {
-      /* The identity-bound VM array outlives the native return local. */
-      ao->host_handle = (uint32_t)(uintptr_t)(*env)->NewGlobalRef(env,o);
-      remember_wrapper(ao->host_handle, r);
     }
     return r;
   }
@@ -626,7 +619,6 @@ static void array_sync_back(struct dvm *vm, JNIEnv *env, jobject o, dvm_ref r)
     return;
   void *src = dvm_array_data(vm, r);
   jsize n = (jsize)dvm_array_length(vm, r);
-  if (getenv("LUNARIA_DBG_VID") && kind=='F' && n==16) fprintf(stderr,"[viddbg] sync_back F16 src=%p m5=%g hostlen=%d\n",src,src?((float*)src)[5]:0.f,(int)(*env)->GetArrayLength(env, o));
   if (src && n > 0 && n == (*env)->GetArrayLength(env, o))
     ARRAY_REGION(env, Set, kind, o, n, src);
 }
@@ -1081,29 +1073,32 @@ static jobject to_jobject(struct dvm *vm, JNIEnv *env, dvm_ref r)
      * compare against (wrapper_current takes it as current).  If native code freed this object's handle and the
      * slot became a Class, answering with it would hand native code a jclass for an instance: Unity's
      * AndroidJavaObject then reflects on java.lang.Class and every method it asks for is "missing". */
-    const bool slot_is_class = jvm_described_class_name(jnienv_get_jvm(env), (jobject)(uintptr_t)host) != NULL;
-    struct dvm_class *own = dvm_object_class(vm, r);
-    const bool is_class_obj = own && own->name && !strcmp(own->name, "java/lang/Class");
-    /* The same for an array: a slot that now holds some other object, or an array of another size, is not this
-     * array's.  (The region copy below would run off the end of it.) */
-    bool slot_matches_array = true;
-    if (!slot_is_class) {
-      struct dvm_object *ao = dvm__obj(vm, r);
-      const char *hc = class_name_of(env, (jobject)(uintptr_t)host);
-      const bool host_array = hc && hc[0] == '[';
-      if (ao && ao->kind == DVM_OBJ_ARRAY)
-        slot_matches_array = host_array && (uint32_t)(*env)->GetArrayLength(env, (jobject)(uintptr_t)host) == ao->length;
-      else
-        slot_matches_array = !host_array;
-    }
-    if (jvm_bridge_ref_count(jnienv_get_jvm(env), (jobject)(uintptr_t)host) > 0 &&
-        (!slot_is_class || is_class_obj) && slot_matches_array && wrapper_current(env, host, r)) {
-      struct dvm_object *object = dvm__obj(vm, r);
-      if (object && object->kind == DVM_OBJ_ARRAY && object->elem_kind != 'L' &&
-          object->length && object->data)
-        ARRAY_REGION(env, Set, object->elem_kind, (jobject)(uintptr_t)host,
-                     (jsize)object->length, object->data);
-      return (*env)->NewLocalRef(env, (jobject)(uintptr_t)host);
+    /* A managed array can outlive its last JNI local reference. Never
+     * query the class or length of a released slot. */
+    if (jvm_bridge_ref_count(jnienv_get_jvm(env), (jobject)(uintptr_t)host) > 0) {
+      const bool slot_is_class = jvm_described_class_name(jnienv_get_jvm(env), (jobject)(uintptr_t)host) != NULL;
+      struct dvm_class *own = dvm_object_class(vm, r);
+      const bool is_class_obj = own && own->name && !strcmp(own->name, "java/lang/Class");
+      /* The same for an array: a slot that now holds some other object, or an array of another size, is not this
+       * array's.  (The region copy below would run off the end of it.) */
+      bool slot_matches_array = true;
+      if (!slot_is_class) {
+        struct dvm_object *ao = dvm__obj(vm, r);
+        const char *hc = class_name_of(env, (jobject)(uintptr_t)host);
+        const bool host_array = hc && hc[0] == '[';
+        if (ao && ao->kind == DVM_OBJ_ARRAY)
+          slot_matches_array = host_array && (uint32_t)(*env)->GetArrayLength(env, (jobject)(uintptr_t)host) == ao->length;
+        else
+          slot_matches_array = !host_array;
+      }
+      if ((!slot_is_class || is_class_obj) && slot_matches_array && wrapper_current(env, host, r)) {
+        struct dvm_object *object = dvm__obj(vm, r);
+        if (object && object->kind == DVM_OBJ_ARRAY && object->elem_kind != 'L' &&
+            object->length && object->data)
+          ARRAY_REGION(env, Set, object->elem_kind, (jobject)(uintptr_t)host,
+                       (jsize)object->length, object->data);
+        return (*env)->NewLocalRef(env, (jobject)(uintptr_t)host);
+      }
     }
     struct dvm_object *stale = dvm__obj(vm, r);
     if (stale) stale->host_handle = 0;
@@ -1909,8 +1904,8 @@ static bool hook_call_external(void *user, struct dvm *vm, const char *class_nam
   if (!env)
     return hook_call_external_inner(user, vm, class_name, method, sig, self,
                                     args, nargs, out);
-  struct bridge_frame frame = { .prev = g_bridge_frame };
-  g_bridge_frame = &frame;
+  struct bridge_frame frame;
+  bridge_begin(&frame);
   const bool ok = hook_call_external_inner(user, vm, class_name, method, sig,
                   self, args, nargs, out);
   bridge_end(vm, env, &frame);
@@ -1990,8 +1985,8 @@ static bool hook_native_activity(void *user, struct dvm *vm, int stage,
   (void)user;
   JNIEnv *env = current_env();
   if (!g_guest_activity || !env) return false;
-  struct bridge_frame frame = { .prev = g_bridge_frame };
-  g_bridge_frame = &frame;
+  struct bridge_frame frame;
+  bridge_begin(&frame);
   jobject self = to_jobject(vm, env, activity);
   unsigned gil = dvm_gil_unlock_all(vm);
   bool done = g_guest_activity(stage, self);
@@ -2006,15 +2001,14 @@ static bool hook_call_native(void *user, struct dvm *vm, const char *class_name,
                              union dvm_value *out)
 {
   (void)user;
-  if (!g_guest_native || !current_env()) return false;
-
   JNIEnv *env = current_env();
+  if (!g_guest_native || !env) return false;
   /* Receiver and argument conversion creates JNI locals before the guest
    * native frame opens. Release those locals when this invocation returns,
    * including NewLocalRef for objects that already have a host binding. */
   if ((*env)->PushLocalFrame(env, nargs + 1) != JNI_OK) return false;
-  struct bridge_frame frame = { .prev = g_bridge_frame };
-  g_bridge_frame = &frame;
+  struct bridge_frame frame;
+  bridge_begin(&frame);
 
   jvalue jargs[LUNARIA_JNI_MAX_ARGS];
   jobject array_roots[LUNARIA_JNI_MAX_ARGS] = {0};
@@ -2268,6 +2262,255 @@ builtin_ue_start_receiver(struct dvm *vm, dvm_ref self,
   return true;
 }
 
+/* Tracing collection of the interpreter heap. The heap does not move; what is
+ * found unreachable is condemned, and freed by the next collection unless
+ * something used it in between (see dvm__obj()).
+ *
+ * Roots: JNI local and global references, pinned objects, class fields, Java
+ * frames (including those of parked threads), and, searched word by word, the
+ * C stacks of all threads that were in the VM and the static data of this
+ * library. Native payload owners stay roots until their resource closes. */
+struct heap_mark {
+  struct dvm *vm;
+  uint64_t *seen;
+  dvm_ref *work;
+  uint32_t count, cursor;
+  uint64_t *frames;
+  size_t frame_cap;
+  struct dvm_class *reference;
+  int referent_slot;
+  uint32_t references;   /* Reference objects, kept in the consumed prefix of `work` */
+};
+
+static bool heap_seen(const struct heap_mark *mark, dvm_ref ref)
+{
+  return (mark->seen[ref / 64] >> (ref % 64)) & 1;
+}
+
+static bool heap_frame_live(const struct heap_mark *mark,uint64_t serial)
+{
+  size_t at=(size_t)serial & (mark->frame_cap-1);
+  while (mark->frames[at] && mark->frames[at]!=serial) at=(at+1)&(mark->frame_cap-1);
+  return mark->frames[at]!=0;
+}
+static void heap_visit(dvm_ref ref,void *context)
+{
+  struct heap_mark *mark=context;
+  struct dvm_object *object=dvm__heap_slot(mark->vm,ref);
+  if (!object || heap_seen(mark,ref) || !object->live) return;
+  object->live=DVM_LIVE;
+  mark->seen[ref / 64] |= UINT64_C(1) << (ref % 64);
+  mark->work[mark->count++]=ref;
+}
+static __attribute__((no_sanitize("address"))) void heap_scan(const void *data,size_t size,void *context)
+{
+  const struct heap_mark *mark=context;
+  const uint32_t *words=data,limit=mark->vm->heap_size;
+  for (size_t i=0; i<size/sizeof *words; ++i)
+    if (words[i]-1<limit) heap_visit(words[i],context);
+}
+/* The JVM's own state is large, holds no references and is mostly untouched. */
+static void heap_scan_image(const void *data,size_t size,void *context)
+{
+  const uint8_t *from=data,*to=from+size,*skip=(const uint8_t *)&luna_vm,*resume=skip+sizeof luna_vm;
+  if (skip>=from && resume<=to) {
+    heap_scan(from,(size_t)(skip-from),context);
+    from=resume;
+  }
+  heap_scan(from,(size_t)(to-from),context);
+}
+
+static void heap_mark_roots(struct heap_mark *mark,JNIEnv *env)
+{
+  struct dvm *vm=mark->vm;
+  struct jvm *jvm=jnienv_get_jvm(env);
+  heap_scan(vm,sizeof *vm,mark);
+  luna_os_image_data((const void *)(uintptr_t)heap_mark_roots,heap_scan_image,mark);
+  for (int i=0; i<LUNA_VM_ARMX_BASE; ++i) {
+    const void *state=atomic_load_explicit(&luna_vm.module[i],memory_order_acquire);
+    if (state && i>=LUNA_VM_DVM && i!=LUNA_VM_JVM && i!=LUNA_VM_JVM_FIELDS) heap_scan(state,luna_os_heap_size(state),mark);
+  }
+  dvm__visit_thread_stacks(heap_scan,mark);
+  dvm_runtime_visit_native_refs(vm,heap_visit,mark);
+  for (int i=0; i<vm->npending; ++i) {
+    heap_visit(vm->pending_threads[i],mark);
+    heap_visit(vm->pending_looper[i],mark);
+    heap_visit(vm->pending_owner[i],mark);
+    heap_visit(vm->pending_token[i],mark);
+  }
+  for (size_t i=0; i<vm->shutdown_hook_count; ++i) heap_visit(vm->shutdown_hooks[i],mark);
+  for (size_t i=0; i<vm->nlayout_observers; ++i) heap_visit(vm->layout_observers[i],mark);
+  for (size_t i=0; i<vm->nactive_object_animators; ++i) heap_visit(vm->active_object_animators[i],mark);
+  for (size_t i=0; i<vm->nnetwork_callbacks; ++i) {
+    heap_visit(vm->network_callbacks[i].callback,mark);
+    heap_visit(vm->network_callbacks[i].network,mark);
+  }
+  for (int i=0; i<vm->ndexes; ++i) {
+    const struct dvm_dex *dex=vm->dexes[i];
+    heap_visit(dex->defining_loader,mark);
+    heap_visit(dex->java_dex_file,mark);
+    if (dex->string_cache) heap_scan(dex->string_cache,dex->file.string_ids_size*sizeof *dex->string_cache,mark);
+  }
+  for (int i=0; i<vm->nclasses; ++i) {
+    const struct dvm_class *cls=vm->classes[i];
+    heap_visit(cls->class_object,mark);
+    heap_visit(cls->defining_loader,mark);
+    heap_visit(cls->type_parameters,mark);
+    heap_visit(cls->enum_constants,mark);
+    for (int k=0; cls->sslots && cls->sfields && k<cls->nsfields; ++k) {
+      const struct dvm_field *field=&cls->sfields[k];
+      if (field->kind=='L') heap_visit(cls->sslots[field->slot].l,mark);
+    }
+  }
+  for (const struct dvm_call_frame *frame=vm->live_frames; frame; frame=frame->live_next) {
+    heap_visit(frame->self,mark);
+    heap_scan(frame->arguments,(size_t)frame->argument_count*sizeof(uint32_t),mark);
+    heap_scan(frame->registers,(size_t)frame->register_count*sizeof(uint32_t),mark);
+    if (frame->result) heap_visit((dvm_ref)*frame->result,mark);
+    for (const struct dvm_local_root *root=frame->locals; root; root=root->next) heap_visit(root->ref,mark);
+  }
+  for (dvm_ref ref=1; ref<=vm->heap_size; ++ref) {
+    const struct dvm_object *object=dvm__heap_slot(vm,ref);
+    if (!object->live) continue;
+    const unsigned owned=object->host_binding_owned ? 1u : 0u;
+    if (object->pins>owned || object->unrooted || object->monitor_depth ||
+        dvm_runtime_payload_has_external_roots(object) ||
+        (object->host_handle && wrapper_current(env,object->host_handle,ref) &&
+         jvm_bridge_ref_count(jvm,(jobject)(uintptr_t)object->host_handle)>(int)owned) ||
+        (object->builtin_frame && heap_frame_live(mark,object->builtin_frame)))
+      heap_visit(ref,mark);
+  }
+}
+
+/* Everything the queued objects lead to, except the referent of a Reference:
+ * that can only be tested once all strong edges have been followed. */
+static void heap_trace(struct heap_mark *mark)
+{
+  for (; mark->cursor<mark->count; ++mark->cursor) {
+    dvm_ref ref=mark->work[mark->cursor];
+    const struct dvm_object *object=dvm__heap_slot(mark->vm,ref);
+    if (object->cls) {
+      heap_visit(object->cls->class_object,mark);
+      heap_visit(object->cls->defining_loader,mark);
+    }
+    if (object->slots) {
+      bool is_reference=false;
+      for (const struct dvm_class *cls=object->cls; cls; cls=cls->super) is_reference|=cls==mark->reference;
+      /* Host classes keep some references in integer fields. */
+      const size_t referent=is_reference ? (size_t)mark->referent_slot : SIZE_MAX;
+      for (size_t i=0; i<(size_t)object->cls->islots; ++i)
+        if (i!=referent) heap_visit(object->slots[i].l,mark);
+      if (is_reference) mark->work[mark->references++]=ref;
+    }
+    if (object->kind==DVM_OBJ_ARRAY && object->elem_kind=='L' && object->data) {
+      const dvm_ref *items=object->data;
+      for (uint32_t i=0; i<object->length; ++i) heap_visit(items[i],mark);
+    }
+    dvm_runtime_visit_payload_refs(object,heap_visit,mark);
+  }
+}
+
+static void collect_garbage(struct dvm *vm,JNIEnv *env)
+{
+  static uint64_t last_allocation;
+  if (!env || !*env || !vm->heap_step) return;
+  struct jvm *jvm=jnienv_get_jvm(env);
+  uint64_t allocations=0;
+  const bool many_bindings=jvm_live_objects(jvm,&allocations)>=49152 && allocations-last_allocation>=4096;
+  if (!many_bindings && vm->heap_allocated<vm->heap_limit) return;
+  const bool trace=dvm__env("LUNARIA_TRACE_GC")!=NULL;
+  const uint64_t began=trace ? luna_os_monotonic_ns() : 0;
+  last_allocation=allocations;
+  const uint64_t allocated=vm->heap_allocated;
+  vm->heap_allocated=0;
+  struct heap_mark mark={.vm=vm,.frame_cap=16,.reference=dvm_find_class(vm,"java/lang/ref/Reference")};
+  mark.referent_slot=dvm__field_slot(vm,mark.reference,"referent","Ljava/lang/Object;");
+  const dvm_ref heap_size=vm->heap_size;
+  size_t frames=0;
+  for (const struct dvm_call_frame *f=vm->live_frames; f; f=f->live_next) ++frames;
+  while (mark.frame_cap<frames*2) mark.frame_cap*=2;
+  mark.frames=calloc(mark.frame_cap,sizeof *mark.frames);
+  mark.seen=calloc(heap_size / 64 + 1, sizeof *mark.seen);
+  mark.work=malloc(((size_t)heap_size+1)*sizeof *mark.work);
+  if (!mark.frames || !mark.seen || !mark.work) {
+    free(mark.frames);
+    free(mark.seen);
+    free(mark.work);
+    return;
+  }
+  for (const struct dvm_call_frame *f=vm->live_frames; f; f=f->live_next) {
+    size_t at=(size_t)f->serial & (mark.frame_cap-1);
+    while (mark.frames[at]) at=(at+1)&(mark.frame_cap-1);
+    mark.frames[at]=f->serial;
+  }
+  jvm_binding_collection_begin();
+  heap_mark_roots(&mark,env);
+  heap_trace(&mark);
+
+  unsigned cleared=0,released=0,condemned=0,freed=0;
+  for (uint32_t i=0; i<mark.references; ++i) {
+    dvm_ref ref=mark.work[i];
+    struct dvm_object *object=dvm__heap_slot(vm,ref);
+    dvm_ref target=object->slots[mark.referent_slot].l;
+    if (!target || target>heap_size || heap_seen(&mark,target)) continue;
+    if (dvm_runtime_enqueue_discovered_reference(vm,ref)) {
+      object->slots[mark.referent_slot].l=0;
+      ++cleared;
+    } else heap_visit(target,&mark);
+  }
+  for (dvm_ref ref=1; ref<=heap_size; ++ref) {
+    struct dvm_object *object=dvm__heap_slot(vm,ref);
+    if (!object->live || heap_seen(&mark,ref) || !object->host_handle) continue;
+    uint32_t handle=object->host_handle;
+    if (!object->host_binding_owned || !wrapper_current(env,handle,ref) ||
+        !jvm_release_unreachable_binding(jvm,(jobject)(uintptr_t)handle,
+                                         object->cls && object->cls->dex)) {
+      heap_visit(ref,&mark);
+      continue;
+    }
+    object->host_handle=0;
+    object->host_binding_owned=false;
+    forget_wrapper(handle,ref);
+    if (object->pins) --object->pins;
+    ++released;
+  }
+  jvm_binding_collection_end();
+  /* What a kept referent or binding leads to stays as well. */
+  heap_trace(&mark);
+
+  uint64_t live_bytes=0;
+  for (dvm_ref ref=1; ref<=heap_size; ++ref) {
+    struct dvm_object *object=dvm__heap_slot(vm,ref);
+    if (!object->live) continue;
+    if (object->live==DVM_CONDEMNED) {
+      dvm__heap_free(vm,ref);
+      ++freed;
+      continue;
+    }
+    if (!heap_seen(&mark,ref)) {
+      object->live=DVM_CONDEMNED;
+      ++condemned;
+    }
+    live_bytes+=dvm__object_bytes(object);
+  }
+  free(mark.work);
+  free(mark.seen);
+  free(mark.frames);
+  static int often=-1;
+  if (often<0) often=getenv("LUNARIA_DVM_GC")!=NULL;
+  vm->heap_limit=!often && live_bytes/2>vm->heap_step ? live_bytes/2 : vm->heap_step;
+  if (trace)
+    fprintf(stderr,"[gc] %.1f ms, after %llu MB: %u reachable, %u condemned, %u freed, %u bindings released, "
+                   "%u references cleared, %llu MB held\n",(double)(luna_os_monotonic_ns()-began)/1e6,
+            (unsigned long long)(allocated>>20),mark.count,condemned,freed,released,cleared,
+            (unsigned long long)(live_bytes>>20));
+}
+
+static void hook_collect(struct dvm *vm)
+{
+  collect_garbage(vm,current_env());
+}
+
 static struct dvm *vm_get(void)
 {
   if (g_tried) return g_vm;
@@ -2282,6 +2525,7 @@ static struct dvm *vm_get(void)
   }
 
   struct dvm_hooks hooks = {
+    .collect = hook_collect,
     .call_external = hook_call_external,
     .new_external = hook_new_external,
     .get_external_static = hook_get_external_static,
@@ -2297,7 +2541,7 @@ static struct dvm *vm_get(void)
   int n = 0;
   const char *base_apk = getenv("ANDROID_APK_FILE");
   if (base_apk && *base_apk) {
-    n = dvm_add_apk_archive(g_vm, base_apk, lunaria_android_apk_path());
+    n = dvm_add_apk_archive(g_vm, base_apk, lunaria_android_apk_path(), true);
     const char *splits = getenv("ANDROID_SPLIT_APKS");
     for (const char *p = splits; n >= 0 && p && *p; ) {
       const char *end = strchr(p, ';');
@@ -2309,7 +2553,7 @@ static struct dvm *vm_get(void)
         int length = snprintf(guest, sizeof guest, "%s/split_%.*s.apk",
                               lunaria_android_apk_dir(), (int)(bar - p), p);
         int count = host && length >= 0 && length < (int)sizeof guest
-                    ? dvm_add_apk_archive(g_vm, host, guest) : -1;
+                    ? dvm_add_apk_archive(g_vm, host, guest, true) : -1;
         free(host);
         if (count < 0) {
           n = -1;
@@ -2379,151 +2623,6 @@ static void trace_jni_lifetime(const char *class_name,const char *method,
           g_nwrappers,g_nwrappers-before,handled,class_name,method,sig ? sig : "");
 }
 
-/* Reclaim JNI bindings according to managed reachability. The interpreter
- * heap is non-moving; releasing an unreachable binding never invalidates a
- * VM address. JNI local/global references, pinned runtime roots, class fields,
- * Java frames (including parked threads) and native collections are roots.
- * Native payload owners stay conservative roots until their resource closes. */
-struct binding_mark {
-  struct dvm *vm;
-  unsigned char *seen;
-  dvm_ref *work;
-  uint32_t count;
-  uint64_t *frames;
-  size_t frame_cap;
-};
-static bool binding_frame_live(const struct binding_mark *mark,uint64_t serial)
-{
-  size_t at=(size_t)serial & (mark->frame_cap-1);
-  while (mark->frames[at] && mark->frames[at]!=serial) at=(at+1)&(mark->frame_cap-1);
-  return mark->frames[at]!=0;
-}
-static void binding_visit(dvm_ref ref,void *context)
-{
-  struct binding_mark *mark=context;
-  if (!ref || ref>mark->vm->heap_size || mark->seen[ref] || !dvm__obj(mark->vm,ref)) return;
-  mark->seen[ref]=1;
-  mark->work[mark->count++]=ref;
-}
-static void binding_scan_words(struct binding_mark *mark,const void *data,size_t size)
-{
-  const unsigned char *bytes=data;
-  for (size_t i=0; i+sizeof(uint32_t)<=size; i+=sizeof(uint32_t)) {
-    uint32_t ref;
-    memcpy(&ref,bytes+i,sizeof ref);
-    binding_visit(ref,mark);
-  }
-}
-static void collect_managed_bindings(struct dvm *vm,JNIEnv *env)
-{
-  static uint64_t last_allocation;
-  struct jvm *jvm=jnienv_get_jvm(env);
-  uint64_t allocations=0;
-  if (jvm_live_objects(jvm,&allocations)<(dvm__env("LUNARIA_TRACE_JNI_GC")?1500:49152) || allocations-last_allocation<4096) return;
-  last_allocation=allocations;
-  struct binding_mark mark={.vm=vm,.frame_cap=16};
-  size_t frames=0;
-  for (const struct dvm_call_frame *f=vm->live_frames; f; f=f->live_next) ++frames;
-  while (mark.frame_cap<frames*2) mark.frame_cap*=2;
-  mark.frames=calloc(mark.frame_cap,sizeof *mark.frames);
-  if (!mark.frames) return;
-  for (const struct dvm_call_frame *f=vm->live_frames; f; f=f->live_next) {
-    size_t at=(size_t)f->serial & (mark.frame_cap-1);
-    while (mark.frames[at]) at=(at+1)&(mark.frame_cap-1);
-    mark.frames[at]=f->serial;
-  }
-  mark.seen=calloc((size_t)vm->heap_size+1,1);
-  mark.work=malloc(((size_t)vm->heap_size+1)*sizeof *mark.work);
-  if (!mark.seen || !mark.work) {free(mark.seen);free(mark.work);free(mark.frames);return;}
-  jvm_binding_collection_begin();
-  /* Conservatively include scalar runtime roots as well as explicit queues.
-   * Ambiguous integer words can retain an object, never discard a live one. */
-  binding_scan_words(&mark,vm,sizeof *vm);
-  for (int i=0; i<vm->npending; ++i) {
-    binding_visit(vm->pending_threads[i],&mark);
-    binding_visit(vm->pending_looper[i],&mark);
-    binding_visit(vm->pending_owner[i],&mark);
-    binding_visit(vm->pending_token[i],&mark);
-  }
-  for (size_t i=0; i<vm->shutdown_hook_count; ++i) binding_visit(vm->shutdown_hooks[i],&mark);
-  for (size_t i=0; i<vm->nlayout_observers; ++i) binding_visit(vm->layout_observers[i],&mark);
-  for (size_t i=0; i<vm->nactive_object_animators; ++i) binding_visit(vm->active_object_animators[i],&mark);
-  for (size_t i=0; i<vm->nnetwork_callbacks; ++i) {
-    binding_visit(vm->network_callbacks[i].callback,&mark);
-    binding_visit(vm->network_callbacks[i].network,&mark);
-  }
-  for (int i=0; i<vm->nclasses; ++i) {
-    const struct dvm_class *cls=vm->classes[i];
-    binding_visit(cls->class_object,&mark);
-    binding_visit(cls->defining_loader,&mark);
-    binding_visit(cls->type_parameters,&mark);
-    for (int k=0; cls->sslots && k<cls->nsslots; ++k) binding_visit(cls->sslots[k].l,&mark);
-  }
-  for (const struct dvm_call_frame *frame=vm->live_frames; frame; frame=frame->live_next) {
-    binding_visit(frame->self,&mark);
-    binding_scan_words(&mark,frame->arguments,(size_t)frame->argument_count*sizeof(uint32_t));
-    binding_scan_words(&mark,frame->registers,(size_t)frame->register_count*sizeof(uint32_t));
-    if (frame->result) binding_visit((dvm_ref)*frame->result,&mark);
-    for (const struct dvm_local_root *root=frame->locals; root; root=root->next) binding_visit(root->ref,&mark);
-  }
-  unsigned why[5]={0,0,0,0,0};
-  for (dvm_ref ref=1; ref<=vm->heap_size; ++ref) {
-    const struct dvm_object *object=dvm__obj(vm,ref);
-    if (!object) continue;
-    const unsigned owned=object->host_binding_owned ? 1u : 0u;
-    bool root=object->pins>owned || object->monitor_depth ||
-              (object->data && object->kind!=DVM_OBJ_ARRAY);
-    if (object->host_binding_owned) {
-      why[0]+=object->pins>owned;
-      why[1]+=object->monitor_depth!=0;
-      why[2]+=object->data && object->kind!=DVM_OBJ_ARRAY;
-    }
-    if (object->host_handle && wrapper_current(env,object->host_handle,ref) &&
-        jvm_bridge_ref_count(jvm,(jobject)(uintptr_t)object->host_handle)>(int)owned) {
-      root=true;
-      why[3]+=object->host_binding_owned;
-    }
-    if (object->builtin_frame && binding_frame_live(&mark,object->builtin_frame)) {
-      root=true;
-      why[4]+=object->host_binding_owned;
-    }
-    if (root) binding_visit(ref,&mark);
-  }
-  if (dvm__env("LUNARIA_TRACE_JNI_GC"))
-    fprintf(stderr,"[dvm-jni] binding roots among owned: pins=%u monitor=%u payload=%u bridge-refs=%u frame=%u\n",
-            why[0],why[1],why[2],why[3],why[4]);
-  for (uint32_t cursor=0; cursor<mark.count; ++cursor) {
-    const struct dvm_object *object=dvm__obj(vm,mark.work[cursor]);
-    if (object->slots && object->cls)
-      for (int i=0; i<object->cls->islots; ++i) binding_visit(object->slots[i].l,&mark);
-    if (object->kind==DVM_OBJ_ARRAY && object->elem_kind=='L' && object->data) {
-      const dvm_ref *items=object->data;
-      for (uint32_t i=0; i<object->length; ++i) binding_visit(items[i],&mark);
-    }
-    dvm_runtime_visit_payload_refs(object,binding_visit,&mark);
-  }
-  unsigned released=0;
-  for (dvm_ref ref=1; ref<=vm->heap_size; ++ref) {
-    struct dvm_object *object=dvm__obj(vm,ref);
-    if (mark.seen[ref] || !object || !object->host_binding_owned || !object->host_handle) continue;
-    uint32_t handle=object->host_handle;
-    if (!wrapper_current(env,handle,ref) ||
-        !jvm_release_unreachable_binding(jvm,(jobject)(uintptr_t)handle,
-                                         object->cls && object->cls->dex)) continue;
-    object->host_handle=0;
-    object->host_binding_owned=false;
-    forget_wrapper(handle,ref);
-    dvm_unpin(vm,ref);
-    ++released;
-  }
-  jvm_binding_collection_end();
-  free(mark.work);
-  free(mark.seen);
-  free(mark.frames);
-  if (released) fprintf(stderr,"[dvm-jni] collected %u unreachable managed bindings (%zu JNI objects live)\n",
-                        released,jvm_live_objects(jvm,NULL));
-}
-
 static bool dvm_jni_invoke_locked(JNIEnv *env, const char *class_name, const char *method,
                                   const char *sig, jobject self, bool is_static,
                                   va_list *ap, const jvalue *jargs, jvalue *out, bool nonvirtual)
@@ -2534,7 +2633,7 @@ static bool dvm_jni_invoke_locked(JNIEnv *env, const char *class_name, const cha
   JNIEnv *saved = g_env;
   g_env = env;
   if (env) g_env_any = env;
-  collect_managed_bindings(vm,env);
+  collect_garbage(vm,env);
   const size_t wrappers_before=g_nwrappers;
   struct dvm_method *m = find(vm, class_name, method, sig);
   struct borrowed_imports imports= {.previous=g_borrowed_imports};

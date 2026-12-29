@@ -10,14 +10,10 @@
 #include <mcl/container/intrusive_list.hpp>
 #include <mcl/stdint.hpp>
 
+#include "dynarmic/ir/opcodes.h"
 #include "dynarmic/ir/value.h"
 
 namespace Dynarmic::IR {
-
-enum class Opcode;
-enum class Type;
-
-constexpr size_t max_arg_count = 4;
 
 /**
  * A representation of a microinstruction. A single ARM/Thumb instruction may be
@@ -102,6 +98,10 @@ public:
     /// Determines whether or not this instruction causes a CPU exception.
     bool CausesCPUException() const;
 
+    /// Determines whether or not this instruction is a store that the preceding
+    /// trace side exit performs on its way out (see A64GetSetElimination).
+    bool IsExitStore() const;
+
     /// Determines whether or not this instruction is a SetCheckBit operation.
     bool IsSetCheckBitOperation() const;
 
@@ -131,7 +131,7 @@ public:
     /// Get the type this instruction returns.
     Type GetType() const;
     /// Get the number of arguments this instruction has.
-    size_t NumArgs() const;
+    size_t NumArgs() const { return GetNumArgsOf(op); }
 
 #ifdef NDEBUG
     // The checks live in the out-of-line debug build; the release body is a
@@ -164,5 +164,23 @@ private:
     // Linked list of pseudooperations associated with this instruction.
     Inst* next_pseudoop = nullptr;
 };
+
+inline bool Value::IsIdentity() const {
+    return type == Type::Opaque && inner.inst->GetOpcode() == Opcode::Identity;
+}
+
+inline bool Value::IsImmediate() const {
+    return type != Type::Opaque || (IsIdentity() && IsImmediateIdentity());
+}
+
+inline Type Value::GetType() const {
+    if (type != Type::Opaque)
+        return type;
+    return IsIdentity() ? GetTypeIdentity() : GetTypeOf(inner.inst->GetOpcode());
+}
+
+inline Type Inst::GetType() const {
+    return op == Opcode::Identity ? args[0].GetType() : GetTypeOf(op);
+}
 
 }  // namespace Dynarmic::IR

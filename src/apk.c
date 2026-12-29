@@ -14,11 +14,11 @@
 #define _FILE_OFFSET_BITS 64
 #endif
 #include "lunaria_os.h"
+#include "luna_vm.h"
 #include "arm_exec.h"
 #include "lunaria_file.h"
 #include "dvm/dvm_lib.h"
 #include "luna_boot.h"
-#include "luna_google.h"
 #include "jvm/jvm.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,6 +41,7 @@
 extern char **environ;
 #endif
 #define APK_PATH 4096
+#define ZIP_MAX_ENTRIES 1000000
 #define APK_META 65536
 #define APK_MAX_MANIFEST (16u*1024u*1024u)
 static int android_system_fonts(const char *root);
@@ -156,12 +157,22 @@ static uint64_t le64(const unsigned char *p)
 struct zip_entry {
   char *name;
   uint64_t offset, compressed, size;
-  uint32_t crc, attrs;
-  uint16_t method, flags;
+  uint32_t crc;
+  uint16_t method;
+  bool encrypted, symlink;
+};
+/* Keep names stable while indexing, including AAB path suffixes. */
+struct zip_name_block {
+  struct zip_name_block *previous;
+  size_t available;
+  char data[];
 };
 struct zip {
   FILE *f;
+  struct zip_name_block *blocks;
   struct zip_entry *entries;
+  struct zip_entry *manifest, *bundle_manifest;
+  bool bundle_config;
   size_t count;
   uint64_t size, origin;
 };
@@ -170,123 +181,237 @@ static int zip_seek(struct zip *z, uint64_t offset)
   if (offset > z->size || offset > UINT64_MAX - z->origin) return -1;
   return seek_file(z->f, z->origin + offset);
 }
+static void zip_clear_index(struct zip *z)
+{
+  while (z->blocks) {
+    struct zip_name_block *block = z->blocks;
+    z->blocks = block->previous;
+    free(block);
+  }
+  free(z->entries);
+  *z = (struct zip){.f = z->f, .size = z->size, .origin = z->origin};
+}
 static void zip_close(struct zip *z)
 {
-  if (z->f)
-    fclose(z->f);
-  for (size_t i = 0; i < z->count; i++)
-    free(z->entries[i].name);
-  free(z->entries);
-  memset(z, 0, sizeof *z);
+  zip_clear_index(z);
+  if (z->f) fclose(z->f);
+  *z = (struct zip){0};
 }
-/* Index a bounded ZIP view, including a stored APK inside an XAPK. */
-static int zip_index(struct zip *z, const char *path)
+/* ZIP64 stores only the fields whose central header has a sentinel,
+ * in uncompressed size, compressed size, local header offset order. */
+static bool zip_extra(struct zip_entry *e, const unsigned char *extra, size_t size)
 {
-  if (z->size < 22) goto fail;
-  size_t tail = (size_t)(z->size < 65557 ? z->size : 65557);
-  unsigned char *buf = malloc(tail);
-  if (!buf)
-    goto fail;
-  if (zip_seek(z, z->size - tail) || fread(buf, 1, tail, z->f) != tail) {
-    free(buf);
-    goto fail;
-  }
-  size_t end = tail - 22;
-  for (;;) {
-    if (le32(buf + end) == 0x06054b50 && end + 22 + le16(buf + end + 20) == tail)
-      break;
-    if (!end) {
-      free(buf);
-      goto fail;
+  bool have64 = false;
+  while (size >= 4) {
+    size_t len = le16(extra + 2);
+    if (len > size - 4) return false;
+    if (le16(extra) == 1) {
+      uint64_t *fields[] = {&e->size, &e->compressed, &e->offset};
+      size_t at = 0;
+      for (size_t i = 0; i < 3; ++i) {
+        if (*fields[i] != UINT32_MAX) continue;
+        if (len - at < 8) return false;
+        *fields[i] = le64(extra + 4 + at);
+        at += 8;
+      }
+      have64 = true;
     }
-    end--;
+    extra += 4 + len;
+    size -= 4 + len;
   }
-  if (le16(buf + end + 4) || le16(buf + end + 6)) {
-    free(buf);
-    goto fail;
+  return have64 || (e->size != UINT32_MAX && e->compressed != UINT32_MAX && e->offset != UINT32_MAX);
+}
+
+static struct arm_zip_metadata zip_metadata(const struct zip_entry *entry)
+{
+  return (struct arm_zip_metadata) {
+    .size = entry->size, .compressed_size = entry->compressed,
+    .crc = entry->crc, .method = entry->method
+  };
+}
+
+/* Java readers consume the directory once. Only extraction needs an index. */
+struct zip_listing {
+  const char *wanted;
+  struct zip_entry match;
+  bool names_only, manifest_only;
+  char **names;
+  struct arm_zip_metadata *meta;
+};
+
+static char *zip_name_space(struct zip *z, size_t bytes, uint64_t bound)
+{
+  struct zip_name_block *block = z->blocks;
+  if (!block || block->available < bytes) {
+    size_t capacity = bound < 65536 ? (size_t)bound : 65536;
+    if (capacity < bytes) return NULL;
+    block = malloc(sizeof *block + capacity);
+    if (!block) return NULL;
+    block->previous = z->blocks;
+    block->available = capacity;
+    z->blocks = block;
   }
-  uint64_t count = le16(buf + end + 10), cd = le32(buf + end + 16), cd_size = le32(buf + end + 12), eocd = z->size - tail + end;
-  free(buf);
+  block->available -= bytes;
+  return block->data + block->available;
+}
+
+/* Reuse the EOCD search buffer. A returned span lasts until the next refill. */
+struct zip_window {
+  unsigned char *data;
+  uint64_t start, end, limit;
+  size_t capacity;
+};
+static const unsigned char *zip_span(struct zip *z, struct zip_window *w, uint64_t pos, size_t n)
+{
+  if (pos > w->limit || n > w->limit - pos) return NULL;
+  if (n > w->capacity) {
+    unsigned char *data = realloc(w->data, n);
+    if (!data) return NULL;
+    w->data = data;
+    w->capacity = n;
+  }
+  if (pos < w->start || pos + n > w->end) {
+    size_t bytes = w->limit - pos < w->capacity ? (size_t)(w->limit - pos) : w->capacity;
+    if (zip_seek(z, pos) || fread(w->data, 1, bytes, z->f) != bytes) return NULL;
+    w->start = pos;
+    w->end = pos + bytes;
+  }
+  return w->data + (size_t)(pos - w->start);
+}
+
+/* Index a bounded ZIP view, including a stored APK inside an XAPK. */
+static int zip_index(struct zip *z, const char *path, struct zip_listing *list)
+{
+  struct zip_window window = {.limit = z->size};
+  if (z->size < 22) goto fail;
+  /* Most archives have no comment. Search the full 16-bit comment range
+   * only if the last page does not contain a complete end record. */
+  size_t max_tail = z->size < 65557 ? (size_t)z->size : 65557;
+  size_t tail = max_tail < 4096 ? max_tail : 4096;
+  const unsigned char *buf = zip_span(z, &window, z->size - tail, tail);
+  if (!buf) goto fail;
+  const unsigned char *end;
+  for (size_t comment = 0; ; ++comment) {
+    if (comment + 22 > tail) {
+      if (tail == max_tail) goto fail;
+      tail = max_tail;
+      buf = zip_span(z, &window, z->size - tail, tail);
+      if (!buf) goto fail;
+    }
+    end = buf + tail - 22 - comment;
+    if (le32(end) == 0x06054b50 && le16(end + 20) == comment) break;
+  }
+  if (le16(end + 4) || le16(end + 6)) goto fail;
+  uint64_t count = le16(end + 10), cd = le32(end + 16), cd_size = le32(end + 12);
   if (count == 65535 || cd == UINT32_MAX || cd_size == UINT32_MAX) {
-    unsigned char loc[20], rec[56];
-    if (eocd < 20 || zip_seek(z, eocd - 20) || fread(loc, 1, 20, z->f) != 20 || le32(loc) != 0x07064b50 || le32(loc + 4) || le32(loc + 16) != 1)
-      goto fail;
-    if (zip_seek(z, le64(loc + 8)) || fread(rec, 1, 56, z->f) != 56 || le32(rec) != 0x06064b50 || le32(rec + 16) || le32(rec + 20))
-      goto fail;
+    uint64_t eocd = z->size - 22 - le16(end + 20);
+    if (eocd < 20) goto fail;
+    const unsigned char *loc = zip_span(z, &window, eocd - 20, 20);
+    if (!loc || le32(loc) != 0x07064b50 || le32(loc + 4) || le32(loc + 16) != 1) goto fail;
+    const unsigned char *rec = zip_span(z, &window, le64(loc + 8), 56);
+    if (!rec || le32(rec) != 0x06064b50 || le32(rec + 16) || le32(rec + 20)) goto fail;
     count = le64(rec + 32);
     cd_size = le64(rec + 40);
     cd = le64(rec + 48);
   }
-  if (count > 1000000 || cd > z->size || cd_size > z->size - cd || count > SIZE_MAX / sizeof(*z->entries))
+  if (count > ZIP_MAX_ENTRIES || count > cd_size / 47 || cd > z->size || cd_size > z->size - cd || count > SIZE_MAX / sizeof(*z->entries))
     goto fail;
-  z->entries = calloc((size_t)count, sizeof(*z->entries));
-  if (!z->entries)
+  window.limit = cd + cd_size;
+  if (cd_size > window.capacity && !zip_span(z, &window, cd, cd_size < 65536 ? (size_t)cd_size : 65536))
     goto fail;
+  const bool manifests = list && list->manifest_only;
+  if (manifests) {
+    /* Two manifests and the resource table, first occurrence only. */
+    z->entries = malloc(3 * sizeof *z->entries);
+    if (!z->entries) goto fail;
+  } else if (!list) {
+    z->entries = malloc((size_t)count * sizeof *z->entries);
+    if (count && !z->entries) goto fail;
+  } else if (!list->wanted) {
+    list->names = calloc(count + 1, sizeof *list->names);
+    if (!list->names) goto fail;
+    if (!list->names_only) {
+      list->meta = calloc(count + 1, sizeof *list->meta);
+      if (!list->meta) goto fail;
+    }
+  }
+  const size_t wanted = list && list->wanted ? strlen(list->wanted) : 0;
+  bool resources = false;
   uint64_t pos = cd;
   for (uint64_t i = 0; i < count; i++) {
-    unsigned char h[46];
-    if (pos > cd + cd_size || cd + cd_size - pos < 46 || zip_seek(z, pos) || fread(h, 1, 46, z->f) != 46 || le32(h) != 0x02014b50)
-      goto fail;
+    const unsigned char *h = zip_span(z, &window, pos, 46);
+    if (!h || le32(h) != 0x02014b50 || le16(h + 34)) goto fail;
     size_t nl = le16(h + 28), xl = le16(h + 30), cl = le16(h + 32);
-    if (!nl || nl >= APK_PATH || 46 + nl + xl + cl > cd + cd_size - pos)
-      goto fail;
-    struct zip_entry *e = z->entries + z->count++;
-    e->name = malloc(nl + 1);
-    unsigned char *extra = malloc(xl ? xl : 1);
-    if (!e->name || !extra) {
-      free(extra);
-      goto fail;
-    }
-    if (fread(e->name, 1, nl, z->f) != nl || fread(extra, 1, xl, z->f) != xl) {
-      free(extra);
-      goto fail;
-    }
-    e->name[nl] = 0;
-    if (memchr(e->name, 0, nl)) {
-      free(extra);
-      goto fail;
-    }
-    e->flags = le16(h + 8);
+    size_t record = 46 + nl + xl + cl;
+    uint64_t remaining = window.limit - pos;
+    if (!nl || nl >= APK_PATH || record + 47 * (count - i - 1) > remaining) goto fail;
+    struct zip_entry current;
+    struct zip_entry *e = list ? &current : &z->entries[i];
+    e->encrypted = (le16(h + 8) & 1) != 0;
     e->method = le16(h + 10);
     e->crc = le32(h + 16);
     e->compressed = le32(h + 20);
     e->size = le32(h + 24);
-    e->attrs = le32(h + 38);
+    e->symlink = (le16(h + 40) & 0170000) == 0120000;
     e->offset = le32(h + 42);
-    if (le16(h + 34)) {
-      free(extra);
-      goto fail;
+    const unsigned char *name = zip_span(z, &window, pos + 46, nl);
+    if (!name || memchr(name, 0, nl)) goto fail;
+    bool match = false;
+    if (manifests) {
+      e->name = NULL;
+    } else if (list && list->wanted) {
+      match = !list->match.name && nl == wanted && !memcmp(name, list->wanted, nl);
+      e->name = (char *)list->wanted;
+    } else {
+      /* Each remaining 46-byte header contributes only a NUL to storage. */
+      if (list) e->name = list->names[i] = malloc(nl + 1);
+      else e->name = zip_name_space(z, nl + 1, remaining - 45 * (count - i));
+      if (!e->name) goto fail;
+      memcpy(e->name, name, nl);
+      e->name[nl] = 0;
     }
-    bool have64 = false;
-    for (size_t k = 0; k + 4 <= xl;) {
-      size_t len = le16(extra + k + 2);
-      if (len > xl - k - 4) {
-        free(extra);
-        goto fail;
+    if (!list || manifests) {
+      struct zip_entry *slot = manifests ? z->entries + z->count : e;
+      if (nl == sizeof "AndroidManifest.xml" - 1 && !z->manifest &&
+          !memcmp(name, "AndroidManifest.xml", nl)) {
+        z->manifest = slot;
+        if (manifests) e->name = "AndroidManifest.xml";
+      } else if (nl == sizeof "base/manifest/AndroidManifest.xml" - 1 && !z->bundle_manifest &&
+                 !memcmp(name, "base/manifest/AndroidManifest.xml", nl)) {
+        z->bundle_manifest = slot;
+        if (manifests) e->name = "base/manifest/AndroidManifest.xml";
+      } else if (nl == sizeof "BundleConfig.pb" - 1 && !memcmp(name, "BundleConfig.pb", nl))
+        z->bundle_config = true;
+      else if (manifests && nl == sizeof "resources.arsc" - 1 && !resources &&
+               !memcmp(name, "resources.arsc", nl)) {
+        resources = true;
+        e->name = "resources.arsc";
       }
-      if (le16(extra + k) == 1) {
-        size_t at = k + 4, limit = at + len;
-        have64 = true;
-#define ZIP64_FIELD(field) if(e->field==UINT32_MAX){if(limit-at<8){free(extra);goto fail;}e->field=le64(extra+at);at+=8;}
-        ZIP64_FIELD(size) ZIP64_FIELD(compressed) ZIP64_FIELD(offset)
-#undef ZIP64_FIELD
-      }
-      k += 4 + len;
     }
-    free(extra);
-    if (!have64 && (e->size == UINT32_MAX || e->compressed == UINT32_MAX || e->offset == UINT32_MAX))
-      goto fail;
-    if (e->offset > z->size || e->compressed > z->size - e->offset)
-      goto fail;
-    pos += 46 + nl + xl + cl;
+    const unsigned char *extra = xl ? zip_span(z, &window, pos + 46 + nl, xl) : NULL;
+    if ((xl && !extra) || !zip_extra(e, extra, xl) ||
+        e->offset > z->size || e->compressed > z->size - e->offset) goto fail;
+    if (manifests && e->name) z->entries[z->count++] = *e;
+    if (list && list->meta) list->meta[i] = zip_metadata(e);
+    if (match) list->match = *e;
+    pos += record;
   }
+  if (!manifests) z->count = count;
+  free(window.data);
   return 0;
 fail:
+  if (list && !list->wanted) {
+    if (list->names)
+      for (size_t i = 0; list->names[i]; ++i) free(list->names[i]);
+    free(list->names);
+    free(list->meta);
+  }
+  free(window.data);
   zip_close(z);
   return archive_corrupt(path);
 }
 static int zip_open_range(struct zip *z, const char *path,
-                          uint64_t origin, uint64_t size)
+                          uint64_t origin, uint64_t size, struct zip_listing *list)
 {
   memset(z, 0, sizeof *z);
   luna_file_info st;
@@ -298,11 +423,11 @@ static int zip_open_range(struct zip *z, const char *path,
   z->size = size ? size : (uint64_t)st.size - origin;
   z->f = open_file(path, "rb");
   if (!z->f) return apk_error("cannot open %s", path);
-  return zip_index(z, path);
+  return zip_index(z, path, list);
 }
 static int zip_open(struct zip *z, const char *path)
 {
-  return zip_open_range(z, path, 0, 0);
+  return zip_open_range(z, path, 0, 0, NULL);
 }
 static struct zip_entry *zip_find(struct zip *z, const char *name)
 {
@@ -320,74 +445,102 @@ int arm_exec_zip_metadata(const char *archive, const char *name,
   char mapped[APK_PATH];
   const char *path = arm_exec_map_guest_path(archive, mapped, sizeof mapped);
   struct zip zip = {0};
-  if (!path || zip_open(&zip, path)) return 0;
-  const struct zip_entry *entry = zip_find(&zip, name);
-  if (entry) {
-    out->size = entry->size;
-    out->compressed_size = entry->compressed;
-    out->crc = entry->crc;
-    out->method = entry->method;
-  }
-  int found = entry != NULL;
+  struct zip_listing list = {.wanted = name};
+  if (!path || zip_open_range(&zip, path, 0, 0, &list)) return 0;
   zip_close(&zip);
-  return found;
+  if (!list.match.name) return 0;
+  *out = zip_metadata(&list.match);
+  return 1;
 }
 
-/* Every member with its metadata from one index of the archive, in central
- * directory order (ZipFile.entries() order).  Indexing once matters: asking for
- * each member's metadata separately re-indexes the archive per member, which is
- * quadratic for the tens of thousands of entries a bundled APK has. */
-char **arm_exec_zip_entries(const char *archive, struct arm_zip_metadata **meta, size_t *count)
+/* A metadata listing retains central-directory order and duplicates. */
+static char **zip_list(const char *archive, struct arm_zip_metadata **meta, size_t *count)
 {
   if (count) *count = 0;
   if (meta) *meta = NULL;
-  if (!archive || !count || !meta) return NULL;
+  if (!archive || !*archive) return NULL;
   char mapped[APK_PATH];
   const char *path = arm_exec_map_guest_path(archive, mapped, sizeof mapped);
-  struct zip zip = {0};
-  if (!path || zip_open(&zip, path)) return NULL;
-  char **names = calloc(zip.count + 1, sizeof *names);
-  struct arm_zip_metadata *info = calloc(zip.count + 1, sizeof *info);
-  size_t n = 0;
-  for (; names && info && n < zip.count; n++) {
-    const struct zip_entry *e = zip.entries + n;
-    names[n] = strdup(e->name);
-    if (!names[n]) break;
-    info[n].size = e->size;
-    info[n].compressed_size = e->compressed;
-    info[n].crc = e->crc;
-    info[n].method = e->method;
-  }
-  const int complete = names && info && n == zip.count;
+  struct zip zip;
+  struct zip_listing list = {.names_only = !meta};
+  if (!path || zip_open_range(&zip, path, 0, 0, &list)) return NULL;
+  if (count) *count = zip.count;
+  if (meta) *meta = list.meta;
   zip_close(&zip);
-  if (!complete) {
-    for (size_t i = 0; names && i < n; i++) free(names[i]);
-    free(names);
-    free(info);
+  return list.names;
+}
+
+char **arm_exec_zip_entries(const char *archive, struct arm_zip_metadata **meta, size_t *count)
+{
+  if (!count || !meta) {
+    if (count) *count = 0;
+    if (meta) *meta = NULL;
     return NULL;
   }
-  *count = n;
-  *meta = info;
+  return zip_list(archive, meta, count);
+}
+
+static int compare_names(const void *a, const void *b)
+{
+  return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+/* For a nonempty sorted directory return the length of its strictly
+ * increasing prefix. Zero means that entries are out of order. */
+static size_t zip_unique_prefix(char **names, const struct zip_entry *entries, size_t n)
+{
+  size_t prefix = n;
+  const char *previous = names ? names[0] : entries[0].name;
+  for (size_t i = 1; i < n; ++i) {
+    const char *name = names ? names[i] : entries[i].name;
+    int order = strcmp(previous, name);
+    if (order > 0) return 0;
+    if (!order && prefix == n) prefix = i;
+    previous = name;
+  }
+  return prefix;
+}
+
+/* Preserve the sorted, unique names previously returned by std::map. */
+char **arm_exec_zip_list(const char *archive, size_t *count)
+{
+  size_t n;
+  char **names = zip_list(archive, NULL, &n);
+  if (count) *count = n;
+  if (n < 2) return names;
+
+  size_t used = zip_unique_prefix(names, NULL, n);
+  if (!used) {
+    qsort(names, n, sizeof *names, compare_names);
+    used = 1;
+  }
+  for (size_t i = used; i < n; ++i) {
+    if (!strcmp(names[used - 1], names[i])) free(names[i]);
+    else names[used++] = names[i];
+  }
+  names[used] = NULL;
+  if (count) *count = used;
   return names;
 }
 
-/* ZIP paths must stay under the installed tree on all three platforms. */
-static bool entry_safe(const char *name)
+/* Return the last path component (empty for a directory), or NULL for
+ * an invalid path. Keep the same checks on all three platforms. */
+static const char *zip_safe_leaf(const char *name, size_t *length)
 {
-  if (!*name || *name == '/' || strchr(name, '\\') || strchr(name, ':'))
-    return false;
+  if (!*name) return NULL;
   const char *p = name;
   while (*p) {
-    const char *e = strchr(p, '/');
-    size_t n = e ? (size_t)(e - p) : strlen(p);
+    const char *e = p;
+    while (*e && *e != '/') {
+      if ((unsigned char)*e < 32 || *e == '\\' || *e == ':') return NULL;
+      ++e;
+    }
+    size_t n = (size_t)(e - p);
     if (!n || (n == 1 && p[0] == '.') || (n == 2 && p[0] == '.' && p[1] == '.'))
-      return false;
-    for (size_t i = 0; i < n; i++)
-      if ((unsigned char)p[i] < 32)
-        return false;
+      return NULL;
 #ifdef _WIN32
     if (p[n - 1] == '.' || p[n - 1] == ' ')
-      return false;
+      return NULL;
     char part[16];
     size_t b = 0;
     while (b < n && p[b] != '.' && b < sizeof(part) -1) {
@@ -397,13 +550,16 @@ static bool entry_safe(const char *name)
     part[b] = 0;
     if (luna_streq(part, "CON") || luna_streq(part, "PRN") || luna_streq(part, "AUX") || luna_streq(part, "NUL") ||
         (b == 4 && (!strncmp(part, "COM", 3) || !strncmp(part, "LPT", 3)) && part[3] >= '1' && part[3] <= '9'))
-      return false;
+      return NULL;
 #endif
-    if (!e)
-      break;
+    if (!*e) {
+      *length = (size_t)(e - name);
+      return p;
+    }
     p = e + 1;
   }
-  return true;
+  *length = (size_t)(p - name);
+  return p;
 }
 /* Output is streamed: APK/OBB files can be larger than addressable memory. */
 struct extraction_progress {
@@ -426,110 +582,169 @@ static void extraction_report(struct extraction_progress *p, bool force)
           p->files, p->count, p->name ? p->name : "");
   fflush(stderr);
 }
-static int zip_read(struct zip *z, const struct zip_entry *e, FILE *out, unsigned char *memory, size_t capacity, struct extraction_progress *progress)
+/* Stored nested APKs and streamed reads share the same member bounds. */
+static bool zip_data_offset(struct zip *z, const struct zip_entry *e, uint64_t *at)
 {
-  if (e->flags & 1 || !(e->method == 0 || e->method == 8))
-    return apk_error("unsupported ZIP entry: %s", e->name);
   unsigned char h[30];
-  if (zip_seek(z, e->offset) || fread(h, 1, 30, z->f) != 30 || le32(h) != 0x04034b50)
+  if ((!e->method && e->compressed != e->size) ||
+      zip_seek(z, e->offset) || fread(h, 1, sizeof h, z->f) != sizeof h ||
+      le32(h) != 0x04034b50) return false;
+  *at = e->offset + sizeof h + le16(h + 26) + le16(h + 28);
+  return *at <= z->size && e->compressed <= z->size - *at;
+}
+
+enum { ZIP_BLOCK = 65536 };
+/* data is either the file writer's scratch block or the member allocation. */
+static int zip_read(struct zip *z, const struct zip_entry *e, FILE *out,
+                    unsigned char *data, struct extraction_progress *progress,
+                    luna_archive_probe probe)
+{
+  if (e->encrypted || !(e->method == 0 || e->method == 8))
+    return apk_error("unsupported ZIP entry: %s", e->name);
+  uint64_t at;
+  if (!zip_data_offset(z, e, &at) || zip_seek(z, at))
     return archive_corrupt(e->name);
-  uint64_t at = e->offset + 30 + le16(h + 26) + le16(h + 28);
-  if (at > z->size || e->compressed > z->size - at || zip_seek(z, at))
-    return archive_corrupt(e->name);
-  if (memory && e->size > capacity)
-    return -1;
-  unsigned char in[65536], decoded[65536];
-  uint64_t left = e->compressed, total = 0;
+  const bool deflated = e->method == 8;
+
+  unsigned char input[ZIP_BLOCK], overflow;
+  uint64_t left = e->compressed, remaining = e->size;
   uLong crc = crc32(0, NULL, 0);
   z_stream stream = {0};
-  bool ended = e->method == 0;
+  if (deflated && inflateInit2(&stream, -MAX_WBITS) != Z_OK) return -1;
+
   int status = 0;
-  if (e->method == 8 && inflateInit2(&stream, -MAX_WBITS) != Z_OK)
-    return -1;
-  while (left) {
+  bool ended = !deflated;
+  while (left || !ended) {
     if (luna_launcher_cancelled()) {
-      if (e->method == 8) inflateEnd(&stream);
-      return apk_error("installation cancelled");
-    }
-    size_t n = (size_t)(left > sizeof in ? sizeof in : left);
-    if (fread(in, 1, n, z->f) != n) {
-      status = -1;
+      status = apk_error("installation cancelled");
       break;
     }
-    left -= n;
-    stream.next_in = in;
-    stream.avail_in = (uInt)n;
-    do {
-      size_t got = n;
-      const unsigned char *data = in;
-      if (e->method == 8) {
-        stream.next_out = decoded;
-        stream.avail_out = sizeof decoded;
-        int r = inflate(&stream, Z_NO_FLUSH);
-        got = sizeof decoded - stream.avail_out;
-        data = decoded;
-        if (r == Z_STREAM_END) {
-          ended = true;
-          if (left || stream.avail_in) {
-            status = -1;
-            break;
-          }
-        } else if (r == Z_BUF_ERROR && !stream.avail_in && !got)
-          break;
-        else if (r != Z_OK) {
-          status = -1;
-          break;
-        }
+    uInt capacity = ZIP_BLOCK;
+    if (!out) {
+      /* An exact fill may still leave a deflate end marker to consume. */
+      if (!remaining) data = &overflow;
+      capacity = remaining ? (uInt)(remaining < 256 * 1024 ? remaining : 256 * 1024) : 1;
+    }
+    size_t got;
+    if (!deflated) {
+      got = left < capacity ? (size_t)left : capacity;
+      if (fread(data, 1, got, z->f) != got) break;
+      left -= got;
+    } else {
+      if (!stream.avail_in && left) {
+        size_t n = left < sizeof input ? (size_t)left : sizeof input;
+        if (fread(input, 1, n, z->f) != n) break;
+        left -= n;
+        stream.next_in = input;
+        stream.avail_in = (uInt)n;
       }
-      if (total > e->size || got > e->size - total) {
-        status = -1;
-        break;
+      stream.next_out = data;
+      stream.avail_out = capacity;
+      int r = inflate(&stream, Z_NO_FLUSH);
+      if (r != Z_OK && r != Z_STREAM_END) break;
+      got = capacity - stream.avail_out;
+      if (got > remaining) break;
+      if (r == Z_STREAM_END) {
+        if (left || stream.avail_in) break;
+        ended = true;
       }
-      crc = crc32(crc, data, (uInt)got);
-      if (out && fwrite(data, 1, got, out) != got) {
-        if (e->method == 8) inflateEnd(&stream);
-        return apk_error("cannot write %s: %s", e->name, strerror(errno));
-      }
-      if (memory)
-        memcpy(memory + (size_t)total, data, got);
-      total += got;
-      if (progress) {
-        progress->bytes += got;
-        extraction_report(progress, false);
-      }
-      if (e->method == 0 || ended)
-        break;
-    } while (stream.avail_in || stream.avail_out == 0);
-    if (status || (ended && e->method == 8))
+    }
+    /* Inflate may consume input without producing any bytes. Probe only
+     * the first nonempty block, before anything reaches the output file. */
+    if (probe && got && remaining == e->size && probe(data, got, e->size)) {
+      status = LUNA_ARCHIVE_BUFFER;
       break;
+    }
+    crc = crc32(crc, data, (uInt)got);
+    if (out && fwrite(data, 1, got, out) != got) {
+      status = apk_error("cannot write %s: %s", e->name, strerror(errno));
+      break;
+    }
+    if (!out) data += got;
+    remaining -= got;
+    if (progress) {
+      progress->bytes += got;
+      extraction_report(progress, false);
+    }
   }
-  if (e->method == 8) {
-    /* Empty deflate streams still have compressed input. */inflateEnd(&stream);
-  }
-  if (!ended || total != e->size || crc != e->crc)
-    status = -1;
-  return status ? archive_corrupt(e->name) : 0;
+  if (deflated) inflateEnd(&stream);
+  if (status) return status;
+  if (!ended || left || remaining || crc != e->crc) return archive_corrupt(e->name);
+  return 0;
 }
-static unsigned char *zip_memory_limit(struct zip *z, const char *name, size_t *size, size_t limit)
+static int zip_to_file(struct zip *z, const struct zip_entry *e, FILE *out,
+                       struct extraction_progress *progress, luna_archive_probe probe)
 {
-  struct zip_entry *e = zip_find(z, name);
+  unsigned char block[ZIP_BLOCK];
+  return zip_read(z, e, out, block, progress, probe);
+}
+static int zip_write_path(struct zip *z, const struct zip_entry *e, const char *path,
+                          struct extraction_progress *progress)
+{
+  FILE *f = open_file(path, "wb");
+  if (!f) return apk_error("cannot write %s", path);
+  int result = zip_to_file(z, e, f, progress, NULL);
+  if (fclose(f)) result = -1;
+  if (result) luna_file_unlinkat(LUNA_AT_FDCWD, path, 0);
+  return result;
+}
+static unsigned char *zip_entry_memory(struct zip *z, const struct zip_entry *e, size_t *size, size_t limit)
+{
   if (!e || e->size > limit || e->size >= SIZE_MAX)
     return NULL;
   unsigned char *data = malloc((size_t)e->size + 1);
   if (!data)
     return NULL;
-  if (zip_read(z, e, NULL, data, (size_t)e->size, NULL)) {
+  if (zip_read(z, e, NULL, data, NULL, NULL)) {
     free(data);
     return NULL;
   }
   data[e->size] = 0;
-  *size = (size_t)e->size;
+  if (size) *size = (size_t)e->size;
   return data;
 }
+
+/* One-off ZipFile reads retain only the first matching directory record. */
+unsigned char *luna_archive_read_path(const char *path, const char *name, size_t *size)
+{
+  if (!path || !name || !*name) return NULL;
+  struct zip z;
+  struct zip_listing list = {.wanted = name};
+  if (zip_open_range(&z, path, 0, 0, &list)) return NULL;
+  unsigned char *data = list.match.name ? zip_entry_memory(&z, &list.match, size, SIZE_MAX) : NULL;
+  zip_close(&z);
+  return data;
+}
+
+/* A stored member that lies on this boundary of the file is mapped, any other is
+ * read. */
+static bool zip_entry_view(struct zip *z, const struct zip_entry *e, struct luna_view *view,
+                           unsigned align, size_t limit)
+{
+  memset(view, 0, sizeof *view);
+  uint64_t at;
+  if (!e || e->size > limit) return false;
+  if (!e->encrypted && !e->method && zip_data_offset(z, e, &at) && (z->origin + at) % align == 0 &&
+      luna_view_map_fd(view, fileno(z->f), z->origin + at, e->size)) return true;
+  view->base = zip_entry_memory(z, e, &view->size, limit);
+  view->data = view->base;
+  return view->data != NULL;
+}
+bool luna_archive_view(struct luna_view *view, const char *path, const char *name)
+{
+  memset(view, 0, sizeof *view);
+  struct zip z;
+  struct zip_listing list = {.wanted = name};
+  if (zip_open_range(&z, path, 0, 0, &list)) return false;
+  const bool found = list.match.name && zip_entry_view(&z, &list.match, view, 4, SIZE_MAX);
+  zip_close(&z);
+  return found;
+}
+
 /* Host package readers share one checked central-directory index. */
 struct zip *luna_archive_open(const char *path)
 {
-  struct zip *archive = calloc(1, sizeof *archive);
+  struct zip *archive = malloc(sizeof *archive);
   if (archive && zip_open(archive, path)) {
     free(archive);
     return NULL;
@@ -547,13 +762,67 @@ const char *luna_archive_name(const struct zip *archive, size_t index)
 }
 unsigned char *luna_archive_read(struct zip *archive, const char *name, size_t *size)
 {
-  return zip_memory_limit(archive, name, size, SIZE_MAX);
+  return zip_entry_memory(archive, zip_find(archive, name), size, SIZE_MAX);
 }
-static unsigned char *zip_memory(struct zip *z, const char *name, size_t *size)
+static bool zip_name_seen(const struct zip *z, const char *name, uint32_t *seen, size_t slots)
 {
-  return zip_memory_limit(z, name, size, APK_MAX_MANIFEST);
+  /* Store a hash fragment above the one-based index so most collisions
+   * need no access to the entry or its name. */
+  const uint32_t index_mask = (1u << 20) - 1;
+  _Static_assert(ZIP_MAX_ENTRIES < (1u << 20), "ZIP index must fit in 20 bits");
+  uint32_t hash = crc32(0, (const Bytef *)name, (uInt)strlen(name));
+  uint32_t tag = hash & ~index_mask;
+  size_t slot = hash % slots;
+  while (seen[slot]) {
+    uint32_t value = seen[slot];
+    if ((value & ~index_mask) == tag &&
+        !strcmp(z->entries[(value & index_mask) - 1].name, name)) return true;
+    if (++slot == slots) slot = 0;
+  }
+  seen[slot] = tag | ((uint32_t)z->count + 1);
+  return false;
 }
-static int zip_extract(struct zip *z, const char *root, bool overwrite)
+
+/* Only the IPA unpacker needs unique names. Keep the first occurrence in
+ * directory order and release the temporary index before streaming assets. */
+int luna_archive_unique(struct zip *z)
+{
+  if (z->count < 2) return 0;
+  size_t count = z->count;
+  size_t prefix = zip_unique_prefix(NULL, z->entries, count);
+  /* Only unordered archives need a hash table. Zero marks an empty slot. */
+  size_t slots = count + count / 2;
+  uint32_t *seen = prefix ? NULL : calloc(slots, sizeof *seen);
+  z->count = prefix;
+  for (size_t i = prefix; i < count; ++i) {
+    const char *name = z->entries[i].name;
+    if (prefix) {
+      if (!strcmp(z->entries[z->count - 1].name, name)) continue;
+    } else if (seen) {
+      if (zip_name_seen(z, name, seen, slots)) continue;
+    } else {
+      /* Under memory pressure scan the compacted prefix. */
+      if (luna_launcher_cancelled()) return -1;
+      if (zip_find(z, name)) continue;
+    }
+    if (z->count != i) z->entries[z->count] = z->entries[i];
+    ++z->count;
+  }
+  free(seen);
+  return 0;
+}
+unsigned char *luna_archive_read_at(struct zip *z, size_t index, size_t *size)
+{
+  return index < z->count ? zip_entry_memory(z, &z->entries[index], size, SIZE_MAX) : NULL;
+}
+int luna_archive_copy_at(struct zip *z, size_t index, FILE *out, luna_archive_probe probe)
+{
+  return index < z->count ? zip_to_file(z, &z->entries[index], out, NULL, probe) : -1;
+}
+struct apk_abis {
+  bool arm64, arm32, armeabi;
+};
+static int zip_extract(struct zip *z, const char *root, bool overwrite, struct apk_abis *abis)
 {
   if (mkdirs(root))
     return -1;
@@ -562,50 +831,46 @@ static int zip_extract(struct zip *z, const char *root, bool overwrite)
     if (UINT64_MAX - progress.total < z->entries[i].size)
       return apk_error("archive expanded size is too large");
     progress.total += z->entries[i].size;
+    const char *name = z->entries[i].name;
+    if (abis && !abis->arm64 && !strncmp(name, "lib/", 4)) {
+      abis->arm64 = !strncmp(name + 4, "arm64-v8a/", 10);
+      abis->arm32 |= !strncmp(name + 4, "armeabi-v7a/", 12);
+      abis->armeabi |= !strncmp(name + 4, "armeabi/", 8);
+    }
   }
   luna_launcher_progress(overwrite ? "Extracting archive" : "Checking installed files", root, 0, progress.total);
   fprintf(stderr, "[apk] %s: %s (%.1f MiB, %zu files)\n",
           overwrite ? "Extracting" : "Checking cached files / restoring missing files",
           root, (double)progress.total / 1048576, progress.count);
   extraction_report(&progress, true);
+  char path[APK_PATH];
+  if (path_join(path, sizeof path, root, "")) return -1;
+  const size_t base = strlen(path);
+  const char *previous = "";
   for (size_t i = 0; i < z->count; i++) {
     if (luna_launcher_cancelled()) return apk_error("installation cancelled");
-    struct zip_entry *e = z->entries + i;
+    const struct zip_entry *e = z->entries + i;
     progress.name = e->name;
-    char path[APK_PATH];
-    if (!entry_safe(e->name) || ((e->attrs >> 16) & 0170000) == 0120000)
+    size_t length;
+    const char *leaf = zip_safe_leaf(e->name, &length);
+    if (!leaf || e->symlink)
       return apk_error("invalid archive path: %s", e->name);
-    if (path_join(path, sizeof path, root, e->name))
-      return -1;
-    if (e->name[strlen(e->name) -1] == '/') {
-      if (mkdirs(path))
-        return -1;
-      progress.files++;
-      extraction_report(&progress, false);
-      continue;
-    }
-    if (!overwrite && exists(path)) {
+    size_t prefix = (size_t)(leaf - e->name);
+    if (length >= sizeof path - base) return apk_error("path too long");
+    memcpy(path + base, e->name, length + 1);
+
+    if (*leaf && !overwrite && exists(path)) {
       progress.bytes += e->size;
-      progress.files++;
-      extraction_report(&progress, false);
-      continue;
-    }
-    char *slash = strrchr(path, '/');
-    if (slash) {
-      *slash = 0;
-      if (mkdirs(path))
-        return -1;
-      *slash = '/';
-    }
-    FILE *f = open_file(path, "wb");
-    if (!f)
-      return apk_error("cannot write %s", path);
-    int r = zip_read(z, e, f, NULL, 0, &progress);
-    if (fclose(f))
-      r = -1;
-    if (r) {
-      luna_file_unlinkat(LUNA_AT_FDCWD, path, 0);
-      return -1;
+    } else {
+      /* Only reuse parents we actually created or checked, never a cache hit. */
+      if (strncmp(previous, e->name, prefix)) {
+        char *slash = path + base + prefix - 1;
+        *slash = 0;
+        if (mkdirs(path)) return -1;
+        *slash = '/';
+        previous = e->name;
+      }
+      if (*leaf && zip_write_path(z, e, path, &progress)) return -1;
     }
     progress.files++;
     extraction_report(&progress, false);
@@ -624,50 +889,64 @@ struct text {
 static const char *text_get(const struct text *t) {
   return t->s ? t->s : "";
 }
+static char *text_take(struct text *t)
+{
+  if (!t->s) return strdup("");
+  /* Cached rows can outlive the manifest. Release spare growth capacity. */
+  char *s = realloc(t->s, t->n + 1);
+  if (!s) s = t->s;
+  *t = (struct text){0};
+  return s;
+}
 static void text_free(struct text *t) {
   free(t->s);
-  *t = (struct text) {
-    0
-  };
+  *t = (struct text){0};
 }
 static void text_reset(struct text *t) {
   t->n = 0;
   if (t->s) t->s[0] = 0;
 }
-static int text_append(struct text *t, const char *value, const char *separator)
+static int text_reserve(struct text *t, size_t need)
 {
-  const size_t s = t->n ? strlen(separator) : 0, b = strlen(value);
-  if (t->n + s + b + 1 > t->cap) {
-    size_t cap = t->cap ? t->cap : 256;
-    while (cap < t->n + s + b + 1) cap *= 2;
-    char *grown = realloc(t->s, cap);
-    if (!grown) return apk_error("manifest metadata: out of memory");
-    t->s = grown;
-    t->cap = cap;
-  }
-  if (s) memcpy(t->s + t->n, separator, s);
-  memcpy(t->s + t->n + s, value, b + 1);
-  t->n += s + b;
+  if (need <= t->cap) return 0;
+  size_t cap = t->cap ? t->cap : 256;
+  while (cap < need) cap = cap > SIZE_MAX / 2 ? need : cap * 2;
+  char *grown = realloc(t->s, cap);
+  if (!grown) return apk_error("manifest metadata: out of memory");
+  t->s = grown;
+  t->cap = cap;
   return 0;
 }
-/* Formats one record and appends it, separated from the previous one. */
+static int text_append(struct text *t, const char *value, const char *separator)
+{
+  size_t sep = t->n ? strlen(separator) : 0, len = strlen(value);
+  if (sep >= SIZE_MAX - t->n || len >= SIZE_MAX - t->n - sep ||
+      text_reserve(t, t->n + sep + len + 1)) return -1;
+  if (sep) memcpy(t->s + t->n, separator, sep);
+  memcpy(t->s + t->n + sep, value, len + 1);
+  t->n += sep + len;
+  return 0;
+}
+/* Format directly into the unused tail. Retry only when the buffer grows. */
 static int text_add_row(struct text *t, const char *separator, const char *format, ...)
 {
-  va_list ap, copy;
-  va_start(ap, format);
-  va_copy(copy, ap);
-  const int need = vsnprintf(NULL, 0, format, copy);
-  va_end(copy);
-  char *row = need >= 0 ? malloc((size_t)need + 1) : NULL;
-  if (!row) {
+  size_t sep = t->n ? strlen(separator) : 0;
+  if (sep >= SIZE_MAX - t->n) return -1;
+  size_t start = t->n + sep;
+  if (text_reserve(t, start + 1)) return -1;
+  for (;;) {
+    va_list ap;
+    va_start(ap, format);
+    int n = vsnprintf(t->s + start, t->cap - start, format, ap);
     va_end(ap);
-    return apk_error("manifest metadata: out of memory");
+    if (n < 0 || (size_t)n >= SIZE_MAX - start) return -1;
+    if ((size_t)n < t->cap - start) {
+      if (sep) memcpy(t->s + t->n, separator, sep);
+      t->n = start + n;
+      return 0;
+    }
+    if (text_reserve(t, start + n + 1)) return -1;
   }
-  vsnprintf(row, (size_t)need + 1, format, ap);
-  va_end(ap);
-  const int result = text_append(t, row, separator);
-  free(row);
-  return result;
 }
 
 struct manifest {
@@ -699,101 +978,106 @@ static void manifest_free(struct manifest *m)
   if (m) manifest_clear(m);
   free(m);
 }
+enum { AXML_PAGE = 64 };
+struct axml_page { char *strings[AXML_PAGE]; };
 struct axml {
-  char **strings;
-  size_t count;
+  const unsigned char *offsets, *data;
+  size_t size, count;
+  const char *bundle_text;
+  struct axml_page **pages; /* UTF-16 only. UTF-8 strings borrow the validated payload. */
 };
 static void axml_free(struct axml *x)
 {
-  for (size_t i = 0; i < x->count; i++)
-    free(x->strings[i]);
-  free(x->strings);
+  if (x->pages) {
+    for (size_t i = 0; i * AXML_PAGE < x->count; ++i) {
+      struct axml_page *page = x->pages[i];
+      if (!page) continue;
+      for (size_t j = 0; j < AXML_PAGE; ++j) free(page->strings[j]);
+      free(page);
+    }
+    free(x->pages);
+  }
   memset(x, 0, sizeof *x);
+}
+static bool axml_header(struct axml *x, const unsigned char *p, size_t n)
+{
+  if (n < 28) return false;
+  size_t header = le16(p + 2), count = le32(p + 8), base = le32(p + 20);
+  if (header < 28 || header > n || count > (n - header) / 4 || base > n) return false;
+  *x = (struct axml){.offsets = p + header, .data = p + base, .size = n - base, .count = count};
+  return true;
+}
+/* The caller checks the index against the parsed header. */
+static const unsigned char *axml_payload(const struct axml *x, uint32_t index, bool utf8, uint32_t *len)
+{
+  const unsigned char *p = x->data;
+  size_t n = x->size, at = le32(x->offsets + (size_t)index * 4);
+  if (at > n) return NULL;
+  if (utf8) {
+    /* Skip the UTF-16 unit count, then read the UTF-8 byte count. */
+    if (at >= n) return NULL;
+    at += (p[at] & 0x80) ? 2 : 1;
+    if (at >= n) return NULL;
+    *len = p[at++];
+    if (*len & 0x80) {
+      if (at >= n) return NULL;
+      *len = ((*len & 0x7f) << 8) | p[at++];
+    }
+    if (*len >= n - at || p[at + *len]) return NULL;
+  } else {
+    if (n - at < 2) return NULL;
+    *len = le16(p + at);
+    at += 2;
+    if (*len & 0x8000) {
+      if (n - at < 2) return NULL;
+      *len = ((*len & 0x7fff) << 16) | le16(p + at);
+      at += 2;
+    }
+    if (*len >= (n - at) / 2 || le16(p + at + (size_t)*len * 2)) return NULL;
+  }
+  return p + at;
 }
 static const char *axml_string(const struct axml *x, uint32_t i)
 {
-  return i < x->count ? x->strings[i] : "";
+  if (i >= x->count) return "";
+  if (x->bundle_text) return x->bundle_text + i;
+  uint32_t len;
+  if (!x->pages) return (const char *)axml_payload(x, i, true, &len);
+  struct axml_page *page = x->pages[i / AXML_PAGE];
+  if (!page) {
+    page = calloc(1, sizeof *page);
+    if (!page) return NULL;
+    x->pages[i / AXML_PAGE] = page;
+  }
+  char **slot = &page->strings[i % AXML_PAGE];
+  if (!*slot) {
+    const unsigned char *data = axml_payload(x, i, false, &len);
+    if (data) *slot = jcs_utf16le_string(data, (size_t)len * 2);
+  }
+  return *slot;
 }
-static int pool_len(const unsigned char *p, size_t n, size_t *at, bool utf8, uint32_t *value)
+static int axml_cache_init(struct axml *x, bool utf8)
 {
-  if (utf8) {
-    if (*at >= n)
-      return -1;
-    *value = p[(*at)++];
-    if (*value & 0x80) {
-      if (*at >= n)
-        return -1;
-      *value = ((*value & 0x7f) << 8) | p[(*at)++];
-    }
-  } else {
-    if (n - *at < 2)
-      return -1;
-    *value = le16(p + *at);
-    *at += 2;
-    if (*value & 0x8000) {
-      if (n - *at < 2)
-        return -1;
-      *value = ((*value & 0x7fff) << 16) | le16(p + *at);
-      *at += 2;
-    }
-  }
-  return 0;
-}
-/* Decode one string without materializing the pool. Large resource tables
- * can have hundreds of thousands of strings; registry lookup needs only a few. */
-static char *axml_pool_string(const unsigned char *p, size_t n, uint32_t index)
-{
-  if (n < 28) return NULL;
-  size_t header = le16(p + 2), count = le32(p + 8), base = le32(p + 20);
-  bool utf8 = (le32(p + 16) & 256) != 0;
-  if (header < 28 || header > n || count > (n - header) / 4 || index >= count || base > n) return NULL;
-  size_t off = le32(p + header + (size_t)index * 4);
-  if (off > n - base) return NULL;
-  size_t at = base + off;
-  uint32_t len, unused;
-  if ((utf8 && pool_len(p,n,&at,true,&unused)) || pool_len(p,n,&at,utf8,&len)) return NULL;
-  if (utf8) {
-    if (len > n - at || n - at - len < 1 || p[at + len]) return NULL;
-    char *value = malloc((size_t)len + 1);
-    if (value) {
-      memcpy(value,p + at,len);
-      value[len] = 0;
-    }
-    return value;
-  }
-  if (len > (n - at) / 2 || n - at - (size_t)len * 2 < 2 || le16(p + at + len*2)) return NULL;
-  uint16_t *units = malloc(((size_t)len + 1) * 2);
-  char *value = malloc((size_t)len * 3 + 1);
-  if (!units || !value) {
-    free(units);
-    free(value);
-    return NULL;
-  }
-  for (uint32_t i = 0; i < len; ++i) units[i] = le16(p + at + (size_t)i * 2);
-  value[jcs_utf16_to_wtf8(units,len,value)] = 0;
-  free(units);
-  return value;
+  if (!x->count || utf8) return 0;
+  x->pages = calloc((x->count + AXML_PAGE - 1) / AXML_PAGE, sizeof *x->pages);
+  return x->pages ? 0 : -1;
 }
 static int axml_pool(struct axml *x, const unsigned char *p, size_t n)
 {
-  if (n < 28) return -1;
-  size_t header = le16(p + 2), count = le32(p + 8);
-  if (count > 1000000 || header < 28 || header > n || count > (n - header) / 4) return -1;
   axml_free(x);
-  x->strings = calloc(count ? count : 1,sizeof *x->strings);
-  if (!x->strings) return -1;
-  x->count = count;
-  for (uint32_t i = 0; i < count; ++i) {
-    x->strings[i] = axml_pool_string(p,n,i);
-    if (!x->strings[i]) return -1;
-  }
-  return 0;
+  if (!axml_header(x, p, n) || x->count > 1000000) return -1;
+  bool utf8 = (le32(p + 16) & 256) != 0;
+  /* Reject malformed unused entries too, without decoding their contents. */
+  uint32_t len;
+  for (uint32_t i = 0; i < x->count; ++i)
+    if (!axml_payload(x, i, utf8, &len)) return -1;
+  return axml_cache_init(x, utf8);
 }
 static int copy_text(char *out, size_t cap, const char *value)
 {
-  if (strlen(value) >= cap)
-    return apk_error("manifest value too long");
-  strcpy(out, value);
+  size_t length = strlen(value);
+  if (length >= cap) return apk_error("manifest value too long");
+  memcpy(out, value, length + 1);
   return 0;
 }
 static int class_name(char *out, size_t cap, const char *pkg, const char *name)
@@ -802,7 +1086,8 @@ static int class_name(char *out, size_t cap, const char *pkg, const char *name)
     *out = 0;
     return 0;
   }
-  int n = snprintf(out, cap, "%s%s%s", name[0] == '.' || !strchr(name, '.') ? pkg : "", name[0] != '.' && !strchr(name, '.') ? "." : "", name);
+  const char *dot = strchr(name, '.');
+  int n = snprintf(out, cap, "%s%s%s", !dot || dot == name ? pkg : "", dot ? "" : ".", name);
   return n < 0 || (size_t)n >= cap ? -1 : 0;
 }
 struct attr {
@@ -854,19 +1139,150 @@ struct registered_value {
   uint8_t type;
   uint32_t data;
 };
+/* Registered service identities are nonlocalized configuration. Use the
+ * default resource, with the best supported SDK qualifier. Resource aliases,
+ * sparse/16-bit offsets and compact entries use the Android table formats. */
+static bool registered_resource(const unsigned char *table, size_t size, uint32_t id,
+                                unsigned sdk, struct registered_value *out)
+{
+  int best = -1;
+  for (size_t at = le16(table + 2); at + 8 <= size;) {
+    const unsigned char *pkg = table + at;
+    size_t length = le32(pkg + 4), header = le16(pkg + 2);
+    if (length < header || header < 8 || length > size - at) return false;
+    if (le16(pkg) == 0x200 && header >= 284 && le32(pkg + 8) == (id >> 24)) {
+      unsigned type_offset = header >= 288 ? le32(pkg + 284) : 0;
+      for (size_t pos = header; pos + 8 <= length;) {
+        const unsigned char *type = pkg + pos;
+        size_t n = le32(type + 4), h = le16(type + 2);
+        if (h < 8 || n < h || n > length - pos) return false;
+        if (le16(type) == 0x201 && h >= 48 && type[8] + type_offset == ((id >> 16) & 255)) {
+          uint32_t count = le32(type + 12), start = le32(type + 16), config = le32(type + 20);
+          if (config < 28 || config > h - 20 || start < h || start > n) return false;
+          bool match = true;
+          for (unsigned k = 4; k < config; ++k)
+            if ((k < 24 || k >= 28) && type[20 + k]) match = false;
+          unsigned version = le16(type + 44);
+          if (le16(type + 46) || version > sdk) match = false;
+          uint32_t index = id & 65535, offset = UINT32_MAX;
+          if (match && (int)version >= best) {
+            if (type[9] & 1) {
+              if (count > (start - h) / 4) return false;
+              for (uint32_t k = 0; k < count; ++k)
+                if (le16(type + h + 4*k) == index) {
+                  offset = (uint32_t)le16(type + h + 4*k + 2) * 4;
+                  break;
+                }
+            } else if (index < count) {
+              unsigned width = (type[9] & 2) ? 2 : 4;
+              if (count > (start - h) / width) return false;
+              offset = width == 2 ? le16(type + h + index*2) : le32(type + h + index*4);
+              if (width == 2) offset = offset == 65535 ? UINT32_MAX : offset * 4;
+            }
+            if (offset != UINT32_MAX) {
+              if (offset > n - start || n - start - offset < 8) return false;
+              const unsigned char *entry = type + start + offset;
+              size_t remaining = n - start - offset;
+              uint16_t flags = le16(entry + 2), entry_size = le16(entry);
+              if (!(flags & 1)) {
+                if (flags & 8) {
+                  out->type = flags >> 8;
+                  out->data = le32(entry + 4);
+                }
+                else {
+                  if (entry_size < 8 || entry_size > remaining || remaining - entry_size < 8) return false;
+                  out->type = entry[entry_size + 3];
+                  out->data = le32(entry + entry_size + 4);
+                }
+                best = (int)version;
+              }
+            }
+          }
+        }
+        pos += n;
+      }
+    }
+    at += length;
+  }
+  return best >= 0;
+}
+/* The table owns UTF-8 strings. Decode referenced UTF-16 entries once,
+ * and copy only results that must survive the resource table. */
 struct manifest_resources {
   struct zip *zip;
-  unsigned char *table;
-  size_t size, pool_size;
-  const unsigned char *pool;
-  struct axml values;
+  struct luna_view file;       /* tens of megabytes in a large app */
+  const unsigned char *table;
+  size_t size;
+  struct axml pool;
+  unsigned sdk;
+  bool attempted;
+  uint32_t last_id;
+  const char *last_string;
 };
-static const char *manifest_resource_string(struct manifest_resources *,uint32_t);
-static bool manifest_resource_value(struct manifest_resources *,uint32_t,struct registered_value *);
+static void manifest_resources_free(struct manifest_resources *r)
+{
+  axml_free(&r->pool);
+  luna_view_release(&r->file);
+}
+static bool manifest_resources_load(struct manifest_resources *r)
+{
+  if (r->attempted) return r->pool.data != NULL;
+  r->attempted = true;
+  if (!zip_entry_view(r->zip, zip_find(r->zip, "resources.arsc"), &r->file, 1, 512u*1024u*1024u)) return false;
+  const unsigned char *table = r->table = r->file.data;
+  r->size = r->file.size;
+  if (r->size < 12 || le16(table) != 2 || le32(table + 4) < 12 || le32(table + 4) > r->size) return false;
+  r->size = le32(table + 4);
+  for (size_t at = le16(table + 2); at + 8 <= r->size;) {
+    const unsigned char *p = table + at;
+    size_t n = le32(p + 4), h = le16(p + 2);
+    if (n < h || h < 8 || n > r->size - at) return false;
+    if (le16(p) == 1) {
+      struct axml pool;
+      if (!axml_header(&pool, p, n) || axml_cache_init(&pool, le32(p + 16) & 256)) return false;
+      r->pool = pool;
+      return true;
+    }
+    at += n;
+  }
+  return false;
+}
+static bool manifest_resource_value(struct manifest_resources *r, uint32_t id, struct registered_value *out)
+{
+  if (!manifest_resources_load(r)) return false;
+  for (unsigned depth = 0; depth < 32; ++depth) {
+    if (!registered_resource(r->table, r->size, id, r->sdk, out)) return false;
+    if (out->type != 1) return true;
+    if (out->data == id) return false;
+    id = out->data;
+  }
+  return false;
+}
+static const char *manifest_resource_string(struct manifest_resources *r, uint32_t id)
+{
+  if (r->last_string && r->last_id == id) return r->last_string;
+  struct registered_value v;
+  if (!manifest_resource_value(r, id, &v) || v.type != 3 || v.data >= r->pool.count) return NULL;
+  r->last_id = id;
+  r->last_string = axml_string(&r->pool, v.data);
+  return r->last_string;
+}
 static bool manifest_string_attribute(const char *key)
 {
   static const char *const names[]= {"name","process","permission","authorities",
                                      "targetActivity","parentActivityName","targetPackage","versionName"
+                                    };
+  for(size_t i=0; i<sizeof names/sizeof *names; ++i)if(!strcmp(key,names[i]))return true;
+  return false;
+}
+/* <data> attributes are commonly @string references.  Resolve them like the
+ * component identities above, but keep the numeric text when a reference
+ * does not resolve (e.g. a framework string) instead of failing the whole
+ * manifest parse. */
+static bool manifest_data_attribute(const char *key)
+{
+  static const char *const names[]= {"scheme","host","port","path","pathPrefix","pathSuffix",
+                                     "pathPattern","pathAdvancedPattern","mimeType"
                                     };
   for(size_t i=0; i<sizeof names/sizeof *names; ++i)if(!strcmp(key,names[i]))return true;
   return false;
@@ -880,13 +1296,46 @@ static bool manifest_boolean_attribute(const char *key)
   for(size_t i=0; i<sizeof names/sizeof *names; ++i)if(!strcmp(key,names[i]))return true;
   return false;
 }
-static int parse_manifest_events(const unsigned char *data, size_t size, struct manifest *m, struct axml x, struct zip *zip)
+/* Return the fields after an exact component name, leaving the rows intact. */
+static const char *component_fields(const char **cursor, char separator, const char *name)
 {
-  struct manifest_resources resources= {.zip=zip};
+  size_t len = strlen(name);
+  while (*cursor) {
+    const char *row = *cursor, *end = strchr(row, separator);
+    *cursor = end ? end + 1 : NULL;
+    if ((!end || (size_t)(end - row) > len) && !strncmp(row, name, len) && row[len] == '|')
+      return row + len + 1;
+  }
+  return NULL;
+}
+
+static int alias_process(const struct manifest *m, const char *target, char *out, size_t cap)
+{
+  const char *rows = text_get(&m->activities), *fields;
+  while ((fields = component_fields(&rows, '\n', target))) {
+    if (*fields != '|') continue; /* Aliases cannot target other aliases. */
+    const char *proc = fields + 1;
+    for (int i = 0; i < 2; ++i) { /* enabled, exported */
+      proc += strcspn(proc, "|\n");
+      if (*proc != '|') return -1;
+      ++proc;
+    }
+    size_t len = strcspn(proc, "|\n");
+    if (len >= cap) return apk_error("manifest value too long");
+    memcpy(out, proc, len);
+    out[len] = 0;
+    return 0;
+  }
+  return -1;
+}
+
+static int parse_manifest_events(const unsigned char *data, size_t size, struct manifest *m, struct axml x, struct manifest_resources *resources)
+{
   manifest_clear(m);
   int result = -1, depth = 0, activity_depth = -1, provider_depth = -1, queries_depth = -1, intent_depth = -1;
   struct text provider = {0}, filter_actions = {0}, filter_categories = {0}, filter_specs = {0}, service_actions = {0}, receiver_actions = {0};
   char activity[512] = "", target[512] = "", orient[32] = "", theme[32] = "", app_theme[32] = "", changes[32] = "";
+  char parent_activity[512] = "";
   bool main = false, launcher = false, activity_launch = false;
   int activity_enabled = 1, activity_exported = -1, filter_data = 0, filter_priority = 0;
   bool activity_filter = false;
@@ -918,11 +1367,12 @@ static int parse_manifest_events(const unsigned char *data, size_t size, struct 
       if (name >= x.count)
         goto done;
       const char *tag = axml_string(&x, name);
+      if (!tag) goto done;
       size_t start = 16 + le16(p + 24), stride = le16(p + 26), count = le16(p + 28);
       if (stride < 20 || count > 1024 || start > len || count > (len - start) / stride)
         goto done;
       struct attr a[1024];
-      char numbers[1024][32];
+      char numbers[1024][sizeof "4294967295"];
       for (size_t i = 0; i < count; i++) {
         const unsigned char *v = p + start + i * stride;
         uint32_t key = le32(v + 4), raw = le32(v + 8), value = le32(v + 16);
@@ -942,15 +1392,19 @@ static int parse_manifest_events(const unsigned char *data, size_t size, struct 
           snprintf(numbers[i], sizeof numbers[i], "%" PRIu32, value);
           a[i].text = numbers[i];
         }
+        if (!a[i].key || !a[i].text) goto done;
       }
-      for(size_t i=0; zip && i<count; ++i) {
+      for(size_t i=0; resources && i<count; ++i) {
         if(a[i].type!=1)continue;
         if(manifest_string_attribute(a[i].key)) {
-          a[i].text=manifest_resource_string(&resources,a[i].value);
+          a[i].text=manifest_resource_string(resources,a[i].value);
           if(!a[i].text)goto done;
+        } else if(manifest_data_attribute(a[i].key)) {
+          const char *resolved=manifest_resource_string(resources,a[i].value);
+          if(resolved)a[i].text=resolved;
         } else if(manifest_boolean_attribute(a[i].key)) {
           struct registered_value value;
-          if(!manifest_resource_value(&resources,a[i].value,&value) || value.type<16 || value.type>31)goto done;
+          if(!manifest_resource_value(resources,a[i].value,&value) || value.type<16 || value.type>31)goto done;
           a[i].type=value.type;
           a[i].value=value.data;
           snprintf(numbers[i],sizeof numbers[i],"%" PRIu32,value.data);
@@ -1033,7 +1487,8 @@ static int parse_manifest_events(const unsigned char *data, size_t size, struct 
           if(n<0 || (size_t)n>=sizeof activity_process)goto done;
         } else if(copy_text(activity_process,sizeof activity_process,proc))goto done;
         if (attr_number(changes, sizeof changes, a, count, "configChanges")) goto done;
-        if (copy_text(activity, sizeof activity, attr_text(a, count, "name")) || copy_text(target, sizeof target, attr_text(a, count, "targetActivity")) || attr_number(orient, sizeof orient, a, count, "screenOrientation") || attr_number(theme, sizeof theme, a, count, "theme"))
+        if (copy_text(activity, sizeof activity, attr_text(a, count, "name")) || copy_text(target, sizeof target, attr_text(a, count, "targetActivity")) || attr_number(orient, sizeof orient, a, count, "screenOrientation") || attr_number(theme, sizeof theme, a, count, "theme") ||
+            class_name(parent_activity, sizeof parent_activity, m->package, attr_text(a, count, "parentActivityName")))
           goto done;
         const struct attr *av = attribute(a, count, "enabled");
         activity_enabled = app_enabled && (!av || attr_boolean(av));
@@ -1078,10 +1533,10 @@ static int parse_manifest_events(const unsigned char *data, size_t size, struct 
         static const char *const keys[] = { "scheme", "host", "port", "path", "pathPrefix", "pathSuffix",
                                             "pathPattern", "pathAdvancedPattern", "mimeType"
                                           };
-        struct text spec = {0};
+        const char *separator = ";";
         for (size_t k = 0; k < sizeof keys / sizeof keys[0]; k++) {
           const struct attr *v = attribute(a, count, keys[k]);
-          if (!v || !*v->text) continue;
+          if (!v) continue;
           char item[1024], *w = item;
           w += snprintf(w, sizeof item, "%s=", keys[k]);
           for (const char *c = v->text; *c && (size_t)(w - item) + 4 < sizeof item; c++) {
@@ -1091,16 +1546,9 @@ static int parse_manifest_events(const unsigned char *data, size_t size, struct 
               *w++ = *c;
           }
           *w = 0;
-          if (text_append(&spec, item, ",")) {
-            text_free(&spec);
-            goto done;
-          }
+          if (text_append(&filter_specs, item, separator)) goto done;
+          separator = ",";
         }
-        if (*text_get(&spec) && text_append(&filter_specs, text_get(&spec), ";")) {
-          text_free(&spec);
-          goto done;
-        }
-        text_free(&spec);
       } else if (luna_streq(tag, "queries"))
         queries_depth = depth;
       else if (luna_streq(tag, "package") && queries_depth >= 0) {
@@ -1173,28 +1621,12 @@ static int parse_manifest_events(const unsigned char *data, size_t size, struct 
         char component[512], target_class[512] = "";
         if (class_name(component, sizeof component, m->package, activity) ||
             (*target && class_name(target_class, sizeof target_class, m->package, target))) goto done;
-        if (*target_class) {
-          /* An alias has no process attribute: it executes its previously
-           * declared target, but owns its enabled/exported/filter state. */
-          char *rows = strdup(text_get(&m->activities));
-          if (!rows) goto done;
-          bool found = false;
-          for (char *cursor=rows,*row; (row=luna_strsep(&cursor,"\n"));) {
-            char *name=luna_strsep(&row,"|"), *alias=luna_strsep(&row,"|");
-            (void)luna_strsep(&row,"|");
-            (void)luna_strsep(&row,"|");
-            char *proc=luna_strsep(&row,"|");
-            if (!strcmp(name,target_class) && alias && !*alias && proc) {
-              found = copy_text(activity_process,sizeof activity_process,proc)==0;
-              break;
-            }
-          }
-          free(rows);
-          if (!found) goto done;
-        }
-        if (text_add_row(&m->activities, "\n", "%s|%s|%d|%d|%s|%s|%s", component, target_class, activity_enabled,
+        if (*target_class && alias_process(m, target_class, activity_process, sizeof activity_process))
+          goto done;
+        if (text_add_row(&m->activities, "\n", "%s|%s|%d|%d|%s|%s|%s|%s", component, target_class, activity_enabled,
                          activity_exported < 0 ? activity_filter : activity_exported, activity_process,
-                         *activity_launch_mode ? activity_launch_mode : "0", activity_permission))
+                         *activity_launch_mode ? activity_launch_mode : "0", activity_permission,
+                         parent_activity))
           goto done;
         if (activity_launch && activity_enabled && !*m->activity) {
           if (copy_text(m->config_changes, sizeof m->config_changes, changes) ||
@@ -1240,8 +1672,6 @@ done:
   text_free(&filter_specs);
   text_free(&service_actions);
   text_free(&receiver_actions);
-  axml_free(&resources.values);
-  free(resources.table);
   axml_free(&x);
   return result ? apk_error("invalid Android manifest") : 0;
 }
@@ -1291,43 +1721,73 @@ static int pb_next(struct pb *p, struct pb_field *f)
   return 0;
 }
 struct bundle_xml {
-  struct axml strings;
-  unsigned char *events;
-  size_t size, cap;
+  struct text strings, events;
+  size_t count;
 };
 static int bundle_string(struct bundle_xml *b, struct pb p, uint32_t *index)
 {
-  if (p.n > APK_MAX_MANIFEST || memchr(p.p, 0, p.n) || b->strings.count >= 65535) return -1;
-  char *s = malloc(p.n + 1);
-  if (!s) return -1;
-  memcpy(s, p.p, p.n);
-  s[p.n] = 0;
-  char **strings = realloc(b->strings.strings, (b->strings.count + 1) * sizeof(*strings));
-  if (!strings) {
-    free(s);
-    return -1;
-  }
-  b->strings.strings = strings;
-  *index = b->strings.count;
-  strings[b->strings.count++] = s;
+  struct text *t = &b->strings;
+  if (b->count >= 65535 || p.n >= APK_MAX_MANIFEST - t->n ||
+      memchr(p.p, 0, p.n) || text_reserve(t, t->n + p.n + 1)) return -1;
+  *index = (uint32_t)t->n;
+  memcpy(t->s + t->n, p.p, p.n);
+  t->n += p.n;
+  t->s[t->n++] = 0;
+  ++b->count;
   return 0;
 }
 static void put32(unsigned char *p, uint32_t v)
 {
   for (unsigned i = 0; i < 4; i++) p[i] = v >> (8 * i);
 }
-static int bundle_event(struct bundle_xml *b, const unsigned char *p, size_t n)
+/* Append a zeroed record. Growth can move earlier records. */
+static unsigned char *bundle_event(struct bundle_xml *b, size_t n)
 {
-  if (n > APK_MAX_MANIFEST - b->size) return -1;
-  if (b->size + n > b->cap) {
-    size_t cap = (b->size + n) * 2;
-    unsigned char *events = realloc(b->events, cap);
-    if (!events) return -1;
-    b->events = events;
-    b->cap = cap;
+  struct text *t = &b->events;
+  if (n > APK_MAX_MANIFEST - t->n || text_reserve(t, t->n + n)) return NULL;
+  unsigned char *record = (unsigned char *)t->s + t->n;
+  memset(record, 0, n);
+  t->n += n;
+  return record;
+}
+static int bundle_attribute(struct bundle_xml *b, struct pb attr)
+{
+  struct pb key = {0}, text = {(const unsigned char *)"", 0}, item = {0};
+  while (attr.n) {
+    struct pb_field a;
+    if (pb_next(&attr, &a)) return -1;
+    if (a.wire != 2) continue;
+    if (a.number == 2) key = a.bytes;
+    if (a.number == 3) text = a.bytes;
+    if (a.number == 6) item = a.bytes;
   }
-  memcpy(b->events + b->size, p, n);
-  b->size += n;
+  if (!key.p) return -1;
+  uint32_t ki, vi;
+  if (bundle_string(b, key, &ki) || bundle_string(b, text, &vi)) return -1;
+  unsigned char *a = bundle_event(b, 20);
+  if (!a) return -1;
+  put32(a, UINT32_MAX);
+  put32(a + 4, ki);
+  put32(a + 8, vi);
+  a[12] = 8;
+  a[15] = 3;
+  put32(a + 16, vi);
+  /* Compiled references and enum/integer primitives override raw text. */
+  while (item.n) {
+    struct pb_field v;
+    if (pb_next(&item, &v)) return -1;
+    if (v.wire != 2 || (v.number != 1 && v.number != 7)) continue;
+    struct pb value = v.bytes;
+    while (value.n) {
+      struct pb_field number;
+      if (pb_next(&value, &number)) return -1;
+      if (number.wire == 0 && ((v.number == 1 && number.number == 2) ||
+                               (v.number == 7 && (number.number == 6 || number.number == 7 || number.number == 8)))) {
+        a[15] = v.number == 1 ? 1 : 0x10;
+        put32(a + 16, (uint32_t)number.value);
+      }
+    }
+  }
   return 0;
 }
 static int bundle_node(struct bundle_xml *b, struct pb node, unsigned depth)
@@ -1340,83 +1800,52 @@ static int bundle_node(struct bundle_xml *b, struct pb node, unsigned depth)
     if (f.number == 1 && f.wire == 2) element = f.bytes;
   }
   if (!element.p) return 0; /* Text and source positions. */
-  struct pb scan = element;
+  struct pb scan = element, children = {0};
   uint32_t name = UINT32_MAX;
-  unsigned char start[36 + 1024 * 20] = {0};
+  size_t offset = b->events.n;
+  if (!bundle_event(b, 36)) return -1;
   size_t count = 0;
   while (scan.n) {
+    struct pb field = scan;
     if (pb_next(&scan, &f)) return -1;
     if (f.number == 3 && f.wire == 2) {
       if (bundle_string(b, f.bytes, &name)) return -1;
     } else if (f.number == 4 && f.wire == 2) {
-      if (count >= 1024) return -1;
-      struct pb attr = f.bytes, key = {0}, text = {(const unsigned char *)"", 0}, item = {0};
-      while (attr.n) {
-        struct pb_field a;
-        if (pb_next(&attr, &a)) return -1;
-        if (a.wire != 2) continue;
-        if (a.number == 2) key = a.bytes;
-        if (a.number == 3) text = a.bytes;
-        if (a.number == 6) item = a.bytes;
-      }
-      if (!key.p) return -1;
-      uint32_t ki, vi;
-      if (bundle_string(b, key, &ki) || bundle_string(b, text, &vi)) return -1;
-      unsigned char *a = start + 36 + count++ * 20;
-      put32(a, UINT32_MAX);
-      put32(a + 4, ki);
-      put32(a + 8, vi);
-      a[12] = 8;
-      a[15] = 3;
-      put32(a + 16, vi);
-      /* Compiled references and enum/integer primitives override raw text. */
-      while (item.n) {
-        struct pb_field v;
-        if (pb_next(&item, &v)) return -1;
-        if (v.wire != 2 || (v.number != 1 && v.number != 7)) continue;
-        struct pb value = v.bytes;
-        while (value.n) {
-          struct pb_field number;
-          if (pb_next(&value, &number)) return -1;
-          if (number.wire == 0 && ((v.number == 1 && number.number == 2) ||
-                                   (v.number == 7 && (number.number == 6 || number.number == 7 || number.number == 8)))) {
-            a[15] = v.number == 1 ? 1 : 0x10;
-            put32(a + 16, (uint32_t)number.value);
-          }
-        }
-      }
+      if (count >= 1024 || bundle_attribute(b, f.bytes)) return -1;
+      ++count;
+    } else if (f.number == 5 && f.wire == 2 && !children.p) {
+      children = field;
     }
   }
   if (name == UINT32_MAX) return -1;
-  start[0] = 2;
-  start[1] = 1;
-  start[2] = 16;
-  put32(start + 4, 36 + count * 20);
+  unsigned char *start = (unsigned char *)b->events.s + offset;
+  put32(start, 0x00100102); /* RES_XML_START_ELEMENT_TYPE, 16-byte header */
+  put32(start + 4, b->events.n - offset);
   put32(start + 20, name);
   start[24] = start[26] = 20;
   start[28] = count;
   start[29] = count >> 8;
-  if (bundle_event(b, start, 36 + count * 20)) return -1;
-  scan = element;
-  while (scan.n) {
-    if (pb_next(&scan, &f)) return -1;
+  /* Children may precede attributes. Replay only from the first child. */
+  while (children.n) {
+    if (pb_next(&children, &f)) return -1;
     if (f.number == 5 && f.wire == 2 && bundle_node(b, f.bytes, depth + 1)) return -1;
   }
-  unsigned char end[24] = {3, 1, 16, 0, 24};
+  unsigned char *end = bundle_event(b, 24);
+  if (!end) return -1;
+  put32(end, 0x00100103); /* RES_XML_END_ELEMENT_TYPE, 16-byte header */
+  put32(end + 4, 24);
   put32(end + 20, name);
-  return bundle_event(b, end, sizeof end);
+  return 0;
 }
-static int parse_manifest_with_zip(const unsigned char *data, size_t size, struct manifest *m, struct zip *zip)
+static int parse_binary_manifest(const unsigned char *data, size_t size, struct manifest *m, struct manifest_resources *resources)
 {
   if (size < 8 || le32(data) != 0x00080003 || le32(data + 4) < 8 || le32(data + 4) > size)
     return apk_error("APK needs a binary AndroidManifest.xml");
-  return parse_manifest_events(data + 8, le32(data + 4) - 8, m, (struct axml) {
-    0
-  }, zip);
+  return parse_manifest_events(data + 8, le32(data + 4) - 8, m, (struct axml){0}, resources);
 }
 static int __attribute__((unused)) parse_manifest(const unsigned char *data,size_t size,struct manifest *m)
 {
-  return parse_manifest_with_zip(data,size,m,NULL);
+  return parse_binary_manifest(data,size,m,NULL);
 }
 static int parse_bundle_manifest(const unsigned char *data, size_t size, struct manifest *m)
 {
@@ -1424,35 +1853,53 @@ static int parse_bundle_manifest(const unsigned char *data, size_t size, struct 
   int r = bundle_node(&b, (struct pb) {
     data, size
   }, 0);
-  if (!r) r = parse_manifest_events(b.events, b.size, m, b.strings, NULL);
-  else {
-    axml_free(&b.strings);
-    apk_error("invalid Bundle manifest");
-  }
-  free(b.events);
+  if (!r) {
+    struct axml x = {.bundle_text = b.strings.s, .count = b.strings.n};
+    r = parse_manifest_events((unsigned char *)b.events.s, b.events.n, m, x, NULL);
+  } else apk_error("invalid Bundle manifest");
+  text_free(&b.strings);
+  text_free(&b.events);
   return r;
 }
-static int manifest_zip(struct zip *z, struct manifest *m)
+static int manifest_read(struct manifest_resources *resources, struct manifest *m)
 {
+  struct zip *z = resources->zip;
   size_t n = 0;
-  unsigned char *data = zip_memory(z, "AndroidManifest.xml", &n);
-  bool bundle = !data && zip_find(z, "BundleConfig.pb");
-  if (bundle) data = zip_memory(z, "base/manifest/AndroidManifest.xml", &n);
+  unsigned char *data = zip_entry_memory(z, z->manifest, &n, APK_MAX_MANIFEST);
+  bool bundle = !data && z->bundle_config;
+  if (bundle) data = zip_entry_memory(z, z->bundle_manifest, &n, APK_MAX_MANIFEST);
   if (!data)
     return apk_error("missing APK manifest");
-  int r = bundle ? parse_bundle_manifest(data, n, m) : parse_manifest_with_zip(data, n, m, z);
+  int r = bundle ? parse_bundle_manifest(data, n, m) : parse_binary_manifest(data, n, m, resources);
   free(data);
   return r;
+}
+
+static int manifest_zip(struct zip *z, struct manifest *m)
+{
+  struct manifest_resources resources = {.zip = z, .sdk = (unsigned)lunaria_sdk_int()};
+  int result = manifest_read(&resources, m);
+  manifest_resources_free(&resources);
+  return result;
+}
+
+static int manifest_path(const char *path, struct manifest *m)
+{
+  struct zip zip;
+  struct zip_listing list = {.manifest_only = true};
+  if (zip_open_range(&zip, path, 0, 0, &list)) return -1;
+  int result = manifest_zip(&zip, m);
+  zip_close(&zip);
+  return result;
 }
 
 int luna_apk_package_version(const char *apk, const char *package, int *code,
                              char *name, size_t cap, int *min_sdk, int *target_sdk)
 {
-  struct zip zip = {0};
   struct manifest *m = calloc(1, sizeof *m);
   int result = -1;
   if (!apk || !package || !code || !name || !cap || !min_sdk || !target_sdk || !m ||
-      zip_open(&zip, apk) || manifest_zip(&zip,m) || strcmp(package,m->package)) goto done;
+      manifest_path(apk, m) || strcmp(package,m->package)) goto done;
   char *end = NULL;
   errno = 0;
   unsigned long long value = *m->version_code ? strtoull(m->version_code,&end,10) : 0;
@@ -1463,140 +1910,13 @@ int luna_apk_package_version(const char *apk, const char *package, int *code,
   result = 1;
 done:
   manifest_free(m);
-  zip_close(&zip);
   return result;
 }
 /* MPL-2.0. RegisteredServicesCache metadata from installed, unmodified APKs.
  * Included by apk.c so ZIP, binary XML and string-pool readers are shared. */
 
-/* Registered service identities are nonlocalized configuration. Use the
- * default resource, with the best supported SDK qualifier. Resource aliases,
- * sparse/16-bit offsets and compact entries use the Android table formats. */
-static bool registered_resource(const unsigned char *table, size_t size, uint32_t id,
-                                unsigned sdk, struct registered_value *out)
-{
-  int best = -1;
-  if (size < 12 || le16(table) != 2 || le32(table + 4) > size) return false;
-  size = le32(table + 4);
-  for (size_t at = le16(table + 2); at + 8 <= size;) {
-    const unsigned char *pkg = table + at;
-    size_t length = le32(pkg + 4), header = le16(pkg + 2);
-    if (length < header || header < 8 || length > size - at) return false;
-    if (le16(pkg) == 0x200 && header >= 284 && le32(pkg + 8) == (id >> 24)) {
-      unsigned type_offset = header >= 288 ? le32(pkg + 284) : 0;
-      for (size_t pos = header; pos + 8 <= length;) {
-        const unsigned char *type = pkg + pos;
-        size_t n = le32(type + 4), h = le16(type + 2);
-        if (h < 8 || n < h || n > length - pos) return false;
-        if (le16(type) == 0x201 && h >= 48 && type[8] + type_offset == ((id >> 16) & 255)) {
-          uint32_t count = le32(type + 12), start = le32(type + 16), config = le32(type + 20);
-          if (config < 28 || config > h - 20 || start < h || start > n) return false;
-          bool match = true;
-          for (unsigned k = 4; k < config; ++k)
-            if ((k < 24 || k >= 28) && type[20 + k]) match = false;
-          unsigned version = le16(type + 44);
-          if (le16(type + 46) || version > sdk) match = false;
-          uint32_t index = id & 65535, offset = UINT32_MAX;
-          if (match && (int)version >= best) {
-            if (type[9] & 1) {
-              if (count > (start - h) / 4) return false;
-              for (uint32_t k = 0; k < count; ++k)
-                if (le16(type + h + 4*k) == index) {
-                  offset = (uint32_t)le16(type + h + 4*k + 2) * 4;
-                  break;
-                }
-            } else if (index < count) {
-              unsigned width = (type[9] & 2) ? 2 : 4;
-              if (count > (start - h) / width) return false;
-              offset = width == 2 ? le16(type + h + index*2) : le32(type + h + index*4);
-              if (width == 2) offset = offset == 65535 ? UINT32_MAX : offset * 4;
-            }
-            if (offset != UINT32_MAX) {
-              if (offset > n - start || n - start - offset < 8) return false;
-              const unsigned char *entry = type + start + offset;
-              size_t remaining = n - start - offset;
-              uint16_t flags = le16(entry + 2), entry_size = le16(entry);
-              if (!(flags & 1)) {
-                if (flags & 8) {
-                  out->type = flags >> 8;
-                  out->data = le32(entry + 4);
-                }
-                else {
-                  if (entry_size < 8 || entry_size > remaining || remaining - entry_size < 8) return false;
-                  out->type = entry[entry_size + 3];
-                  out->data = le32(entry + entry_size + 4);
-                }
-                best = (int)version;
-              }
-            }
-          }
-        }
-        pos += n;
-      }
-    }
-    at += length;
-  }
-  return best >= 0;
-}
-static char *registered_string(const unsigned char *table, size_t size,
-                               const unsigned char *pool, size_t pool_size, uint32_t id, unsigned sdk)
-{
-  for (unsigned depth = 0; depth < 32; ++depth) {
-    struct registered_value value;
-    if (!registered_resource(table, size, id, sdk, &value)) return NULL;
-    if (value.type == 3) return axml_pool_string(pool, pool_size, value.data);
-    if (value.type != 1 || value.data == id) return NULL;
-    id = value.data;
-  }
-  return NULL;
-}
-/* Android resolves string references in component identities before resolving
- * classes or normalizing private process names. Load the table only on demand. */
-static bool manifest_resource_value(struct manifest_resources *r,uint32_t id,struct registered_value *out)
-{
-  if(!r->table) {
-    r->table=zip_memory_limit(r->zip,"resources.arsc",&r->size,512u*1024u*1024u);
-    if(!r->table || r->size<12 || le16(r->table)!=2 || le32(r->table+4)>r->size)return false;
-    r->size=le32(r->table+4);
-    for(size_t at=le16(r->table+2); at+8<=r->size;) {
-      size_t n=le32(r->table+at+4),h=le16(r->table+at+2);
-      if(n<h || h<8 || n>r->size-at)return false;
-      if(le16(r->table+at)==1) {
-        r->pool=r->table+at;
-        r->pool_size=n;
-        break;
-      }
-      at+=n;
-    }
-  }
-  if(!r->pool)return false;
-  for(unsigned depth=0; depth<32; ++depth) {
-    if(!registered_resource(r->table,r->size,id,(unsigned)lunaria_sdk_int(),out))return false;
-    if(out->type!=1)return true;
-    if(out->data==id)return false;
-    id=out->data;
-  }
-  return false;
-}
-static const char *manifest_resource_string(struct manifest_resources *r,uint32_t id)
-{
-  struct registered_value v;
-  if(!manifest_resource_value(r,id,&v) || v.type!=3)return NULL;
-  char *value=axml_pool_string(r->pool,r->pool_size,v.data);
-  if(!value)return NULL;
-  char **values=realloc(r->values.strings,(r->values.count+1)*sizeof *values);
-  if(!values) {
-    free(value);
-    return NULL;
-  }
-  r->values.strings=values;
-  r->values.strings[r->values.count++]=value;
-  return value;
-}
-
 static char *registered_xml_attribute(const unsigned char *xml, size_t size, const char *attribute,
-                                      const unsigned char *table, size_t table_size,
-                                      const unsigned char *global, size_t pool_size, unsigned sdk)
+                                      struct manifest_resources *resources)
 {
   struct axml pool = {0};
   char *result = NULL;
@@ -1613,10 +1933,14 @@ static char *registered_xml_attribute(const unsigned char *xml, size_t size, con
       if (start > n || stride < 20 || count > (n - start) / stride) break;
       for (size_t i = 0; i < count; ++i) {
         const unsigned char *a = p + start + i*stride;
-        if (strcmp(axml_string(&pool, le32(a + 4)), attribute)) continue;
+        const char *key = axml_string(&pool, le32(a + 4));
+        if (!key) break;
+        if (strcmp(key, attribute)) continue;
         uint32_t value = le32(a + 16);
-        if (a[15] == 3 && value < pool.count) result = strdup(axml_string(&pool, value));
-        else if (a[15] == 1) result = registered_string(table, table_size, global, pool_size, value, sdk);
+        const char *text = NULL;
+        if (a[15] == 3 && value < pool.count) text = axml_string(&pool, value);
+        else if (a[15] == 1) text = manifest_resource_string(resources, value);
+        if (text) result = strdup(text);
         break;
       }
       break; /* Registered service attributes belong to the document root. */
@@ -1628,17 +1952,21 @@ static char *registered_xml_attribute(const unsigned char *xml, size_t size, con
 }
 static bool registered_service_enabled(const struct manifest *m, const char *component, const char *action)
 {
-  char *copy = strdup(text_get(&m->services)), *scan = copy, *row;
-  bool found = false;
-  while (copy && (row = luna_strsep(&scan, ";"))) {
-    char *name = luna_strsep(&row, "|"), *enabled = luna_strsep(&row, "|");
-    (void)luna_strsep(&row, "|");
-    char *actions = luna_strsep(&row, "|"), *item;
-    if (!name || !enabled || !atoi(enabled) || strcmp(name, component)) continue;
-    while (actions && (item = luna_strsep(&actions, ","))) if (!strcmp(item, action)) found = true;
+  const char *rows = text_get(&m->services), *fields;
+  size_t len = strlen(action);
+  while ((fields = component_fields(&rows, ';', component))) {
+    if (*fields != '1' || fields[1] != '|') continue;
+    const char *item = fields + 2;
+    item += strcspn(item, "|;"); /* exported */
+    if (*item != '|') continue;
+    do {
+      ++item;
+      size_t n = strcspn(item, ",|;");
+      if (n == len && !memcmp(item, action, n)) return true;
+      item += n;
+    } while (*item == ',');
   }
-  free(copy);
-  return found;
+  return false;
 }
 struct registered_entry {
   struct registered_entry *next;
@@ -1653,8 +1981,33 @@ struct registered_cache {
   unsigned sdk;
   struct registered_entry *entries;
 };
-static pthread_mutex_t registered_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct registered_cache *registered_caches;
+/* Per-VM state of this module (see luna_vm.h). */
+struct apk_vm_state {
+  pthread_mutex_t registered_lock;
+  struct registered_cache *registered_caches;
+  pthread_mutex_t component_manifest_lock;
+  struct component_manifest_cache *component_manifests;
+  int google_sign_in_lock;
+  atomic_bool google_window_open;
+};
+static void apk_vm_init(void *p)
+{
+  struct apk_vm_state *s = p;
+  (void)s;
+  { static pthread_mutex_t tmp_registered_lock = PTHREAD_MUTEX_INITIALIZER; memcpy(&s->registered_lock, &tmp_registered_lock, sizeof tmp_registered_lock); }
+  { static pthread_mutex_t tmp_component_manifest_lock = PTHREAD_MUTEX_INITIALIZER; memcpy(&s->component_manifest_lock, &tmp_component_manifest_lock, sizeof tmp_component_manifest_lock); }
+  { static int tmp_google_sign_in_lock = -1; memcpy(&s->google_sign_in_lock, &tmp_google_sign_in_lock, sizeof tmp_google_sign_in_lock); }
+}
+static inline struct apk_vm_state *apk_vmst(void)
+{
+  return luna_vm_module(LUNA_VM_APK, sizeof(struct apk_vm_state), apk_vm_init);
+}
+#define registered_lock (apk_vmst()->registered_lock)
+#define registered_caches (apk_vmst()->registered_caches)
+#define component_manifest_lock (apk_vmst()->component_manifest_lock)
+#define component_manifests (apk_vmst()->component_manifests)
+#define google_sign_in_lock (apk_vmst()->google_sign_in_lock)
+#define google_window_open (apk_vmst()->google_window_open)
 static void registered_entries_free(struct registered_entry *e)
 {
   while (e) {
@@ -1669,45 +2022,42 @@ static int registered_load(struct registered_cache *cache)
 {
   struct zip zip = {0};
   struct manifest *manifest = calloc(1, sizeof *manifest);
-  unsigned char *table = NULL;
-  size_t size = 0;
-  const unsigned char *pool = NULL;
-  size_t pool_size = 0;
-  char *rows = NULL;
+  struct zip_listing list = {.manifest_only = true};
+  struct manifest_resources resources = {.zip = &zip, .sdk = (unsigned)lunaria_sdk_int()};
   int status = -1;
   const char *stage = "manifest";
-  if (!manifest || zip_open(&zip, cache->path) || manifest_zip(&zip, manifest)) goto done;
+  if (!manifest || zip_open_range(&zip, cache->path, 0, 0, &list) ||
+      manifest_read(&resources, manifest)) goto done;
   stage = "resource table";
   if (!manifest->service_metadata.n) {
     status = 0;
     goto done;
   }
-  table = zip_memory_limit(&zip, "resources.arsc", &size, 512u*1024u*1024u);
-  if (!table || size < 12 || le16(table) != 2 || le32(table + 4) > size) goto done;
-  for (size_t at = le16(table + 2); at + 8 <= size;) {
-    size_t n = le32(table + at + 4), h = le16(table + at + 2);
-    if (n < h || h < 8 || n > size - at) goto done;
-    if (le16(table + at) == 1) {
-      pool = table + at;
-      pool_size = n;
-      break;
-    }
-    at += n;
-  }
-  rows = strdup(text_get(&manifest->service_metadata));
-  if (!rows) goto done;
-  char *scan = rows, *row;
+  if (!manifest_resources_load(&resources)) goto done;
+  /* Service queries may target a different SDK than the running app. */
+  resources.sdk = cache->sdk;
+  resources.last_string = NULL;
+  char *scan = manifest->service_metadata.s, *row;
+  zip_clear_index(&zip);
   while ((row = luna_strsep(&scan, "\n"))) {
     char *name = luna_strsep(&row, "|"), *key = luna_strsep(&row, "|");
     if (!name || !key || !row || strcmp(key, cache->metadata) ||
         !registered_service_enabled(manifest, name, cache->action)) continue;
     uint32_t id = (uint32_t)strtoul(row, NULL, 10);
-    char *path = registered_string(table, size, pool, pool_size, id, cache->sdk);
+    const char *path = manifest_resource_string(&resources, id);
     if (getenv("LUNARIA_TRACE_REGISTERED")) fprintf(stderr,"[registered] %s resource %08x -> %s\n",name,id,path ? path : "(absent)");
+    if (!path) continue;
+    /* For a single lookup retain only the matching record. If more rows
+     * follow, index the directory once for all remaining lookups. */
+    if (!zip.entries) {
+      list = (struct zip_listing){.wanted = path};
+      if (zip_index(&zip, cache->path, scan ? NULL : &list)) goto done;
+    }
+    const struct zip_entry *entry_xml = zip.entries ? zip_find(&zip, path) : &list.match;
+    if (!entry_xml || !entry_xml->name) continue;
     size_t xml_size = 0;
-    unsigned char *xml = path ? zip_memory(&zip, path, &xml_size) : NULL;
-    free(path);
-    char *value = xml ? registered_xml_attribute(xml, xml_size, cache->attribute, table, size, pool, pool_size, cache->sdk) : NULL;
+    unsigned char *xml = zip_entry_memory(&zip, entry_xml, &xml_size, APK_MAX_MANIFEST);
+    char *value = xml ? registered_xml_attribute(xml, xml_size, cache->attribute, &resources) : NULL;
     free(xml);
     if (!value) continue;
     struct registered_entry *entry = calloc(1, sizeof *entry);
@@ -1732,8 +2082,7 @@ done:
     registered_entries_free(cache->entries);
     cache->entries = NULL;
   }
-  free(rows);
-  free(table);
+  manifest_resources_free(&resources);
   manifest_free(manifest);
   zip_close(&zip);
   return status;
@@ -1747,8 +2096,6 @@ struct component_manifest_cache {
   unsigned sdk;
   bool loaded, valid;
 };
-static pthread_mutex_t component_manifest_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct component_manifest_cache *component_manifests;
 static int component_manifest(const char *apk, const char *package,
                               char **activities, char **filters, char **providers)
 {
@@ -1774,16 +2121,14 @@ static int component_manifest(const char *apk, const char *package,
   if (!cache->loaded || cache->device!=info.device || cache->inode!=info.inode ||
       cache->size!=info.size || cache->modified.seconds!=info.modified.seconds ||
       cache->modified.nanoseconds!=info.modified.nanoseconds || cache->sdk!=sdk) {
-    struct zip zip={0};
     struct manifest *manifest=calloc(1,sizeof *manifest);
     if (!manifest) goto done;
-    bool ok=manifest && !zip_open(&zip,apk) && !manifest_zip(&zip,manifest);
+    bool ok=!manifest_path(apk, manifest);
     char *name=ok ? strdup(manifest->package) : NULL;
-    char *rows=ok ? strdup(text_get(&manifest->activities)) : NULL;
-    char *matches=ok ? strdup(text_get(&manifest->activity_filters)) : NULL;
-    char *provider_rows=ok ? strdup(text_get(&manifest->providers)) : NULL;
+    char *rows=ok ? text_take(&manifest->activities) : NULL;
+    char *matches=ok ? text_take(&manifest->activity_filters) : NULL;
+    char *provider_rows=ok ? text_take(&manifest->providers) : NULL;
     manifest_free(manifest);
-    zip_close(&zip);
     cache->device=info.device; cache->inode=info.inode; cache->size=info.size;
     cache->modified=info.modified; cache->sdk=sdk;
     cache->valid=false;
@@ -1815,7 +2160,7 @@ done:
 int luna_apk_activity_manifest(const char *apk, const char *package,
                                char **activities, char **filters)
 {
-  if (!activities || !filters) return -1;
+  if (!activities) return -1;
   return component_manifest(apk, package, activities, filters, NULL);
 }
 
@@ -1827,16 +2172,15 @@ int luna_apk_provider_manifest(const char *apk, const char *package, char **prov
 
 int luna_apk_service_manifest(const char *apk, char **services, char **providers, char *process, size_t cap)
 {
-  struct zip zip = {0};
   struct manifest *manifest = calloc(1, sizeof *manifest);
   int result = -1;
   if (services) *services = NULL;
   if (providers) *providers = NULL;
   if (!apk || !services || !process || !cap || !manifest) goto done;
-  if (zip_open(&zip, apk) || manifest_zip(&zip, manifest)) goto done;
+  if (manifest_path(apk, manifest)) goto done;
   if (copy_text(process, cap, manifest->application_process)) goto done;
-  *services = strdup(text_get(&manifest->services));
-  if (providers) *providers = strdup(text_get(&manifest->providers));
+  *services = text_take(&manifest->services);
+  if (providers) *providers = text_take(&manifest->providers);
   if (*services && (!providers || *providers)) result = 0;
   else {
     free(*services);
@@ -1848,7 +2192,6 @@ int luna_apk_service_manifest(const char *apk, char **services, char **providers
   }
 done:
   manifest_free(manifest);
-  zip_close(&zip);
   return result;
 }
 
@@ -2177,36 +2520,6 @@ static int android_system_bin(const char *root)
     return apk_error("cannot link %s: %s", file, strerror(errno));
   return 0;
 }
-/* The platform libraries every NDK app may link against.  A device always has
- * all of them in /system/lib64 (and /system/lib), and a process that checks its
- * environment looks for each by name.  Where the runtime has a real image of one
- * (bionic's libc text, libm) the file is that image; the others are served by the
- * host, so the file is a well-formed shared object with nothing in it. */
-/* Make dst a regular file with src's bytes.  A guest that resolves /system/lib64/libc.so
- * (realpath, readlink) must not be shown a host path, and the path /proc/self/maps names for
- * the library has to be the file it just opened, so the image is copied, not linked.
- * An identical copy already in place is left alone. */
-static int copy_system_image(const char *src, const char *dst)
-{
-  luna_file_info a, b;
-  if (luna_file_infoat(LUNA_AT_FDCWD, src, &a, 0)) return -1;
-  if (!luna_file_infoat(LUNA_AT_FDCWD, dst, &b, 0) && b.inode == a.inode && b.device == a.device) return 0;
-  if (!luna_file_infoat(LUNA_AT_FDCWD, dst, &b, LUNA_AT_NOFOLLOW)) {
-    if (luna_file_unlinkat(LUNA_AT_FDCWD, dst, 0)) return -1;   /* a private copy from an earlier launch */
-  }
-  /* The platform images never change: share one file (hard link, or the layer's symlink on exFAT/FAT)
-   * rather than a copy per guest process. */
-  if (!luna_file_link(src, dst) || !luna_symlink_create(src, dst)) return 0;
-  FILE *in = luna_file_fopen(src, "rb"), *out = in ? luna_file_fopen(dst, "wb") : NULL;
-  bool ok = in && out;
-  char buf[65536];
-  size_t n;
-  while (ok && (n = fread(buf, 1, sizeof buf, in)) > 0) ok = fwrite(buf, 1, n, out) == n;
-  if (in) fclose(in);
-  if (out && fclose(out)) ok = false;
-  if (!ok) luna_file_unlinkat(LUNA_AT_FDCWD, dst, 0);
-  return ok ? 0 : -1;
-}
 /* Copy <sys>/android/apex/<module>/<subdir>/ recursively into the device's
  * /apex/<module>/<subdir>/.  Returns 0 when copied, 1 when there is no such image, -1 on error. */
 static int install_android_apex_dir(const char *from, const char *to)
@@ -2301,9 +2614,6 @@ static int android_system_libs(const char *root)
       } else
       /* The 64-bit images are the ones the runtime has. */
       if (have_image) {
-        /* A link from an earlier launch has to go before the copy is written. */
-        if (!luna_file_infoat(LUNA_AT_FDCWD, dst, &info, LUNA_AT_NOFOLLOW) && (info.mode & 0170000) == 0120000 &&
-            luna_file_unlinkat(LUNA_AT_FDCWD, dst, 0)) return -1;
         if (copy_system_image(src, dst))
           return apk_error("cannot install system library %s: %s", dst, strerror(errno));
       } else if (write_elf_stub(dst, d == 0, true)) {
@@ -2367,36 +2677,28 @@ static bool suffix(const char *s, const char *ext);
 /* Read the launcher's display inputs before creating its first window.
  * Stored nested APKs need only central-directory and Manifest reads; a
  * deflated nested APK requires a temporary seekable stream. */
-static int launcher_display_metadata(const char *path, bool container,
-                                     const char *conf)
+static int launcher_display_metadata(struct zip *outer, const char *path, bool container,
+                                     struct manifest *m, const char *conf)
 {
-  struct zip outer = {0}, candidate = {0};
-  struct manifest *m = calloc(1, sizeof *m);
+  struct zip candidate = {0};
   int result = -1;
-  if (!m || zip_open(&outer, path)) goto done;
-  if (!container) {
-    if (manifest_zip(&outer, m)) goto done;
-  } else {
+  if (container) {
     bool found = false;
-    for (size_t i = 0; i < outer.count; ++i) {
-      const struct zip_entry *e = outer.entries + i;
+    for (size_t i = 0; i < outer->count; ++i) {
+      const struct zip_entry *e = outer->entries + i;
       if (!suffix(e->name, ".apk")) continue;
-      if (e->flags & 1) goto done;
+      if (e->encrypted) goto done;
       if (e->method == 0) {
-        unsigned char h[30];
-        if (zip_seek(&outer, e->offset) || fread(h, 1, sizeof h, outer.f) != sizeof h ||
-            le32(h) != 0x04034b50) goto done;
-        uint64_t at = e->offset + sizeof h + le16(h + 26) + le16(h + 28);
-        if (at > outer.size || e->size > outer.size - at ||
-            zip_open_range(&candidate, path, at, e->size)) goto done;
+        uint64_t at;
+        if (!zip_data_offset(outer, e, &at) ||
+            zip_open_range(&candidate, path, at, e->size, NULL)) goto done;
       } else {
         candidate.f = tmpfile();
-        if (!candidate.f || zip_read(&outer, e, candidate.f, NULL, 0, NULL) ||
+        if (!candidate.f || zip_to_file(outer, e, candidate.f, NULL, NULL) ||
             fflush(candidate.f)) goto done;
         candidate.size = e->size;
-        if (zip_index(&candidate, e->name)) goto done;
+        if (zip_index(&candidate, e->name, NULL)) goto done;
       }
-      manifest_clear(m);
       int parsed = manifest_zip(&candidate, m);
       zip_close(&candidate);
       if (parsed) goto done;
@@ -2418,8 +2720,6 @@ static int launcher_display_metadata(const char *path, bool container,
   }
 done:
   zip_close(&candidate);
-  zip_close(&outer);
-  manifest_free(m);
   return result;
 }
 
@@ -2479,6 +2779,21 @@ static int copy_file(const char *source, const char *target)
     extraction_report(&progress, true);
   }
   return r;
+}
+/* System images are regular files. A symlink to the host image would expose
+ * the host namespace through lstat/readlink and break guest path resolution. */
+static int copy_system_image(const char *src, const char *dst)
+{
+  luna_file_info a, b;
+  if (luna_file_infoat(LUNA_AT_FDCWD, src, &a, 0)) return -1;
+  if (!luna_file_infoat(LUNA_AT_FDCWD, dst, &b, LUNA_AT_NOFOLLOW)) {
+    if ((b.mode & 0170000) == 0100000 && b.size == a.size &&
+        b.modified.seconds == a.modified.seconds &&
+        b.modified.nanoseconds == a.modified.nanoseconds) return 0;
+    if (luna_file_unlinkat(LUNA_AT_FDCWD, dst, 0)) return -1;
+  } else if (errno != ENOENT) return -1;
+  if (!luna_file_link(src, dst)) return 0;
+  return copy_file(src, dst);
 }
 static int materialize(const char *source, const char *target)
 {
@@ -2664,7 +2979,6 @@ int luna_apk_google_profile_create(char *out, size_t cap)
 }
 /* Separate processes must not open the same environment's sign-in flow twice.
  * Component hosts keep running normally: only the explicit account UI locks. */
-static int google_sign_in_lock = -1;
 static int google_sign_in_enter(const char *root, const char *profile)
 {
   char dir[APK_PATH], path[APK_PATH];
@@ -2748,53 +3062,52 @@ static int profiles_list(const char *root, const char *package)
   }
   return luna_directory_close(d);
 }
+static int append_name(char ***names, size_t *count, size_t *capacity, const char *name)
+{
+  if (*count >= *capacity) {
+    if (*capacity > SIZE_MAX / 2 / sizeof **names) return -1;
+    size_t next = *capacity ? *capacity * 2 : 8;
+    char **grown = realloc(*names, next * sizeof *grown);
+    if (!grown) return -1;
+    *names = grown;
+    *capacity = next;
+  }
+  char *copy = strdup(name);
+  if (!copy) return -1;
+  (*names)[(*count)++] = copy;
+  return 0;
+}
 static int profiles_choose(const char *root, const char *package, char *choice, size_t capacity)
 {
   char dir[APK_PATH], relative[512];
   snprintf(relative, sizeof relative, "profiles/%s", package);
   if (path_join(dir, sizeof dir, root, relative)) return -1;
-  char **names = calloc(1, sizeof *names);
-  if (!names) return -1;
-  size_t count = 1;
-  names[0] = strdup("default");
-  int result = -1;
-  if (!names[0]) goto done;
   luna_directory *d = luna_directory_open(dir);
-  if (!d && errno != ENOENT) goto done;
-  if (d) {
-    luna_directory_entry *entry;
-    while ((entry = luna_directory_read(d))) {
-      char path[APK_PATH];
-      if (!profile_valid(entry->d_name) || luna_streq(entry->d_name, "default")) continue;
-      if (path_join(path, sizeof path, dir, entry->d_name)) {
-        luna_directory_close(d);
-        goto done;
-      }
-      if (!directory(path)) continue;
-      char **grown = realloc(names, (count+1)*sizeof *names);
-      if (!grown) {
-        luna_directory_close(d);
-        goto done;
-      }
-      names= grown;
-      names[count] = strdup(entry->d_name);
-      if (!names[count]) {
-        luna_directory_close(d);
-        goto done;
-      }
-      ++count;
-    }
-    if (luna_directory_close(d)) goto done;
+  if (!d) return errno == ENOENT ? copy_text(choice, capacity, "default") : -1;
+
+  char **names = NULL;
+  size_t count = 1, allocated = 0;
+  int result = -1;
+  luna_directory_entry *entry;
+  while ((entry = luna_directory_read(d))) {
+    char path[APK_PATH];
+    if (!profile_valid(entry->d_name) || luna_streq(entry->d_name, "default")) continue;
+    if (path_join(path, sizeof path, dir, entry->d_name)) goto done;
+    if (!directory(path)) continue;
+    if (append_name(&names, &count, &allocated, entry->d_name)) goto done;
   }
-  if (count == 1) {
-    result = copy_text(choice, capacity, names[0]);
-    goto done;
-  }
+  int failed = luna_directory_close(d);
+  d = NULL;
+  if (failed) goto done;
+  if (count == 1) return copy_text(choice, capacity, "default");
+
+  names[0] = "default";
   result = luna_launcher_choose(package, (const char *const *)names,
                                 (const char *const *)names, count, choice, capacity);
   if (result) apk_error("profile selection requires the launch window; use --profile NAME for a headless run");
 done:
-  for (size_t i=0; i<count; ++i) free(names[i]);
+  if (d) luna_directory_close(d);
+  for (size_t i = 1; i < count; ++i) free(names[i]);
   free(names);
   return result;
 }
@@ -3056,7 +3369,10 @@ static int host_driver_defaults(void)
   };
   for (size_t i = 0; i < sizeof driver_manifests / sizeof driver_manifests[0]; i++)
     if (!path_join(path, sizeof path, exedir, driver_manifests[i]) && exists(path))
-      return env_default("VK_ICD_FILENAMES", path);
+      /* A GPU timeout (another program can cause one) otherwise loses the
+       * device, and with it every later frame; MoltenVK can drop the one
+       * command buffer and go on. */
+      return env_default("MVK_CONFIG_RESUME_LOST_DEVICE", "1") || env_default("VK_ICD_FILENAMES", path);
 #endif
   return 0;
 }
@@ -3167,10 +3483,6 @@ static int managed_setup(const char *inst)
   }
   return 0;
 }
-static int compare_names(const void *a, const void *b)
-{
-  return strcmp(*(const char *const *)a, *(const char *const *)b);
-}
 static uint64_t hash_bytes(uint64_t h, const void *bytes, size_t n)
 {
   const unsigned char *p = bytes;
@@ -3274,7 +3586,7 @@ static const struct lunaria_device *apk_device_find(const char *name)
 
 static void apk_help(void)
 {
-  puts("Usage: lunaria [--config FILE] [--data-root DIR] [--device NAME] [--profile NAME] APP.apk|APP.apkm|APP.aab|APP.xapk|APP.apks\n"
+  puts("Usage: lunaria [--config FILE] [--data-root DIR] [--device NAME] [--profile NAME] [--fullscreen] APP.apk|APP.apkm|APP.aab|APP.xapk|APP.apks\n"
        "       lunaria --list-devices\n"
        "       lunaria [--list-profiles | --choose-profile | --prepare-profile | --install-only] APP.apk\n"
        "       lunaria --install-system APP.apk\n"
@@ -3351,97 +3663,63 @@ static void conf_get(const char *path, const char *key, char *out, size_t cap)
   fclose(f);
 }
 
-/* Sets (or, with an empty value, removes) `key` in the common part, keeping
- * every other line and every [package] block as it was.  The file is replaced
- * whole, so an interrupted write leaves the old one. */
-static int conf_set(const char *path, const char *key, const char *value)
+struct conf_change {
+  const char *key, *value;
+  size_t line;
+};
+
+/* Locate the last common definition of each changed key, then stream the
+ * file to its replacement. Missing keys go before the first package block. */
+static int conf_save(const char *path, struct conf_change *changes, size_t count)
 {
-  char **lines = NULL;
-  size_t n = 0, cap = 0;
-  int result = -1;
-  FILE *f = open_file(path, "rb");
-  if (f) {
-    char line[APK_META];
-    while (fgets(line, sizeof line, f)) {
-      size_t len = strlen(line);
-      while (len && (line[len - 1] == '\n' || line[len - 1] == '\r'))
-        line[--len] = 0;
-      if (n == cap) {
-        char **grown = realloc(lines, (cap = cap ? cap * 2 : 64) * sizeof *lines);
-        if (!grown)
-          goto done;
-        lines = grown;
-      }
-      if (!(lines[n] = strdup(line)))
-        goto done;
-      n++;
-    }
-    fclose(f);
-    f = NULL;
-  }
-  size_t section = n, found = n;
-  for (size_t i = 0; i < n && section == n; i++) {
-    char copy[APK_META];
-    snprintf(copy, sizeof copy, "%s", lines[i]);
-    char *t = trim(copy), *v = NULL;
-    if (*t == '[') {
-      section = i;
-      break;
-    }
-    char *k = conf_line_key(copy, &v);
-    if (k && !strcmp(k, key))
-      found = i;
-  }
-  char text[APK_META];
-  snprintf(text, sizeof text, "%s=%s", key, value);
-  if (found < n) {
-    free(lines[found]);
-    if (*value) {
-      lines[found] = strdup(text);
-    } else {
-      memmove(lines + found, lines + found + 1, (n - found - 1) * sizeof *lines);
-      n--;
-      lines[n] = NULL;
-      goto write;
-    }
-    if (!lines[found])
-      goto done;
-  } else if (*value) {
-    if (n == cap) {
-      char **grown = realloc(lines, (cap = cap ? cap * 2 : 64) * sizeof *lines);
-      if (!grown)
-        goto done;
-      lines = grown;
-    }
-    memmove(lines + section + 1, lines + section, (n - section) * sizeof *lines);
-    if (!(lines[section] = strdup(text)))
-      goto done;
-    n++;
-  }
-write:
-  ;
-  char temp[APK_PATH];
+  if (!count) return 0;
+  char temp[APK_PATH], line[APK_META];
   if (snprintf(temp, sizeof temp, "%s.tmp", path) >= (int)sizeof temp)
-    goto done;
-  FILE *out = open_file(temp, "wb");
-  if (!out)
-    goto done;
-  for (size_t i = 0; i < n; i++)
-    fprintf(out, "%s\n", lines[i]);
-  if (fclose(out) || luna_file_rename(temp, path)) {
-    remove(temp);
-    goto done;
+    return apk_error("configuration path too long");
+  FILE *in = open_file(path, "rb");
+  if (!in && errno != ENOENT) return apk_error("cannot read %s: %s", path, strerror(errno));
+  size_t section = 0;
+  while (in && fgets(line, sizeof line, in)) {
+    if (*trim(line) == '[') break;
+    char *value, *key = conf_line_key(line, &value);
+    if (key)
+      for (size_t i = 0; i < count; ++i)
+        if (!strcmp(key, changes[i].key)) changes[i].line = section;
+    ++section;
   }
-  result = 0;
-done:
-  if (f)
-    fclose(f);
-  for (size_t i = 0; i < n; i++)
-    free(lines[i]);
-  free(lines);
-  if (result)
-    apk_error("cannot save %s: %s", path, strerror(errno));
-  return result;
+  if (in && (ferror(in) || seek_file(in, 0))) {
+    fclose(in);
+    return apk_error("cannot read %s", path);
+  }
+  FILE *out = open_file(temp, "wb");
+  if (!out) {
+    if (in) fclose(in);
+    return apk_error("cannot create %s", temp);
+  }
+  for (size_t n = 0; ; ++n) {
+    bool replace = false;
+    if (n <= section) {
+      for (size_t i = 0; i < count; ++i) {
+        const struct conf_change *c = &changes[i];
+        if (c->line != n && !(n == section && c->line == SIZE_MAX)) continue;
+        if (*c->value) fprintf(out, "%s=%s\n", c->key, c->value);
+        replace = n < section;
+      }
+    }
+    if (!in || !fgets(line, sizeof line, in)) break;
+    if (!replace) {
+      size_t len = strlen(line);
+      while (len && (line[len - 1] == '\n' || line[len - 1] == '\r')) --len;
+      fprintf(out, "%.*s\n", (int)len, line);
+    }
+  }
+  bool failed = (in && ferror(in)) || ferror(out);
+  if (in) fclose(in);
+  if (fclose(out) || failed || luna_file_rename(temp, path)) {
+    remove(temp);
+    return apk_error("cannot save %s: %s", path, strerror(errno));
+  }
+  return 0;
 }
 
 /* Publish the active guest properties as the default JSON identity. Explicit
@@ -3538,15 +3816,17 @@ static int launcher_ask(int *argc, const char ***argv)
   }
   if (luna_launcher_pick(chosen, sizeof chosen, settings, sizeof fields / sizeof fields[0]) != 0)
     return 1;
-  for (size_t i = 0; i < sizeof fields / sizeof fields[0]; i++) {
-    if (!strcmp(before[i], settings[i].value))
-      continue;
-    if (conf_set(conf, fields[i].key, settings[i].value))
-      return -1;
-    if (*settings[i].value && env_set(fields[i].key, settings[i].value, true))
-      return -1;
-    if (!*settings[i].value && luna_os_unsetenv(fields[i].key))
-      return apk_error("cannot clear %s: %s", fields[i].key, strerror(errno));
+  struct conf_change changes[sizeof fields / sizeof fields[0]];
+  size_t count = 0;
+  for (size_t i = 0; i < sizeof fields / sizeof fields[0]; ++i)
+    if (strcmp(before[i], settings[i].value))
+      changes[count++] = (struct conf_change){fields[i].key, settings[i].value, SIZE_MAX};
+  if (conf_save(conf, changes, count)) return -1;
+  for (size_t i = 0; i < count; ++i) {
+    const char *key = changes[i].key, *value = changes[i].value;
+    if (*value && env_set(key, value, true)) return -1;
+    if (!*value && luna_os_unsetenv(key))
+      return apk_error("cannot clear %s: %s", key, strerror(errno));
   }
   if (env_set("LUNARIA_CONF", conf, true))
     return -1;
@@ -3562,6 +3842,43 @@ static int launcher_ask(int *argc, const char ***argv)
 static void restart_remember(int argc, const char **argv);
 static int restart_environment_remember(void);
 static int restart_environment_option(const char *key, const char *value);
+/* PackageInstaller session names are opaque. A split can lack an .apk
+ * suffix, and a .dm dex metadata file is itself a ZIP. Only enumerate
+ * siblings of a base in the device's installed package directory. */
+static int installed_apks(const char *root, const char *package, const char *base,
+                          char ***files, size_t *count, uint64_t *hash)
+{
+  char dir[APK_PATH];
+  int n = snprintf(dir, sizeof dir, "%s/system/packages/%s", root, package);
+  if (n < 0 || (size_t)n >= sizeof dir || strncmp(base, dir, n) || base[n] != '/' ||
+      strchr(base + n + 1, '/')) return 0;
+  luna_directory *d = luna_directory_open(dir);
+  if (!d) return -1;
+  size_t capacity = 0;
+  int result = -1;
+  for (luna_directory_entry *e; (e = luna_directory_read(d));) {
+    char path[APK_PATH];
+    if (e->d_name[0] == '.' || suffix(e->d_name, ".dm")) continue;
+    if (path_join(path, sizeof path, dir, e->d_name)) goto done;
+    if (!zip_signature(path)) continue;
+    if (append_name(files, count, &capacity, path)) goto done;
+  }
+  if (!*count) goto done;
+  qsort(*files, *count, sizeof **files, compare_names);
+  for (size_t i = 0; i < *count; ++i) {
+    luna_file_info info;
+    const char *path = (*files)[i];
+    if (luna_file_infoat(LUNA_AT_FDCWD, path, &info, 0)) goto done;
+    *hash = hash_bytes(*hash, path, strlen(path));
+    *hash = hash_bytes(*hash, &info.size, sizeof info.size);
+    *hash = hash_bytes(*hash, &info.modified, sizeof info.modified);
+  }
+  result = 0;
+done:
+  luna_directory_close(d);
+  return result;
+}
+
 static int apk_prepare_inner(int *argc, const char ***argv)
 {
   if (*argc >= 2 && (!strcmp((*argv)[1], "--apk-process-arm64") || !strcmp((*argv)[1], "--apk-process-arm32") ||
@@ -3614,6 +3931,10 @@ static int apk_prepare_inner(int *argc, const char ***argv)
     }
     if (luna_streq(arg, "--service-host")) {
       service_host = true;
+      continue;
+    }
+    if (luna_streq(arg, "--fullscreen")) {
+      if (env_set("LUNARIA_FULLSCREEN", "1", true)) return -1;
       continue;
     }
     if (luna_streq(arg, "--install-only")) {
@@ -3700,19 +4021,18 @@ static int apk_prepare_inner(int *argc, const char ***argv)
     archive = decrypted;
     decrypted_input = true;
   }
-  struct zip format = {0};
-  if (zip_open(&format, archive)) {
-    if (decrypted_input) luna_file_unlinkat(LUNA_AT_FDCWD, decrypted, 0);
-    return -1;
-  }
-  container = !zip_find(&format, "AndroidManifest.xml") &&
-              !zip_find(&format, "base/manifest/AndroidManifest.xml");
-  zip_close(&format);
+  /* Keep one index from format detection through extraction. For a container
+   * the same slot is reused for its base APK after unpacking. */
+  struct zip apk = {0};
+  struct manifest *m = calloc(1, sizeof *m), *split = NULL;
+  struct text split_list = {0};
+  char **apks = NULL;
+  size_t apk_count = 0;
+  int result = -1;
+  if (!m || zip_open(&apk, archive)) goto done;
+  container = !apk.manifest && !apk.bundle_manifest;
   char *slash = strrchr(exedir, '/');
-  if (!slash) {
-    if (decrypted_input) luna_file_unlinkat(LUNA_AT_FDCWD, decrypted, 0);
-    return -1;
-  }
+  if (!slash) goto done;
   *slash = 0;
 #ifdef __APPLE__
   /* A .app uses its Resources directory as the distribution root. */
@@ -3720,105 +4040,78 @@ static int apk_prepare_inner(int *argc, const char ***argv)
   if (!path_join(resources, sizeof resources, exedir, "../Resources") && directory(resources) && luna_file_realpath(resources, exedir, sizeof exedir)) {}
 #endif
   if (conf_default_path(conf, sizeof conf) || env_set("LUNARIA_CONF", conf, true) || config_load(conf, NULL))
-    return -1;
+    goto done;
+  if (!container && (copy_text(base, sizeof base, archive) || manifest_zip(&apk, m)))
+    goto done;
   if (((!list && !prepare && !install) || choose || google_setup) && !service_host) {
-    if (launcher_display_metadata(archive, container, conf) || font_defaults(exedir)) return -1;
+    if (launcher_display_metadata(&apk, archive, container, m, conf) || font_defaults(exedir)) goto done;
     launch_ui_ready = luna_launcher_begin(input) != 0;
   }
   if (absolute_path(env_value("LUNARIA_DATA_ROOT", cwd), root, sizeof root) || mkdirs(root))
-    return -1;
+    goto done;
   const char *configured_cache = getenv("LUNARIA_CACHE_DIR");
   if (configured_cache && *configured_cache) {
     if (absolute_path(configured_cache, cache_root, sizeof cache_root))
-      return -1;
+      goto done;
   } else if (path_join(cache_root, sizeof cache_root, root, "cache/packages"))
-    return -1;
+    goto done;
   luna_file_info info;
   if (luna_file_infoat(LUNA_AT_FDCWD, input, &info, 0))
-    return -1;
+    goto done;
   uint64_t hash = hash_bytes(UINT64_C(14695981039346656037), input, strlen(input));
   hash = hash_bytes(hash, &info.size, sizeof info.size);
   hash = hash_bytes(hash, &info.modified, sizeof info.modified);
+  if (!container && installed_apks(root, m->package, base, &apks, &apk_count, &hash)) goto done;
   char key[64];
   snprintf(key, sizeof key, "native-v1-%016" PRIx64, hash);
   if (path_join(cache, sizeof cache, cache_root, key) || mkdirs(cache) || path_join(pkgdir, sizeof pkgdir, cache, "pkg") || path_join(inst, sizeof inst, cache, "inst") || path_join(ready, sizeof ready, cache, ".ready"))
-    return -1;
+    goto done;
   bool hit = exists(ready) && !env_true("LUNARIA_NO_CACHE");
   fprintf(stderr, "[apk] Preparing %s%s\n", input, hit ? " (cached)" : "");
   fflush(stderr);
-  struct zip outer = {0}, apk = {0};
-  struct manifest *m = calloc(1, sizeof *m), *split = calloc(1, sizeof *split);
-  struct text split_list = {0};
-  char **apks = NULL;
-  size_t apk_count = 0;
-  int result = -1;
-  if (!m || !split)
-    goto done;
   if (container) {
-    if (zip_open(&outer, archive))
-      goto done;
     /* Keep contained APKs and expansion archives intact. */
-    if (zip_extract(&outer, pkgdir, !hit))
+    if (zip_extract(&apk, pkgdir, !hit, NULL))
       goto done;
-    apks = calloc(outer.count ? outer.count : 1, sizeof(*apks));
-    if (!apks)
-      goto done;
-    for (size_t i = 0; i < outer.count; i++)
-      if (suffix(outer.entries[i].name, ".apk")) {
+    size_t capacity = 0;
+    for (size_t i = 0; i < apk.count; i++)
+      if (suffix(apk.entries[i].name, ".apk")) {
         char path[APK_PATH];
-        if (path_join(path, sizeof path, pkgdir, outer.entries[i].name))
+        if (path_join(path, sizeof path, pkgdir, apk.entries[i].name))
           goto done;
-        apks[apk_count] = strdup(path);
-        if (!apks[apk_count])
-          goto done;
-        apk_count++;
+        if (append_name(&apks, &apk_count, &capacity, path)) goto done;
       }
+    zip_close(&apk);
     if (!apk_count) {
       apk_error("container has no APKs");
       goto done;
     }
     qsort(apks, apk_count, sizeof(*apks), compare_names);
-    bool found = false;
     for (size_t i = 0; i < apk_count; i++) {
-      struct zip candidate = {0};
-      if (zip_open(&candidate, apks[i]))
-        goto done;
-      int r = manifest_zip(&candidate, split);
-      zip_close(&candidate);
-      if (r)
-        goto done;
-      if (!*split->split) {
-        if (copy_text(base, sizeof base, apks[i]))
-          goto done;
-        found = true;
+      if (zip_open(&apk, apks[i]) || manifest_zip(&apk, m)) goto done;
+      if (!*m->split) {
+        if (copy_text(base, sizeof base, apks[i])) goto done;
         break;
       }
+      zip_close(&apk);
     }
-    if (!found) {
+    if (!apk.f) {
       apk_error("container has no base APK");
       goto done;
     }
-  } else if (copy_text(base, sizeof base, archive))
-    goto done;
-  if (zip_open(&apk, base) || manifest_zip(&apk, m))
-    goto done;
-  if (zip_find(&apk, "BundleConfig.pb")) {
+  }
+  if (apk.bundle_config) {
     for (size_t i = 0; i < apk.count; i++) {
-      const char *name = apk.entries[i].name, *mapped = NULL;
+      char *name = apk.entries[i].name, *mapped = NULL;
       if (!strncmp(name, "base/", 5)) {
         mapped = name + 5;
         if (!strncmp(mapped, "dex/", 4)) mapped += 4;
         else if (!strncmp(mapped, "root/", 5)) mapped += 5;
       } else {
-        const char *module = strchr(name, '/');
+        char *module = strchr(name, '/');
         if (module && !strncmp(module + 1, "assets/", 7)) mapped = module + 1;
       }
-      if (mapped) {
-        char *replacement = strdup(mapped);
-        if (!replacement) goto done;
-        free(apk.entries[i].name);
-        apk.entries[i].name = replacement;
-      }
+      if (mapped) apk.entries[i].name = mapped;
     }
   }
   if (config_load(conf, m->package) || keymap_resolve(exedir))
@@ -3879,14 +4172,23 @@ static int apk_prepare_inner(int *argc, const char ***argv)
   }
   if (!hit && exists(ready) && luna_file_unlinkat(LUNA_AT_FDCWD, ready, 0))
     goto done;
-  if (zip_extract(&apk, inst, !hit))
-    goto done;
-  bool arm64 = false, arm32 = false, armeabi = false;
-  for (size_t i = 0; i < apk.count; i++) {
-    const char *n = apk.entries[i].name;
-    arm64 |= !strncmp(n, "lib/arm64-v8a/", 14);
-    arm32 |= !strncmp(n, "lib/armeabi-v7a/", 16);
-    armeabi |= !strncmp(n, "lib/armeabi/", 12);
+  struct apk_abis abis = {0};
+  if (zip_extract(&apk, inst, !hit, &abis)) goto done;
+  /* Only a v1 signer needs the base archive after extraction. Release
+   * its index before opening split archives whenever possible. */
+  const struct zip_entry *signature = NULL;
+  for (size_t i = 0; i < apk.count; ++i) {
+    const char *name = apk.entries[i].name;
+    if (!strncasecmp(name, "META-INF/", 9) &&
+        (suffix(name, ".RSA") || suffix(name, ".DSA") || suffix(name, ".EC"))) {
+      signature = &apk.entries[i];
+      break;
+    }
+  }
+  if (!signature) zip_close(&apk);
+  if (apk_count > 1) {
+    split = calloc(1, sizeof *split);
+    if (!split) goto done;
   }
   for (size_t i = 0; i < apk_count; i++)
     if (strcmp(apks[i], base)) {
@@ -3897,20 +4199,14 @@ static int apk_prepare_inner(int *argc, const char ***argv)
       if (!r && strcmp(split->package, m->package))
         r = apk_error("split package differs from base");
       if (!r)
-        r = zip_extract(&z, inst, false);
-      for (size_t k = 0; k < z.count; k++) {
-        const char *n = z.entries[k].name;
-        arm64 |= !strncmp(n, "lib/arm64-v8a/", 14);
-        arm32 |= !strncmp(n, "lib/armeabi-v7a/", 16);
-        armeabi |= !strncmp(n, "lib/armeabi/", 12);
-      }
+        r = zip_extract(&z, inst, false, &abis);
       zip_close(&z);
       if (r)
         goto done;
       if (text_add_row(&split_list, ";", "%s|%s", split->split, apks[i]))
         goto done;
     }
-  const char *arch = env_value("LUNARIA_ARCH", arm64 ? "arm64-v8a" : arm32 ? "armeabi-v7a" : armeabi ? "armeabi" : "arm64-v8a");
+  const char *arch = env_value("LUNARIA_ARCH", abis.arm64 ? "arm64-v8a" : abis.arm32 ? "armeabi-v7a" : abis.armeabi ? "armeabi" : "arm64-v8a");
   if (strcmp(arch, "arm64-v8a") && strcmp(arch, "armeabi-v7a") && strcmp(arch, "armeabi")) {
     apk_error("unsupported architecture: %s", arch);
     goto done;
@@ -3919,7 +4215,10 @@ static int apk_prepare_inner(int *argc, const char ***argv)
   snprintf(relative, sizeof relative, "lib/%s", arch);
   if (path_join(libdir, sizeof libdir, inst, relative) || mkdirs(libdir) || path_join(staged_apk, sizeof staged_apk, inst, "base.apk") || materialize(base, staged_apk))
     goto done;
-  if (env_set("ANDROID_PACKAGE_NAME", m->package, true) || env_set("ANDROID_PACKAGE_CODE_PATH", inst, true) || env_set("ANDROID_APK_FILE", staged_apk, true) || env_set("ANDROID_NATIVE_LIB_DIR", libdir, true) || env_set("ANDROID_SPLIT_APKS", text_get(&split_list), true))
+  /* Across filesystems the extraction cache contains a copy. Binder peers
+   * need the installed code path, including when the cache is on tmpfs. */
+  const char *code_file = !container && apk_count ? base : staged_apk;
+  if (env_set("ANDROID_PACKAGE_NAME", m->package, true) || env_set("ANDROID_PACKAGE_CODE_PATH", inst, true) || env_set("ANDROID_APK_FILE", code_file, true) || env_set("ANDROID_NATIVE_LIB_DIR", libdir, true) || env_set("ANDROID_SPLIT_APKS", text_get(&split_list), true))
     goto done;
   /* A package launched from the system installer retains its platform
    * identity. A standalone APK with the same manifest name does not. */
@@ -3970,22 +4269,12 @@ static int apk_prepare_inner(int *argc, const char ***argv)
   if (service_host ? env_set("ANDROID_SERVICE_HOST", "1", true) : (luna_os_unsetenv("ANDROID_SERVICE_HOST"), 0))
     goto done;
   luna_os_unsetenv("ANDROID_APK_SIGNER_PKCS7");
-  for (size_t i = 0; i < apk.count; i++) {
-    struct zip_entry *e = apk.entries + i;
-    if (!strncasecmp(e->name, "META-INF/", 9) && (suffix(e->name, ".RSA") || suffix(e->name, ".DSA") || suffix(e->name, ".EC"))) {
-      char signer[APK_PATH];
-      if (path_join(signer, sizeof signer, inst, ".lunaria-apk-signer.p7b"))
-        goto done;
-      FILE *f = open_file(signer, "wb");
-      if (!f)
-        goto done;
-      int r = zip_read(&apk, e, f, NULL, 0, NULL);
-      if (fclose(f))
-        r = -1;
-      if (r || env_set("ANDROID_APK_SIGNER_PKCS7", signer, true))
-        goto done;
-      break;
-    }
+  if (signature) {
+    char signer[APK_PATH];
+    if (path_join(signer, sizeof signer, inst, ".lunaria-apk-signer.p7b") ||
+        zip_write_path(&apk, signature, signer, NULL) ||
+        env_set("ANDROID_APK_SIGNER_PKCS7", signer, true)) goto done;
+    zip_close(&apk);
   }
   luna_launcher_progress("Preparing runtime files and OBB resources", NULL, 0, 0);
   fprintf(stderr, "[apk] Preparing runtime files and OBB resources\n");
@@ -4049,7 +4338,6 @@ static int apk_prepare_inner(int *argc, const char ***argv)
   *argc = service_host ? 3 : 2;
   result = 0;
 done:
-  zip_close(&outer);
   zip_close(&apk);
   if (decrypted_input)
     luna_file_unlinkat(LUNA_AT_FDCWD, decrypted, 0);
@@ -4141,12 +4429,11 @@ static void restart_remember(int argc, const char **argv)
  * readable manifest. */
 int luna_apk_content_authorities(const char *apk_path, char **out)
 {
-  struct zip z = {0};
   struct manifest *m = calloc(1, sizeof *m);
   struct text found = {0};
   int result = -1;
   *out = NULL;
-  if (!m || zip_open(&z, apk_path) || manifest_zip(&z, m)) goto done;
+  if (!m || manifest_path(apk_path, m)) goto done;
   /* Records are "name|authorities|metadata|process|..." after a "!2\n" header. */
   const char *record = text_get(&m->providers);
   if (!strncmp(record, "!2\n", 3)) record += 3;
@@ -4171,7 +4458,6 @@ int luna_apk_content_authorities(const char *apk_path, char **out)
   result = *out ? 0 : -1;
 done:
   text_free(&found);
-  zip_close(&z);
   manifest_free(m);
   return result;
 }
@@ -4281,7 +4567,6 @@ int luna_apk_restart_device(const char *name)
 
 /* Launch a setup/account window without replacing the running application or
  * leaking its Android paths, profile, Binder sockets, or activity overrides. */
-static atomic_bool google_window_open;
 struct google_window_job {
   char executable[APK_PATH], root[APK_PATH], conf[APK_PATH], archive[APK_PATH];
   char profile[65];

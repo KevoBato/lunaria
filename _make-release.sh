@@ -15,7 +15,7 @@
 #   ./_make-release.sh --push              # タグを自動的にリモートへプッシュ (確認省略)
 #   ./_make-release.sh --no-upload         # ビルドのみ (GitHub Release を作らない)
 #   ./_make-release.sh --no-framework      # runtime/framework-res (Android SDK Platform 31 のリソース) を導入しない
-#                                          # 既定では scripts/install-framework.py で導入し、成果物に同梱する
+#                                          # 既定では scripts/install-framework.sh で導入し、成果物に同梱する
 #   ./_make-release.sh --sync-os           # リリース後に yui0/qBerryOS へアセットを同期
 #
 # ビルド成果物 (Makefile の `make dist` が作る。名前は lunaria-YYYY-MM-DD-<os>-<arch>.*):
@@ -31,13 +31,13 @@
 #       syslib-arm64/ は ARM64 ゲスト用でアーキ非依存のため両方で共用する。
 #
 # macOS について:
-#   Linux は SDK・署名ツール・OpenSSL を自動取得する。既存環境を使う場合の指定例。
+#   Linux は SDK・署名ツールを自動取得する。既存環境を使う場合の指定例。
 #   SDKROOT=/path/to/MacOSX.sdk (macOS 13 以降)
 #   MAC_DEPS=/path/to/.deps (任意。省略時は各アーキ用の依存をクロスビルド)
-#   MAC_OPENSSL=/path/to/openssl (対象アーキ用 include/ と lib/。Intel 用は MAC_OPENSSL_X64 / MAC_DEPS_X64 / ANGLE_LIB_DIR_X64)
+#   (Intel 用は MAC_DEPS_X64 / ANGLE_LIB_DIR_X64)
 #   Intel (x86_64) の ANGLE は Electron 35 (darwin-x64) から自動取得する。差し替える場合は
 #   ANGLE_LIB_DIR=/path/to/x64/angle (x86_64 版 libEGL.dylib / libGLESv2.dylib のあるディレクトリ)。
-#   MAC_DEPS / MAC_OPENSSL / SDKROOT を指定する場合、Intel 用は arm64 と別の依存を用意すること
+#   MAC_DEPS / SDKROOT を指定する場合、Intel 用は arm64 と別の依存を用意すること
 #   (MAC_DEPS は Intel 時 .deps-cross-macos-x86_64 が既定)。SDK は共用できる。
 #   MACOS_PKG=/path/to/archive を指定すると、作成済みの配布物を使う。
 #
@@ -146,7 +146,7 @@ fi
 
 # クロスアーキ用の -dev パッケージ (Makefile が -lglfw -lEGL -lGLESv2 -lasound -lbsd -lunwind -lssl -lz を使う)
 CROSS_DEV_PKGS=(libglfw3-dev libegl-dev libgles-dev libasound2-dev libbsd-dev
-                libunwind-dev libssl-dev zlib1g-dev libplist-dev libglib2.0-dev)
+                libunwind-dev zlib1g-dev libplist-dev libglib2.0-dev)
 # libEGL/libGLESv2 の DT_NEEDED。-dev 依存の再帰取得が欠けることがあるので明示する。
 CROSS_RUNTIME_PKGS=(libglvnd0 libegl1 libgles2)
 # panfork 等のカスタム Mesa がある board では Multi-Arch:same の Mesa が
@@ -279,15 +279,41 @@ ensure_sysroot_glvnd() {
 # qfkey 版と同様、無ければ自動インストールする (Rust は不要)。
 # Windows クロスには UCRT 対応 MinGW + ninja + zip、tar の zstd 展開 (依存取得用) が要る。
 # Ubuntu apt の mingw-w64 (GCC 13) は -mcrtdll=ucrt 非対応なので使わず、後段で llvm-mingw を入れる。
+
+# 依存関係が壊れた apt (python3 だけ消えた等) では、以後の apt-get install がすべて失敗する。
+# 既存パッケージの削除を伴わない場合だけ自動修復し、伴う場合は手動に任せる。
+repair_apt() {
+  local sim
+  sudo apt-get check &>/dev/null && return 0
+  warn "apt の依存関係が壊れています。修復を試みます..."
+  sudo apt-get update -qq || true
+  if sim="$(LC_ALL=C sudo apt-get -s --fix-broken install 2>&1)" && ! grep -q '^Remv' <<<"$sim"; then
+    sudo apt-get --fix-broken install -y && return 0
+  else
+    grep -E '^(Remv|E:)' <<<"$sim" >&2 || true
+  fi
+  warn "apt を自動修復できません。'sudo apt --fix-broken install' の内容 (特に削除対象) を確認して手動で修復してください。"
+}
+
 if [[ "$HOST_OS" == "Linux" ]] && command -v apt-get &>/dev/null; then
+  repair_apt
   APT_PKGS=(
     build-essential nasm cmake ninja-build clang lld libclang-dev pkg-config
-    libboost-dev libssl-dev libglfw3-dev libgles2-mesa-dev libegl1-mesa-dev
+    libboost-dev libglfw3-dev libgles2-mesa-dev libegl1-mesa-dev
     libasound2-dev libbsd-dev libunwind-dev zlib1g-dev libvulkan-dev libplist-dev libglib2.0-dev
     libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev
-    python3 curl jq zip unzip bzip2 xz-utils zstd git
+    curl jq zip unzip bzip2 xz-utils zstd git
   )
+  # SPIRV-Tools の生成済みテーブルを同梱するため、Python 3 は不要。
   [[ "$LINUX_CROSS" == "true" ]] && APT_PKGS+=("crossbuild-essential-$APT_CROSS_ARCH")
+  # macOS クロス用 (setup-macos-cross.sh が使う)。長いビルドの後で失敗しないよう先に揃える。
+  if [[ ( "$BUILD_MACOS" == true || "$BUILD_MACOS_INTEL" == true ) && -z "$PKG" ]]; then
+    command -v flex &>/dev/null  || APT_PKGS+=(flex)
+    command -v bison &>/dev/null || APT_PKGS+=(bison)
+    for c in llvm-ar llvm-ranlib llvm-objcopy llvm-objdump; do
+      command -v "$c" &>/dev/null || { APT_PKGS+=(llvm); break; }
+    done
+  fi
   APT_MISSING=()
   for p in "${APT_PKGS[@]}"; do
     dpkg -s "$p" &>/dev/null || APT_MISSING+=("$p")
@@ -398,14 +424,27 @@ APT_EOF
         fi
       fi
       sudo apt-get update -qq || true
-      sudo apt-get install -y --no-install-recommends \
+      # 安全弁: 既存パッケージの削除 (Remv) を伴う場合は実行しない。
+      # 対向アーキの libglib2.0-dev は python3:<cross> を要求し、native の python3 と
+      # 同居できず python3 / ubuntu-server 等を丸ごと削除してしまう (実害あり)。
+      # その場合は multiarch を諦め、後段の deb 展開 sysroot (インストールしない) を使う。
+      apt_cross_install_safe() {
+        local sim
+        sim="$(sudo apt-get -s install -y --no-install-recommends "$@" 2>&1)" || return 1
+        if grep -q '^Remv' <<<"$sim"; then
+          warn "apt が既存パッケージの削除を要求するため中止: $*"
+          return 1
+        fi
+        sudo apt-get install -y --no-install-recommends "$@"
+      }
+      apt_cross_install_safe \
         "${CROSS_DEV_PKGS[@]/%/:$APT_CROSS_ARCH}" \
         "${CROSS_RUNTIME_PKGS[@]/%/:$APT_CROSS_ARCH}" || \
-        warn "対向アーキの -dev パッケージを一括インストールできませんでした。個別に再試行します。"
+        warn "対向アーキの -dev パッケージを multiarch で入れられません。個別に試し、無理なものは sysroot で賄います。"
       for p in "${CROSS_DEV_PKGS[@]}" "${CROSS_RUNTIME_PKGS[@]}"; do
         dpkg -s "$p:$APT_CROSS_ARCH" &>/dev/null || \
-          sudo apt-get install -y --no-install-recommends "$p:$APT_CROSS_ARCH" || \
-          warn "$p:$APT_CROSS_ARCH をインストールできませんでした"
+          apt_cross_install_safe "$p:$APT_CROSS_ARCH" || \
+          warn "$p:$APT_CROSS_ARCH は multiarch では入れません (sysroot にフォールバック)"
       done
     fi
     # multiarch で GLFW/EGL が入らない場合 (panfork Mesa 等) は sysroot へフォールバック
@@ -434,7 +473,6 @@ check_cmd() { command -v "$1" &>/dev/null || die "$1 が見つかりません。
 check_cmd make
 check_cmd git
 check_cmd cmake
-check_cmd python3
 # iOS ゲスト用 dylib (ios_libcpp64 / MetalHost) のリンクに必要 (Linux ホストの apt: lld)
 if [[ "$HOST_OS" == "Linux" ]]; then
   check_cmd clang
@@ -488,8 +526,19 @@ if [[ "$HOST_OS" == "Linux" && "$LINUX_CROSS" == "true" ]]; then
   [[ -z "$CROSS_LIB_FLAGS" ]] && CROSS_LIB_FLAGS="$(cross_link_flags)"
 fi
 if [[ "$BUILD_WINDOWS" == "true" ]]; then
-  for c in x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++ ninja zip curl bunzip2; do check_cmd "$c"; done
+  for c in x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++ ninja zip curl bunzip2 zstd; do check_cmd "$c"; done
 fi
+
+# ── TLS/暗号ライブラリ (luna_ossl + mbedtls) の存在確認 ──
+# 無いと CPPFLAGS が本物の OpenSSL ヘッダ (Windows 依存の ucrt64 等) を拾い、
+# 最後のリンクで SHA1 / DES_ede3_cbc_encrypt などが undefined symbol になる。
+for path in src/thirdparty/luna_ossl/{lo_core.c,lo_cipher.c,luna_ossl.h} \
+            src/thirdparty/luna_ossl/openssl/{sha,des}.h \
+            src/thirdparty/mbedtls/library/{sha1,des}.c \
+            LICENSE LICENSE.musl LICENSE.unicode scripts/make-dist.sh; do
+  [[ -s "$SCRIPT_DIR/$path" ]] \
+    || die "必須ファイルがありません: $SCRIPT_DIR/$path。src/thirdparty/luna_ossl と mbedtls を git に追加して push し、ビルド先を更新してください (LICENSE* は配布物に同梱するため必須)。"
+done
 
 # ── サブモジュール ─────────────────────────────────────
 info "サブモジュールを更新中..."
@@ -497,7 +546,7 @@ git submodule update --init --recursive
 
 # ── framework リソース (WebView など Java UI のレイアウト解決に必要) ──
 # Google の Android SDK Platform 31 から無改変で取り出す。導入済みなら何もしない。
-# アーカイブの SHA1 は install-framework.py が検証する。
+# アーカイブの SHA1 は install-framework.sh が検証する。
 if [[ "$INSTALL_FRAMEWORK" == "true" && ! -s runtime/framework-res/resources.arsc ]]; then
   FRAMEWORK_ZIP="${FRAMEWORK_ZIP:-${XDG_CACHE_HOME:-$HOME/.cache}/lunaria/platform-31_r01.zip}"
   if [[ ! -s "$FRAMEWORK_ZIP" ]]; then
@@ -508,7 +557,7 @@ if [[ "$INSTALL_FRAMEWORK" == "true" && ! -s runtime/framework-res/resources.ars
       && mv "$FRAMEWORK_ZIP.part" "$FRAMEWORK_ZIP" || die "platform-31_r01.zip を取得できません"
   fi
   info "framework リソースを導入中..."
-  python3 scripts/install-framework.py "$FRAMEWORK_ZIP" || die "install-framework.py が失敗しました"
+  sh scripts/install-framework.sh "$FRAMEWORK_ZIP" || die "install-framework.sh が失敗しました"
 fi
 
 # ── タグ (make dist は git describe でバージョンを決めるので先に作る) ──
@@ -698,10 +747,10 @@ if [[ ( "$BUILD_MACOS" == true || "$BUILD_MACOS_INTEL" == true ) && "$HOST_OS" =
       NAME="lunaria-$DIST_DATE-macos-$mac_arch"
       info "ビルド中: $NAME.tar.gz (クロス) ..."
       reset_tree
-      # 依存 (MAC_DEPS) / MAC_OPENSSL / ANGLE_LIB_DIR はアーキ別。arm64 用の指定を Intel に流用しない。
+      # 依存 (MAC_DEPS) / ANGLE_LIB_DIR はアーキ別。arm64 用の指定を Intel に流用しない。
       if [[ "$mac_arch" == x86_64 ]]; then
         # ANGLE_LIB_DIR(_X64) 未指定なら fetch-macos-deps.sh が x86_64 版 ANGLE を自動取得する (Electron 35 同梱)
-        MAC_TARGET_ARCH=x86_64 ANGLE_LIB_DIR="${ANGLE_LIB_DIR_X64:-${ANGLE_LIB_DIR:-}}" MAC_DEPS="${MAC_DEPS_X64:-}" MAC_OPENSSL="${MAC_OPENSSL_X64:-}" \
+        MAC_TARGET_ARCH=x86_64 ANGLE_LIB_DIR="${ANGLE_LIB_DIR_X64:-${ANGLE_LIB_DIR:-}}" MAC_DEPS="${MAC_DEPS_X64:-}" \
           build_package "$NAME" bash scripts/dist-cross-macos.sh "$NAME" "$JOBS"
       else
         MAC_TARGET_ARCH=arm64 build_package "$NAME" bash scripts/dist-cross-macos.sh "$NAME" "$JOBS"

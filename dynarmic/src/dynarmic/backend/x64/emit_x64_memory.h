@@ -6,6 +6,7 @@
 #include <mcl/bit_cast.hpp>
 #include <xbyak/xbyak.h>
 
+#include "dynarmic/backend/x64/jitstate_info.h"
 #include "dynarmic/backend/x64/a32_emit_x64.h"
 #include "dynarmic/backend/x64/a64_emit_x64.h"
 #include "dynarmic/backend/x64/exclusive_monitor_friend.h"
@@ -18,11 +19,6 @@ namespace Dynarmic::Backend::X64 {
 namespace {
 
 using namespace Xbyak::util;
-
-/* Widths and host register indices form a small, bounded key space. */
-static inline size_t FastmemFallbackSizeIndex(size_t bitsize) {
-    return bitsize == 8 ? 0 : bitsize == 16 ? 1 : bitsize == 32 ? 2 : bitsize == 64 ? 3 : 4;
-}
 
 constexpr size_t page_bits = 12;
 constexpr size_t page_size = 1 << page_bits;
@@ -391,7 +387,7 @@ void EmitExclusiveRecordGeneration(BlockOfCode& code, const UserConfig& conf, Xb
         return;
     }
     code.mov(tmp, dword[pointer + offsetof(ExclusiveStripe, gen)]);
-    code.mov(dword[r15 + offsetof(JitState, exclusive_gen)], tmp);
+    code.mov(dword[r15 + JIT_STATE_OFFSET(JitState, exclusive_gen)], tmp);
 }
 
 template<typename UserConfig>

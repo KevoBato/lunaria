@@ -14,7 +14,7 @@
  * almost every command is a straight call: its arguments are read out of the
  * AAPCS64 registers and stack, and the host function is called with them.
  * Each command gets a host-call trampoline (see HostCallFn in arm_exec.h);
- * the table of commands and of which parameters are floats is generated from
+ * the table of commands and of argument counts is generated from
  * vk.xml (scripts/gen_vk_commands.py -> luna_vulkan_cmds.h).
  *
  * What cannot be passed through is handled here:
@@ -24,7 +24,7 @@
  *    heard of, and the host window belongs to the compositor.  So surfaces and
  *    swapchains are emulated: swapchain images are ordinary images, and a
  *    present copies the image to host memory and hands it to the compositor
- *    (luna_comp_submit_pixels).
+ *    (borrowed for FIFO presentation, copied for immediate presentation).
  *  - The extension lists: the host's platform-surface extensions become
  *    VK_KHR_android_surface, and what the host cannot back is not offered.
  *  - Memory the guest maps is declared to the guest's address-space table, so
@@ -61,6 +61,7 @@ typedef PFN_vkMapMemory2KHR PFN_vkMapMemory2;
 #include "lunaria_os.h"
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -77,17 +78,20 @@ enum { LVK_GLOBAL, LVK_INSTANCE, LVK_DEVICE };
 enum { LVK_RET_VOID, LVK_RET_RESULT, LVK_RET_PFN, LVK_RET_INT };
 
 struct lvk_cmd {
-  const char *name;
-  uint8_t nparams;
-  uint32_t float_mask;   /* bit n: parameter n is a float by value       */
-  int8_t alloc;          /* index of pAllocator, or -1                   */
-  uint8_t level;
-  uint8_t ret;
+  uint16_t name_offset;
+  uint8_t n_int, n_float;
+  int8_t alloc;          /* integer index of pAllocator, or -1 */
+  uint8_t level : 4, ret : 4;
 };
 
 #include "luna_vulkan_cmds.h"
 
 #define NCMD (sizeof lvk_cmds / sizeof lvk_cmds[0])
+
+static const char *cmd_name(unsigned i)
+{
+  return (const char *)&lvk_names + lvk_cmds[i].name_offset;
+}
 
 /* The generic call below relies on the host ABI assigning integer and float
  * arguments to separate register files and the remaining integers to the
@@ -118,37 +122,28 @@ static pthread_once_t g_once = PTHREAD_ONCE_INIT;
 static _Atomic(VkInstance) g_instance;
 static _Atomic(PFN_vkVoidFunction) g_fn[NCMD];  /* host function, resolved */
 static _Atomic(uint64_t) g_tramp[NCMD];         /* guest trampoline        */
-static HostCallFn g_special[NCMD];              /* our own implementation  */
-static bool g_queue_op[NCMD];                   /* needs g_queue_mu        */
-
+/* One byte per command. Index zero dispatches ordinary host functions. */
+struct vk_handler {
+  enum lvk_command command;
+  HostCallFn fn;
+};
+static const struct vk_handler *g_handlers;
+static uint8_t g_handler_index[NCMD];
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
-/* vkQueueSubmit and friends require the queue to be externally synchronised.
- * The emulated acquire and present submit on the application's queues from
- * whatever thread calls them, so every queue operation takes this. */
-static pthread_mutex_t g_queue_mu = PTHREAD_MUTEX_INITIALIZER;
 
-/* Name -> command index: FNV-1a, open addressing, built once. */
-#define HASH_SIZE 2048u
-static uint16_t g_hash[HASH_SIZE];   /* index + 1, 0 = empty */
-
-static uint32_t fnv1a(const char *s)
-{
-  uint32_t h = 2166136261u;
-  while (*s) {
-    h ^= (uint8_t)*s++;
-    h *= 16777619u;
-  }
-  return h;
-}
-
+/* The generated FNV-1a table stores command index + 1, zero ends a probe. */
 static int cmd_index(const char *name)
 {
   if (!name) return -1;
-  const uint32_t h = fnv1a(name);
-  for (uint32_t i = 0; i < HASH_SIZE; ++i) {
-    const uint16_t e = g_hash[(h + i) & (HASH_SIZE - 1u)];
-    if (!e) return -1;
-    if (!strcmp(lvk_cmds[e - 1].name, name)) return e - 1;
+  uint32_t hash = 2166136261u;
+  for (const unsigned char *s = (const unsigned char *)name; *s; ++s)
+    hash = (hash ^ *s) * 16777619u;
+  const size_t count = sizeof lvk_name_index / sizeof *lvk_name_index;
+  size_t pos = hash % count;
+  while (lvk_name_index[pos]) {
+    int i = lvk_name_index[pos] - 1;
+    if (!strcmp(cmd_name(i), name)) return i;
+    if (++pos == count) pos = 0;
   }
   return -1;
 }
@@ -159,25 +154,22 @@ static PFN_vkVoidFunction host_fn_at(int i)
   if (f) return f;
   VkInstance inst = lvk_cmds[i].level == LVK_GLOBAL
                     ? VK_NULL_HANDLE : atomic_load(&g_instance);
-  f = g_gipa(inst, lvk_cmds[i].name);
-  if (!f) f = lib_fn(lvk_cmds[i].name);
+  f = g_gipa(inst, cmd_name(i));
+  if (!f) f = lib_fn(cmd_name(i));
   if (f) atomic_store_explicit(&g_fn[i], f, memory_order_release);
   return f;
 }
 
-static PFN_vkVoidFunction host_fn(const char *name)
-{
-  const int i = cmd_index(name);
-  return i < 0 ? NULL : host_fn_at(i);
-}
-
-#define HOST(name) ((PFN_##name)host_fn(#name))
+#define HOST(name) ((PFN_##name)host_fn_at(LVK_##name))
 
 static uint64_t vk_ret(VkResult r) {
   return (uint64_t)(int64_t)r;
 }
 
 /* ---- the generic call --------------------------------------------------- */
+
+typedef uint64_t (*lvk_regs_fn)(uint64_t, uint64_t, uint64_t, uint64_t,
+                                uint64_t, uint64_t, uint64_t, uint64_t);
 
 typedef uint64_t (*lvk_any_fn)(float, float, float, float, float, float,
                                float, float,
@@ -186,6 +178,26 @@ typedef uint64_t (*lvk_any_fn)(float, float, float, float, float, float,
                                uint64_t, uint64_t, uint64_t, uint64_t,
                                uint64_t, uint64_t, uint64_t, uint64_t);
 
+/* Keep the stack and floating-point scratch space off the common path. */
+static __attribute__((noinline)) uint64_t vk_extended(const HostCallArgs *a, const struct lvk_cmd *c,
+                                                      PFN_vkVoidFunction fn)
+{
+  uint64_t x[16];
+  memcpy(x, a->x, sizeof a->x);
+  memset(x + 8, 0, sizeof a->x);
+  if (c->n_int > 8)
+    memcpy(x + 8, (const void *)(uintptr_t)a->sp, (c->n_int - 8) * sizeof *x);
+  if (c->alloc >= 0) x[c->alloc] = 0;
+  float f[8] = {0};
+  for (unsigned i = 0; i < c->n_float; ++i) {
+    uint32_t bits = (uint32_t)a->v[i];
+    memcpy(&f[i], &bits, sizeof bits);
+  }
+  return ((lvk_any_fn)fn)(f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7],
+                          x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7],
+                          x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15]);
+}
+
 static void vk_generic(HostCallArgs *a, uintptr_t idx)
 {
   const struct lvk_cmd *c = &lvk_cmds[idx];
@@ -193,32 +205,177 @@ static void vk_generic(HostCallArgs *a, uintptr_t idx)
   if (!fn) {
     static _Atomic(int) said;
     if (atomic_fetch_add(&said, 1) < 16)
-      fprintf(stderr, "[vulkan] %s: the host has no such function\n", c->name);
+      fprintf(stderr, "[vulkan] %s: the host has no such function\n", cmd_name(idx));
     a->ret = c->ret == LVK_RET_RESULT
              ? vk_ret(VK_ERROR_EXTENSION_NOT_PRESENT) : 0;
     return;
   }
-  float f[8] = { 0 };
-  uint64_t iv[16] = { 0 };
-  const uint64_t *stack = (const uint64_t *)(uintptr_t)a->sp;
-  unsigned nf = 0, ni = 0, xi = 0, si = 0;
-  for (unsigned p = 0; p < c->nparams; ++p) {
-    if ((c->float_mask >> p) & 1u) {
-      const uint32_t bits = (uint32_t)a->v[nf];
-      memcpy(&f[nf++], &bits, 4);
-      continue;
-    }
-    uint64_t v = xi < 8 ? a->x[xi] : stack[si++];
-    ++xi;
-    if ((int)p == c->alloc) v = 0;
-    iv[ni++] = v;
+  /* A null allocator already has the required host value. */
+  const uint64_t *x = a->x;
+  if (c->n_int <= 8 && !c->n_float && (c->alloc < 0 || !x[c->alloc]))
+    a->ret = ((lvk_regs_fn)fn)(x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]);
+  else
+    a->ret = vk_extended(a, c, fn);
+}
+
+/* Queue nodes are immutable after registration and live until device
+ * destruction, which Vulkan requires the caller to synchronize externally.
+ * Never hold the registry mutex across a driver call or a queue wait. */
+struct lvk_queue {
+  VkQueue handle;
+  uint32_t family;
+  unsigned slot;
+  pthread_mutex_t mu;
+  struct lvk_queue *next;
+};
+#define MAX_DEVICES 8
+enum { MEMORY_SLOTS = 32, MEMORY_PROBES = 8 };
+struct memory_slot {
+  _Atomic(VkDeviceMemory) mem;
+  VkDeviceSize size;
+};
+struct memory_types {
+  uint32_t visible, local, readback, cached;
+};
+struct lvk_device {
+  _Atomic(VkDevice) dev;
+  VkPhysicalDevice pd;
+  _Atomic(struct lvk_queue *) queues;
+  _Atomic(struct lvk_queue *) graphics; /* Published once, possibly after swapchain creation. */
+  _Atomic(VkQueue) overflow; /* Last overflow handle, never a borrowed node. */
+  atomic_bool multiple_overflow, untracked;
+  struct memory_types types;
+  _Atomic(struct memory_slot *) memory;
+};
+static struct lvk_device g_devs[MAX_DEVICES];
+static pthread_mutex_t g_untracked_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* Publish the handle last. Vulkan callers keep their device alive through
+ * each operation. Only writers under g_mu may look up an empty slot. */
+static struct lvk_device *device_of(VkDevice dev)
+{
+  for (int i = 0; i < MAX_DEVICES; ++i)
+    if (atomic_load_explicit(&g_devs[i].dev, memory_order_acquire) == dev)
+      return &g_devs[i];
+  return NULL;
+}
+
+/* Publish once under g_mu for all submit threads. A matching live handle
+ * pins the queue and its slot until externally synchronized device teardown.
+ * Unrelated readers only inspect the atomic key, never the queue pointer. */
+enum { QUEUE_SLOTS = 16 };
+static struct {
+  atomic_uintptr_t handle;
+  struct lvk_queue *queue;
+} g_queue_slots[QUEUE_SLOTS];
+
+static void publish_queue(struct lvk_queue *q)
+{
+  unsigned i = 0;
+  while (i < QUEUE_SLOTS && atomic_load_explicit(&g_queue_slots[i].handle, memory_order_acquire))
+    ++i;
+  q->slot = i;
+  if (i == QUEUE_SLOTS) return;
+  g_queue_slots[i].queue = q;
+  atomic_store_explicit(&g_queue_slots[i].handle, (uintptr_t)q->handle, memory_order_release);
+}
+
+/* A caller with a live device may walk its immutable queue list directly.
+ * A search across unrelated devices still needs g_mu to prevent teardown. */
+static struct lvk_queue *queue_before(struct lvk_queue *q, VkQueue handle, struct lvk_queue *stop)
+{
+  for (; q != stop; q = q->next)
+    if (q->handle == handle) return q;
+  return NULL;
+}
+
+static struct lvk_queue *device_queue(struct lvk_device *d, VkQueue handle)
+{
+  return queue_before(atomic_load_explicit(&d->queues, memory_order_acquire), handle, NULL);
+}
+
+static struct lvk_queue *find_queue(VkQueue handle)
+{
+  if (!handle) return NULL;
+  for (unsigned i = 0; i < QUEUE_SLOTS; ++i)
+    if (atomic_load_explicit(&g_queue_slots[i].handle, memory_order_acquire) == (uintptr_t)handle)
+      return g_queue_slots[i].queue;
+
+  /* One overflow queue is covered by its cached handle. Only devices
+   * with more than one can require a cross-device list search. */
+  bool search = false;
+  for (int i = 0; i < MAX_DEVICES; ++i) {
+    VkQueue cached = atomic_load_explicit(&g_devs[i].overflow, memory_order_acquire);
+    if (cached == handle) return device_queue(&g_devs[i], handle);
+    if (cached && atomic_load_explicit(&g_devs[i].multiple_overflow, memory_order_relaxed)) search = true;
   }
-  if (g_queue_op[idx]) pthread_mutex_lock(&g_queue_mu);
-  a->ret = ((lvk_any_fn)fn)(f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7],
-                            iv[0], iv[1], iv[2], iv[3], iv[4], iv[5],
-                            iv[6], iv[7], iv[8], iv[9], iv[10], iv[11],
-                            iv[12], iv[13], iv[14], iv[15]);
-  if (g_queue_op[idx]) pthread_mutex_unlock(&g_queue_mu);
+  if (!search) return NULL;
+
+  struct lvk_queue *q = NULL;
+  pthread_mutex_lock(&g_mu);
+  for (int i = 0; i < MAX_DEVICES; ++i) {
+    struct lvk_device *d = &g_devs[i];
+    if (d->multiple_overflow && (q = device_queue(d, handle))) {
+      atomic_store_explicit(&d->overflow, handle, memory_order_release);
+      break;
+    }
+  }
+  pthread_mutex_unlock(&g_mu);
+  return q;
+}
+
+static void h_queue_call(HostCallArgs *a, uintptr_t idx)
+{
+  PFN_vkVoidFunction fn = host_fn_at((int)idx);
+  if (!fn) {
+    a->ret = vk_ret(VK_ERROR_EXTENSION_NOT_PRESENT);
+    return;
+  }
+  VkQueue queue = (VkQueue)(uintptr_t)a->x[0];
+  struct lvk_queue *q = find_queue(queue);
+  pthread_mutex_t *mu = q ? &q->mu : &g_untracked_mu;
+  uint32_t count = (uint32_t)a->x[1];
+  const void *infos = (const void *)(uintptr_t)a->x[2];
+  VkFence fence = (VkFence)(uintptr_t)a->x[3];
+  VkResult result;
+  pthread_mutex_lock(mu);
+  if (idx == LVK_vkQueueWaitIdle) result = ((PFN_vkQueueWaitIdle)fn)(queue);
+  else if (idx == LVK_vkQueueSubmit) result = ((PFN_vkQueueSubmit)fn)(queue, count, infos, fence);
+  else if (idx == LVK_vkQueueBindSparse) result = ((PFN_vkQueueBindSparse)fn)(queue, count, infos, fence);
+  else result = ((PFN_vkQueueSubmit2KHR)fn)(queue, count, infos, fence);
+  pthread_mutex_unlock(mu);
+  a->ret = vk_ret(result);
+}
+
+static VkResult queue_submit(VkQueue queue, pthread_mutex_t *mu, PFN_vkQueueSubmit submit,
+                             uint32_t count, const VkSubmitInfo *infos, VkFence fence)
+{
+  pthread_mutex_lock(mu);
+  VkResult result = submit(queue, count, infos, fence);
+  pthread_mutex_unlock(mu);
+  return result;
+}
+
+static void h_device_wait_idle(HostCallArgs *a, uintptr_t idx)
+{
+  PFN_vkDeviceWaitIdle wait = (PFN_vkDeviceWaitIdle)host_fn_at((int)idx);
+  if (!wait) {
+    a->ret = vk_ret(VK_ERROR_EXTENSION_NOT_PRESENT);
+    return;
+  }
+  VkDevice dev = (VkDevice)(uintptr_t)a->x[0];
+  /* Registration only prepends fully initialized nodes. The caller keeps
+   * this device alive, so the snapshot is stable throughout the wait. */
+  struct lvk_device *d = device_of(dev);
+  bool fallback = !d || atomic_load(&d->untracked);
+  struct lvk_queue *head = d ? atomic_load(&d->queues) : NULL;
+
+  /* Every device wait takes its queues in the same list order. */
+  for (struct lvk_queue *q = head; q; q = q->next) pthread_mutex_lock(&q->mu);
+  if (fallback) pthread_mutex_lock(&g_untracked_mu);
+  a->ret = vk_ret(wait(dev));
+  if (fallback) pthread_mutex_unlock(&g_untracked_mu);
+  for (struct lvk_queue *q = head; q; q = q->next) pthread_mutex_unlock(&q->mu);
 }
 
 /* ---- trampolines and proc addresses ------------------------------------ */
@@ -226,31 +383,29 @@ static void vk_generic(HostCallArgs *a, uintptr_t idx)
 /* LUNARIA_TRACE_VK=2: the name of every non-recording command the guest
  * issues, with its result.  Command-buffer recording (vkCmd*) is skipped; it
  * is the bulk of the traffic and says nothing about setup. */
-static int vk_trace_level(void)
+static bool g_trace_frames, g_trace_calls;
+static unsigned g_trace_skip;
+
+static HostCallFn handler_at(uintptr_t idx)
 {
-  static int level = -1;
-  if (level < 0) {
-    const char *e = getenv("LUNARIA_TRACE_VK");
-    level = e ? atoi(e) : 0;
-  }
-  return level;
+  return g_handlers[g_handler_index[idx]].fn;
+}
+
+static bool needs_host_symbol(int i)
+{
+  HostCallFn fn = handler_at(i);
+  return fn == vk_generic || fn == h_queue_call;
 }
 
 static void vk_traced_call(HostCallArgs *a, uintptr_t idx)
 {
-  const struct lvk_cmd *c = &lvk_cmds[idx];
-  if (g_special[idx]) g_special[idx](a, idx);
-  else vk_generic(a, idx);
-  if (strncmp(c->name, "vkCmd", 5) != 0) {
+  const char *name = cmd_name(idx);
+  handler_at(idx)(a, idx);
+  if (strncmp(name, "vkCmd", 5) != 0) {
     static _Atomic(unsigned) n;
-    static unsigned skip = (unsigned)-1;
-    if (skip == (unsigned)-1) {
-      const char *e = getenv("LUNARIA_TRACE_VK_SKIP");
-      skip = e ? (unsigned)strtoul(e, NULL, 0) : 0u;
-    }
-    const unsigned k = atomic_fetch_add(&n, 1);
-    if (k >= skip && k < skip + 3000)
-      fprintf(stderr, "[vk] %s -> %d\n", c->name, (int)a->ret);
+    const unsigned k = atomic_fetch_add_explicit(&n, 1, memory_order_relaxed);
+    if (k >= g_trace_skip && k - g_trace_skip < 3000)
+      fprintf(stderr, "[vk] %s -> %d\n", name, (int)a->ret);
   }
 }
 
@@ -258,18 +413,19 @@ static uint64_t tramp_at(int i)
 {
   uint64_t t = atomic_load_explicit(&g_tramp[i], memory_order_acquire);
   if (t) return t;
-  pthread_mutex_lock(&g_mu);
+  /* Allocating guest code must not block the device and queue registry. */
+  static pthread_mutex_t tramp_mu = PTHREAD_MUTEX_INITIALIZER;
+  pthread_mutex_lock(&tramp_mu);
   t = atomic_load_explicit(&g_tramp[i], memory_order_relaxed);
   if (!t) {
     const unsigned flags = HOSTCALL_LOCKFREE |
-                           (lvk_cmds[i].float_mask ? HOSTCALL_FLOATS : 0u);
-    t = luna_host_call_tramp(lvk_cmds[i].name,
-                             vk_trace_level() >= 2 ? vk_traced_call
-                               : g_special[i] ? g_special[i] : vk_generic,
+                           (lvk_cmds[i].n_float ? HOSTCALL_FLOATS : 0u);
+    t = luna_host_call_tramp(cmd_name(i),
+                             g_trace_calls ? vk_traced_call : handler_at(i),
                              (uintptr_t)i, flags);
     atomic_store_explicit(&g_tramp[i], t, memory_order_release);
   }
-  pthread_mutex_unlock(&g_mu);
+  pthread_mutex_unlock(&tramp_mu);
   return t;
 }
 
@@ -281,7 +437,7 @@ static uint64_t proc_addr(VkInstance inst, VkDevice dev, const char *name)
   if (i < 0) return 0;
   /* vkGetDeviceProcAddr answers only for device-level commands. */
   if (dev && lvk_cmds[i].level != LVK_DEVICE) return 0;
-  if (!g_special[i]) {
+  if (needs_host_symbol(i)) {
     PFN_vkVoidFunction f;
     if (dev) {
       PFN_vkGetDeviceProcAddr gdpa = HOST(vkGetDeviceProcAddr);
@@ -361,35 +517,32 @@ static const char *const k_device_ext_drop[] = {
   NULL,
 };
 
-/* The host's instance extensions, malloc'ed; *n set. */
-static VkExtensionProperties *host_instance_ext(uint32_t *n)
+/* Reuse the caller's storage when it fits the unfiltered list. */
+static bool host_extensions(VkPhysicalDevice pd, uint32_t *n,
+                            VkExtensionProperties **list, uint32_t capacity)
 {
+  PFN_vkEnumerateInstanceExtensionProperties instance =
+    pd ? NULL : HOST(vkEnumerateInstanceExtensionProperties);
+  PFN_vkEnumerateDeviceExtensionProperties device =
+    pd ? HOST(vkEnumerateDeviceExtensionProperties) : NULL;
   *n = 0;
-  PFN_vkEnumerateInstanceExtensionProperties f =
-    HOST(vkEnumerateInstanceExtensionProperties);
-  if (!f || f(NULL, n, NULL) != VK_SUCCESS) return NULL;
-  VkExtensionProperties *p = calloc(*n + 1u, sizeof *p);
-  if (p && f(NULL, n, p) < 0) {
-    free(p);
-    p = NULL;
-    *n = 0;
-  }
-  return p;
-}
+  if (!instance && !device) return false;
 
-static VkExtensionProperties *host_device_ext(VkPhysicalDevice pd, uint32_t *n)
-{
-  *n = 0;
-  PFN_vkEnumerateDeviceExtensionProperties f =
-    HOST(vkEnumerateDeviceExtensionProperties);
-  if (!f || f(pd, NULL, n, NULL) != VK_SUCCESS) return NULL;
-  VkExtensionProperties *p = calloc(*n + 2u, sizeof *p);
-  if (p && f(pd, NULL, n, p) < 0) {
-    free(p);
-    p = NULL;
-    *n = 0;
+  uint32_t count = 0;
+  VkResult r = device ? device(pd, NULL, &count, NULL) : instance(NULL, &count, NULL);
+  if (r != VK_SUCCESS) return false;
+  if (!count) return true;
+  VkExtensionProperties *out = *list;
+  VkExtensionProperties *p = count <= capacity ? out : calloc(count, sizeof *p);
+  if (!p) return false;
+  r = device ? device(pd, NULL, &count, p) : instance(NULL, &count, p);
+  if (r < 0) {
+    if (p != out) free(p);
+    return false;
   }
-  return p;
+  *n = count;
+  *list = p;
+  return true;
 }
 
 static bool ext_listed(const VkExtensionProperties *p, uint32_t n,
@@ -400,24 +553,39 @@ static bool ext_listed(const VkExtensionProperties *p, uint32_t n,
   return false;
 }
 
+static VkResult enumerate_extensions(VkPhysicalDevice pd, const char *layer,
+                                     uint32_t *count, VkExtensionProperties *out)
+{
+  if (layer) return VK_ERROR_LAYER_NOT_PRESENT;
+  if (!count) return VK_ERROR_INITIALIZATION_FAILED;
+  uint32_t capacity = out ? *count : 0, n, kept = 0;
+  VkExtensionProperties *host = out;
+  if (!host_extensions(pd, &n, &host, capacity) && pd) return VK_ERROR_INITIALIZATION_FAILED;
+  bool swapchain = false;
+  for (uint32_t i = 0; i < n; ++i) {
+    const char *name = host[i].extensionName;
+    if (pd ? name_in(name, k_device_ext_drop) : !name_in(name, k_instance_ext)) continue;
+    if (pd && !strcmp(name, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) swapchain = true;
+    if (kept < capacity && &out[kept] != &host[i]) out[kept] = host[i];
+    ++kept;
+  }
+  if (host != out) free(host);
+  if (!swapchain) {
+    if (kept < capacity)
+      out[kept] = pd ? (VkExtensionProperties){VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_SWAPCHAIN_SPEC_VERSION}
+                     : (VkExtensionProperties){VK_KHR_ANDROID_SURFACE_EXTENSION_NAME, VK_KHR_ANDROID_SURFACE_SPEC_VERSION};
+    ++kept;
+  }
+  if (out && kept > capacity) return VK_INCOMPLETE;
+  *count = kept;
+  return VK_SUCCESS;
+}
+
 static void h_enum_instance_ext(HostCallArgs *a, uintptr_t idx)
 {
   (void)idx;
-  if (a->x[0]) {   /* pLayerName: this device has no layers */
-    a->ret = vk_ret(VK_ERROR_LAYER_NOT_PRESENT);
-    return;
-  }
-  uint32_t n = 0, m = 0;
-  VkExtensionProperties *host = host_instance_ext(&n);
-  VkExtensionProperties out[32];
-  for (uint32_t i = 0; i < n && m < 31; ++i)
-    if (name_in(host[i].extensionName, k_instance_ext)) out[m++] = host[i];
-  free(host);
-  memset(&out[m], 0, sizeof out[m]);
-  strcpy(out[m].extensionName, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME);
-  out[m++].specVersion = VK_KHR_ANDROID_SURFACE_SPEC_VERSION;
-  a->ret = vk_ret(fill_array((uint32_t *)(uintptr_t)a->x[1],
-                             (void *)(uintptr_t)a->x[2], out, m, sizeof *out));
+  a->ret = vk_ret(enumerate_extensions(NULL, (const char *)(uintptr_t)a->x[0],
+                    (uint32_t *)(uintptr_t)a->x[1], (VkExtensionProperties *)(uintptr_t)a->x[2]));
 }
 
 static void h_enum_instance_layers(HostCallArgs *a, uintptr_t idx)
@@ -439,28 +607,9 @@ static void h_enum_device_layers(HostCallArgs *a, uintptr_t idx)
 static void h_enum_device_ext(HostCallArgs *a, uintptr_t idx)
 {
   (void)idx;
-  VkPhysicalDevice pd = (VkPhysicalDevice)(uintptr_t)a->x[0];
-  if (a->x[1]) {
-    a->ret = vk_ret(VK_ERROR_LAYER_NOT_PRESENT);
-    return;
-  }
-  uint32_t n = 0, m = 0;
-  VkExtensionProperties *host = host_device_ext(pd, &n);
-  if (!host) {
-    a->ret = vk_ret(VK_ERROR_INITIALIZATION_FAILED);
-    return;
-  }
-  for (uint32_t i = 0; i < n; ++i)
-    if (!name_in(host[i].extensionName, k_device_ext_drop)) host[m++] = host[i];
-  /* The emulated swapchain needs nothing of the host's. */
-  if (!ext_listed(host, m, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
-    memset(&host[m], 0, sizeof host[m]);
-    strcpy(host[m].extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
-    host[m++].specVersion = VK_KHR_SWAPCHAIN_SPEC_VERSION;
-  }
-  a->ret = vk_ret(fill_array((uint32_t *)(uintptr_t)a->x[2],
-                             (void *)(uintptr_t)a->x[3], host, m, sizeof *host));
-  free(host);
+  a->ret = vk_ret(enumerate_extensions((VkPhysicalDevice)(uintptr_t)a->x[0],
+                    (const char *)(uintptr_t)a->x[1], (uint32_t *)(uintptr_t)a->x[2],
+                    (VkExtensionProperties *)(uintptr_t)a->x[3]));
 }
 
 /* ---- instance and device ------------------------------------------------ */
@@ -501,6 +650,30 @@ static void relink(struct unlinked *u, int n)
     if (u[i].prev) u[i].prev->pNext = u[i].node;
 }
 
+/* The Android surface is implemented locally. Defer the host query until
+ * the first extension that might actually need driver support. */
+static uint32_t filter_extensions(VkPhysicalDevice pd, const char *const *requested,
+                                  uint32_t count, const char **names, uint32_t capacity)
+{
+  uint32_t i = 0;
+  while (!pd && i < count && !strcmp(requested[i], VK_KHR_ANDROID_SURFACE_EXTENSION_NAME))
+    ++i;
+  if (i == count) return 0;
+
+  uint32_t n, kept = 0;
+  VkExtensionProperties *host = NULL;
+  host_extensions(pd, &n, &host, 0);
+  for (; i < count && kept < capacity; ++i) {
+    const char *e = requested[i];
+    if (!pd && !strcmp(e, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME)) continue;
+    if (ext_listed(host, n, e)) names[kept++] = e;
+    else fprintf(stderr, "[vulkan] %s: %s dropped (not on the host)\n",
+                 pd ? "vkCreateDevice" : "vkCreateInstance", e);
+  }
+  free(host);
+  return kept;
+}
+
 static void h_create_instance(HostCallArgs *a, uintptr_t idx)
 {
   (void)idx;
@@ -510,17 +683,10 @@ static void h_create_instance(HostCallArgs *a, uintptr_t idx)
     a->ret = vk_ret(VK_ERROR_INITIALIZATION_FAILED);
     return;
   }
-  uint32_t n = 0;
-  VkExtensionProperties *host = host_instance_ext(&n);
-  const char *names[64];
-  uint32_t k = 0;
-  for (uint32_t i = 0; i < ci->enabledExtensionCount && k < 64; ++i) {
-    const char *e = ci->ppEnabledExtensionNames[i];
-    if (!strcmp(e, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME)) continue;
-    if (ext_listed(host, n, e)) names[k++] = e;
-    else fprintf(stderr, "[vulkan] vkCreateInstance: %s dropped (not on the host)\n", e);
-  }
-  free(host);
+  uint32_t count = ci->enabledExtensionCount;
+  uint32_t capacity = count < 64 ? count : 64;
+  const char *names[capacity ? capacity : 1];
+  uint32_t k = filter_extensions(VK_NULL_HANDLE, ci->ppEnabledExtensionNames, count, names, capacity);
   VkInstanceCreateInfo c = *ci;
   c.enabledExtensionCount = k;
   c.ppEnabledExtensionNames = names;
@@ -546,70 +712,36 @@ static void h_destroy_instance(HostCallArgs *a, uintptr_t idx)
   atomic_compare_exchange_strong(&g_instance, &cur, VK_NULL_HANDLE);
 }
 
-/* What the present path needs to know about devices and queues. */
-#define MAX_DEVICES 8
-#define MAX_QUEUES 64
-static struct {
-  VkDevice dev;
-  VkPhysicalDevice pd;
-  VkQueue queue;
-} g_devs[MAX_DEVICES];
-static struct {
-  VkQueue q;
-  VkDevice dev;
-  uint32_t family;
-} g_queues[MAX_QUEUES];
-
-static VkPhysicalDevice pd_of(VkDevice dev)
-{
-  VkPhysicalDevice pd = VK_NULL_HANDLE;
-  pthread_mutex_lock(&g_mu);
-  for (int i = 0; i < MAX_DEVICES; ++i)
-    if (g_devs[i].dev == dev) {
-      pd = g_devs[i].pd;
-      break;
-    }
-  pthread_mutex_unlock(&g_mu);
-  return pd;
-}
-
-static VkQueue queue_of(VkDevice dev)
-{
-  VkQueue q = VK_NULL_HANDLE;
-  pthread_mutex_lock(&g_mu);
-  for (int i = 0; i < MAX_DEVICES; ++i)
-    if (g_devs[i].dev == dev) {
-      q = g_devs[i].queue;
-      break;
-    }
-  pthread_mutex_unlock(&g_mu);
-  return q;
-}
-
-static uint32_t family_of(VkQueue q)
-{
-  uint32_t f = 0;
-  pthread_mutex_lock(&g_mu);
-  for (int i = 0; i < MAX_QUEUES; ++i)
-    if (g_queues[i].q == q) {
-      f = g_queues[i].family;
-      break;
-    }
-  pthread_mutex_unlock(&g_mu);
-  return f;
-}
-
 static bool family_has_graphics(VkPhysicalDevice pd, uint32_t family)
 {
   PFN_vkGetPhysicalDeviceQueueFamilyProperties props =
     HOST(vkGetPhysicalDeviceQueueFamilyProperties);
-  if (!props || !pd) return false;
-  uint32_t n = 0;
-  props(pd, &n, NULL);
-  if (family >= n || n > 64) return false;
-  VkQueueFamilyProperties p[64];
+  if (!props || !pd || family >= 64) return false;
+  /* Vulkan writes at most n entries and returns the number written. */
+  uint32_t n = family + 1;
+  VkQueueFamilyProperties p[n];
   props(pd, &n, p);
-  return (p[family].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0;
+  return family < n && (p[family].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0;
+}
+
+/* Memory type flags are fixed for the lifetime of a physical device. */
+static struct memory_types memory_types_for(VkPhysicalDevice pd)
+{
+  PFN_vkGetPhysicalDeviceMemoryProperties get = HOST(vkGetPhysicalDeviceMemoryProperties);
+  if (!get) return (struct memory_types){.visible = UINT32_MAX};
+  VkPhysicalDeviceMemoryProperties mp;
+  get(pd, &mp);
+  struct memory_types types = {0};
+  for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+    VkMemoryPropertyFlags flags = mp.memoryTypes[i].propertyFlags;
+    uint32_t bit = 1u << i;
+    if (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) types.local |= bit;
+    if (!(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) continue;
+    types.visible |= bit;
+    if (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) types.readback |= bit;
+    if (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) types.cached |= bit;
+  }
+  return types;
 }
 
 static void h_create_device(HostCallArgs *a, uintptr_t idx)
@@ -622,16 +754,10 @@ static void h_create_device(HostCallArgs *a, uintptr_t idx)
     a->ret = vk_ret(VK_ERROR_INITIALIZATION_FAILED);
     return;
   }
-  uint32_t n = 0;
-  VkExtensionProperties *host = host_device_ext(pd, &n);
-  const char *names[256];
-  uint32_t k = 0;
-  for (uint32_t i = 0; i < ci->enabledExtensionCount && k < 256; ++i) {
-    const char *e = ci->ppEnabledExtensionNames[i];
-    if (ext_listed(host, n, e)) names[k++] = e;
-    else fprintf(stderr, "[vulkan] vkCreateDevice: %s dropped (not on the host)\n", e);
-  }
-  free(host);
+  uint32_t count = ci->enabledExtensionCount;
+  uint32_t capacity = count < 256 ? count : 256;
+  const char *names[capacity ? capacity : 1];
+  uint32_t k = filter_extensions(pd, ci->ppEnabledExtensionNames, count, names, capacity);
   VkDeviceCreateInfo c = *ci;
   c.enabledExtensionCount = k;
   c.ppEnabledExtensionNames = names;
@@ -640,53 +766,99 @@ static void h_create_device(HostCallArgs *a, uintptr_t idx)
   PFN_vkCreateDevice create = HOST(vkCreateDevice);
   const VkResult r = create ? create(pd, &c, NULL, out) : VK_ERROR_INITIALIZATION_FAILED;
   if (r == VK_SUCCESS) {
+    struct memory_types types = memory_types_for(pd);
     pthread_mutex_lock(&g_mu);
-    for (int i = 0; i < MAX_DEVICES; ++i)
-      if (!g_devs[i].dev) {
-        g_devs[i].dev = *out;
-        g_devs[i].pd = pd;
-        g_devs[i].queue = VK_NULL_HANDLE;
-        break;
-      }
+    struct lvk_device *d = device_of(VK_NULL_HANDLE);
+    if (d) {
+      d->pd = pd;
+      d->types = types;
+      atomic_store_explicit(&d->dev, *out, memory_order_release);
+    }
     pthread_mutex_unlock(&g_mu);
   }
   fprintf(stderr, "[vulkan] vkCreateDevice -> %d (%u extensions)\n", (int)r, k);
   a->ret = vk_ret(r);
 }
 
+static void free_queue(struct lvk_queue *q)
+{
+  pthread_mutex_destroy(&q->mu);
+  free(q);
+}
+
 static void h_destroy_device(HostCallArgs *a, uintptr_t idx)
 {
   (void)idx;
   VkDevice dev = (VkDevice)(uintptr_t)a->x[0];
+  if (!dev) return;
   PFN_vkDestroyDevice destroy = HOST(vkDestroyDevice);
-  if (destroy && dev) destroy(dev, NULL);
-  pthread_mutex_lock(&g_mu);
-  for (int i = 0; i < MAX_DEVICES; ++i)
-    if (g_devs[i].dev == dev) memset(&g_devs[i], 0, sizeof g_devs[i]);
-  for (int i = 0; i < MAX_QUEUES; ++i)
-    if (g_queues[i].dev == dev) memset(&g_queues[i], 0, sizeof g_queues[i]);
-  pthread_mutex_unlock(&g_mu);
+  struct lvk_device *d = device_of(dev);
+  struct lvk_queue *q = d ? d->queues : NULL;
+  if (d) {
+    /* Drain cross-device searches before detaching the list. */
+    if (atomic_load_explicit(&d->multiple_overflow, memory_order_relaxed)) {
+      pthread_mutex_lock(&g_mu);
+      d->multiple_overflow = false;
+      pthread_mutex_unlock(&g_mu);
+    }
+    atomic_store_explicit(&d->overflow, VK_NULL_HANDLE, memory_order_release);
+    d->queues = NULL;
+    d->graphics = NULL;
+    free(d->memory);
+    d->memory = NULL;
+    d->untracked = false;
+    /* Publish the free slot last, after all writes to this device. */
+    atomic_store_explicit(&d->dev, VK_NULL_HANDLE, memory_order_release);
+  }
+  while (q) {
+    struct lvk_queue *next = q->next;
+    if (q->slot < QUEUE_SLOTS)
+      atomic_store_explicit(&g_queue_slots[q->slot].handle, 0, memory_order_release);
+    free_queue(q);
+    q = next;
+  }
+  if (destroy) destroy(dev, NULL);
 }
 
-static void note_queue(VkDevice dev, uint32_t family, VkQueue q)
+static void note_queue(VkDevice dev, uint32_t family, VkQueue handle)
 {
-  if (!q) return;
-  const bool graphics = family_has_graphics(pd_of(dev), family);
+  if (!dev || !handle) return;
+  struct lvk_device *d = device_of(dev);
+  if (!d || atomic_load(&d->untracked)) return;
+  struct lvk_queue *seen = atomic_load_explicit(&d->queues, memory_order_acquire);
+  if (queue_before(seen, handle, NULL)) return;
+
+  const bool graphics = !atomic_load(&d->graphics) && family_has_graphics(d->pd, family);
+  struct lvk_queue *fresh = malloc(sizeof *fresh);
+  if (fresh && pthread_mutex_init(&fresh->mu, NULL)) {
+    free(fresh);
+    fresh = NULL;
+  }
+
+  /* Registration only prepends. Recheck just the nodes added while
+   * allocating, usually none, under the registry lock. */
   pthread_mutex_lock(&g_mu);
-  int free_slot = -1;
-  bool known = false;
-  for (int i = 0; i < MAX_QUEUES; ++i) {
-    if (g_queues[i].q == q) known = true;
-    if (!g_queues[i].q && free_slot < 0) free_slot = i;
+  struct lvk_queue *head = d->queues;
+  if (d->untracked || queue_before(head, handle, seen)) {
+    pthread_mutex_unlock(&g_mu);
+    if (fresh) free_queue(fresh);
+    return;
   }
-  if (!known && free_slot >= 0) {
-    g_queues[free_slot].q = q;
-    g_queues[free_slot].dev = dev;
-    g_queues[free_slot].family = family;
+  if (!fresh) {
+    d->untracked = true;
+  } else {
+    fresh->handle = handle;
+    fresh->family = family;
+    fresh->next = head;
+    publish_queue(fresh);
+    if (fresh->slot == QUEUE_SLOTS) {
+      if (d->overflow) d->multiple_overflow = true;
+      atomic_store_explicit(&d->overflow, handle, memory_order_release);
+    }
+    if (graphics && !d->graphics) atomic_store(&d->graphics, fresh);
+    /* A concurrent registration can return as soon as it sees this list. */
+    atomic_store_explicit(&d->queues, fresh, memory_order_release);
   }
-  for (int i = 0; i < MAX_DEVICES; ++i)
-    if (g_devs[i].dev == dev && !g_devs[i].queue && graphics)
-      g_devs[i].queue = q;
   pthread_mutex_unlock(&g_mu);
 }
 
@@ -718,12 +890,242 @@ static void h_get_device_queue2(HostCallArgs *a, uintptr_t idx)
 
 /* ---- memory -------------------------------------------------------------- */
 
-/* Allocation sizes, for a map of VK_WHOLE_SIZE. */
-static struct mem_size {
+/* A map of VK_WHOLE_SIZE needs the original allocation size. Group handles
+ * by device within each bucket. Only the first page may be partially full.
+ * Use 16 entries per page to amortize allocation across collisions. */
+enum { MEM_SHARDS = 4, MEM_BUCKETS = 4, MEM_ITEMS = 16 };
+struct mem_size {
   VkDeviceMemory mem;
   VkDeviceSize size;
-} *g_mem;
-static size_t g_nmem, g_capmem;
+};
+struct mem_page {
+  struct mem_page *next;
+  VkDevice dev;
+  unsigned count;
+  struct mem_size items[MEM_ITEMS];
+};
+struct mem_shard {
+  pthread_mutex_t mu;
+  atomic_uint tags[MEM_BUCKETS];
+  atomic_ushort hints[MEM_BUCKETS]; /* low byte: room, high byte: device present */
+  struct mem_page *bucket[MEM_BUCKETS];
+};
+static struct mem_shard g_memory[MEM_SHARDS] = {
+  { .mu = PTHREAD_MUTEX_INITIALIZER }, { .mu = PTHREAD_MUTEX_INITIALIZER },
+  { .mu = PTHREAD_MUTEX_INITIALIZER }, { .mu = PTHREAD_MUTEX_INITIALIZER },
+};
+
+/* Fold five-bit groups into the 32 slots. Aligned handles then use
+ * the bits above their common zero suffix, even at page alignment. */
+static unsigned memory_hash(VkDeviceMemory mem)
+{
+  uint64_t x = (uintptr_t)mem;
+  x ^= x >> 40;
+  x ^= x >> 20;
+  x ^= x >> 10;
+  return (unsigned)(x ^ (x >> 5));
+}
+
+/* Handles are only unique within a device. Spread identical handles
+ * across the shared overflow buckets as well as their tag counters. */
+static unsigned overflow_hash(VkDevice dev, unsigned hash)
+{
+  return hash ^ memory_hash((VkDeviceMemory)(uintptr_t)dev);
+}
+
+/* Eight four-bit counters per bucket. Writers hold the shard lock.
+ * Saturated counters are conservative until the bucket is small enough
+ * to recount without walking a page chain. */
+static unsigned memory_tag(unsigned hash)
+{
+  return 1u << (4 * (hash / (MEM_SHARDS * MEM_BUCKETS) % 8));
+}
+
+static void update_memory_tag(struct mem_shard *shard, unsigned bucket, unsigned tag, bool add)
+{
+  const struct mem_page *page = shard->bucket[bucket];
+  unsigned value = atomic_load_explicit(&shard->tags[bucket], memory_order_relaxed);
+  unsigned mask = 15u * tag;
+  if (!page) {
+    value = 0;
+  } else if (add) {
+    if ((value & mask) == mask) return;
+    value += tag;
+  } else {
+    if ((value & mask) != mask) value -= tag;
+    /* Any tag may have saturated while other devices held pages.
+     * Recount once the entire bucket fits in 14 entries. */
+    unsigned pairs = value & (value >> 1);
+    if (!page->next && page->count < 15 && (pairs & (pairs >> 2) & 0x11111111u)) {
+      value = 0;
+      for (unsigned i = 0; i < page->count; ++i)
+        value += memory_tag(overflow_hash(page->dev, memory_hash(page->items[i].mem)));
+    }
+  }
+  atomic_store_explicit(&shard->tags[bucket], value, memory_order_relaxed);
+}
+
+static struct mem_page **memory_chain(struct mem_shard *shard, unsigned bucket, VkDevice dev)
+{
+  struct mem_page **link = &shard->bucket[bucket];
+  while (*link && (*link)->dev != dev) link = &(*link)->next;
+  return link;
+}
+
+/* A device sharing a bucket need not share its allocation hint. Hash
+ * collisions only affect speculation. The page is checked under the lock. */
+static unsigned device_bit(VkDevice dev)
+{
+  return 1u << (memory_hash((VkDeviceMemory)(uintptr_t)dev) % 8);
+}
+
+static void update_bucket(struct mem_shard *shard, unsigned bucket, const struct mem_page *head)
+{
+  unsigned hints = atomic_load_explicit(&shard->hints[bucket], memory_order_relaxed);
+  if (!head->count) {
+    /* Other devices can share the same bit. Only rebuild presence
+     * when the remaining bucket can be checked without a traversal. */
+    hints &= ~device_bit(head->dev);
+    head = shard->bucket[bucket];
+    if (!head || !head->next) hints = 0;
+    else head = NULL; /* Keep conservative presence bits. */
+  }
+  if (head) {
+    unsigned bit = device_bit(head->dev);
+    hints |= bit << 8;
+    if (head->count < MEM_ITEMS) hints |= bit;
+    else hints &= ~bit;
+  }
+  atomic_store_explicit(&shard->hints[bucket], hints, memory_order_relaxed);
+}
+
+static bool remember_memory(VkDevice dev, VkDeviceMemory mem, VkDeviceSize size, unsigned hash)
+{
+  hash = overflow_hash(dev, hash);
+  struct mem_shard *shard = &g_memory[hash % MEM_SHARDS];
+  unsigned bucket = hash / MEM_SHARDS % MEM_BUCKETS;
+  bool allocate = !(atomic_load_explicit(&shard->hints[bucket], memory_order_relaxed) & device_bit(dev));
+  struct mem_page *spare;
+  struct mem_page *page;
+  for (;;) {
+    spare = allocate ? malloc(sizeof *spare) : NULL;
+    pthread_mutex_lock(&shard->mu);
+    struct mem_page **link = memory_chain(shard, bucket, dev);
+    page = *link;
+    if (page && page->count < MEM_ITEMS) break;
+    if (spare) {
+      spare->dev = dev;
+      spare->count = 0;
+      spare->next = page;
+      *link = page = spare;
+      spare = NULL;
+      break;
+    }
+    pthread_mutex_unlock(&shard->mu);
+    if (allocate) return false;
+    allocate = true;
+  }
+  page->items[page->count++] = (struct mem_size){mem, size};
+  /* Interior inserts keep the same presence and free-space bits. */
+  if (page->count == 1 || page->count == MEM_ITEMS || spare)
+    update_bucket(shard, bucket, page);
+  update_memory_tag(shard, bucket, memory_tag(hash), true);
+  pthread_mutex_unlock(&shard->mu);
+  if (spare) free(spare);
+  return true;
+}
+
+/* An odd stride visits distinct slots in this power-of-two table.
+ * Deletion can leave holes, so lookups must check all probes on a miss. */
+static struct memory_slot *memory_candidate(struct memory_slot *slots, unsigned hash, unsigned probe)
+{
+  hash += probe * (2 * (hash / MEMORY_SLOTS) + 1);
+  return &slots[hash % MEMORY_SLOTS];
+}
+
+/* The caller synchronizes allocation, map and free of the same handle.
+ * Other handles only inspect the atomic key. Release/acquire transfers
+ * ownership of the size field when a slot is reused. */
+static bool track_allocation(VkDevice dev, VkDeviceMemory mem, const VkMemoryAllocateInfo *info)
+{
+  struct lvk_device *d = device_of(dev);
+  if (d && !(d->types.visible & (1u << info->memoryTypeIndex))) return true;
+  /* GPU-only devices never need these slots. Concurrent first allocations
+   * publish one table, which stays alive until device destruction. */
+  struct memory_slot *slots = d ? atomic_load_explicit(&d->memory, memory_order_acquire) : NULL;
+  if (d && !slots) {
+    struct memory_slot *fresh = calloc(MEMORY_SLOTS, sizeof *fresh);
+    if (fresh) {
+      if (atomic_compare_exchange_strong(&d->memory, &slots, fresh)) slots = fresh;
+      else free(fresh);
+    }
+  }
+  unsigned hash = memory_hash(mem);
+  if (slots) {
+    for (unsigned i = 0; i < MEMORY_PROBES; ++i) {
+      struct memory_slot *slot = memory_candidate(slots, hash, i);
+      VkDeviceMemory empty = VK_NULL_HANDLE;
+      if (!atomic_load_explicit(&slot->mem, memory_order_relaxed) &&
+          atomic_compare_exchange_strong_explicit(&slot->mem, &empty, mem,
+                                                  memory_order_acquire, memory_order_relaxed)) {
+        slot->size = info->allocationSize;
+        return true;
+      }
+    }
+  }
+  return remember_memory(dev, mem, info->allocationSize, hash);
+}
+
+static VkDeviceSize memory_size(VkDevice dev, VkDeviceMemory mem, bool remove)
+{
+  if (!mem) return 0;
+  unsigned hash = memory_hash(mem);
+  struct lvk_device *d = device_of(dev);
+  struct memory_slot *slots = d ? atomic_load_explicit(&d->memory, memory_order_acquire) : NULL;
+  if (slots) {
+    for (unsigned i = 0; i < MEMORY_PROBES; ++i) {
+      struct memory_slot *slot = memory_candidate(slots, hash, i);
+      if (atomic_load_explicit(&slot->mem, memory_order_relaxed) == mem) {
+        VkDeviceSize size = slot->size;
+        if (remove) atomic_store_explicit(&slot->mem, VK_NULL_HANDLE, memory_order_release);
+        return size;
+      }
+    }
+  }
+  hash = overflow_hash(dev, hash);
+  struct mem_shard *shard = &g_memory[hash % MEM_SHARDS];
+  unsigned bucket = hash / MEM_SHARDS % MEM_BUCKETS;
+  unsigned tags = atomic_load_explicit(&shard->tags[bucket], memory_order_relaxed);
+  unsigned tag = memory_tag(hash);
+  if (!(tags & (15u * tag)) ||
+      !(atomic_load_explicit(&shard->hints[bucket], memory_order_relaxed) & (device_bit(dev) << 8))) return 0;
+  pthread_mutex_lock(&shard->mu);
+  struct mem_page **link = memory_chain(shard, bucket, dev);
+  struct mem_page *head = *link;
+  for (struct mem_page *p = head; p && p->dev == dev; p = p->next) {
+    /* Check the most recently allocated handle first. */
+    #pragma GCC unroll 4
+    for (struct mem_size *it = p->items + p->count; it != p->items;) {
+      --it;
+      if (it->mem != mem) continue;
+      VkDeviceSize size = it->size;
+      if (remove) {
+        *it = head->items[--head->count];
+        if (!head->count) *link = head->next;
+        /* Only a formerly full or now empty head changes the hint. */
+        if (!head->count || head->count == MEM_ITEMS - 1)
+          update_bucket(shard, bucket, head);
+        update_memory_tag(shard, bucket, tag, false);
+      }
+      bool empty = !head->count;
+      pthread_mutex_unlock(&shard->mu);
+      if (empty) free(head);
+      return size;
+    }
+  }
+  pthread_mutex_unlock(&shard->mu);
+  return 0;
+}
 
 static void h_allocate_memory(HostCallArgs *a, uintptr_t idx)
 {
@@ -732,23 +1134,11 @@ static void h_allocate_memory(HostCallArgs *a, uintptr_t idx)
   const VkMemoryAllocateInfo *info = (const VkMemoryAllocateInfo *)(uintptr_t)a->x[1];
   VkDeviceMemory *out = (VkDeviceMemory *)(uintptr_t)a->x[3];
   PFN_vkAllocateMemory alloc = HOST(vkAllocateMemory);
-  const VkResult r = alloc ? alloc(dev, info, NULL, out) : VK_ERROR_INITIALIZATION_FAILED;
-  if (r == VK_SUCCESS) {
-    pthread_mutex_lock(&g_mu);
-    if (g_nmem == g_capmem) {
-      size_t cap = g_capmem ? g_capmem * 2 : 256;
-      struct mem_size *nm = realloc(g_mem, cap * sizeof *nm);
-      if (nm) {
-        g_mem = nm;
-        g_capmem = cap;
-      }
-    }
-    if (g_nmem < g_capmem) {
-      g_mem[g_nmem].mem = *out;
-      g_mem[g_nmem].size = info->allocationSize;
-      ++g_nmem;
-    }
-    pthread_mutex_unlock(&g_mu);
+  VkResult r = alloc ? alloc(dev, info, NULL, out) : VK_ERROR_INITIALIZATION_FAILED;
+  if (r == VK_SUCCESS && !track_allocation(dev, *out, info)) {
+    HOST(vkFreeMemory)(dev, *out, NULL);
+    *out = VK_NULL_HANDLE;
+    r = VK_ERROR_OUT_OF_HOST_MEMORY;
   }
   a->ret = vk_ret(r);
 }
@@ -759,35 +1149,17 @@ static void h_free_memory(HostCallArgs *a, uintptr_t idx)
   VkDevice dev = (VkDevice)(uintptr_t)a->x[0];
   VkDeviceMemory mem = (VkDeviceMemory)(uintptr_t)a->x[1];
   PFN_vkFreeMemory release = HOST(vkFreeMemory);
+  if (!mem) return;
+  memory_size(dev, mem, true);
   if (release) release(dev, mem, NULL);
-  pthread_mutex_lock(&g_mu);
-  for (size_t i = 0; i < g_nmem; ++i)
-    if (g_mem[i].mem == mem) {
-      g_mem[i] = g_mem[--g_nmem];
-      break;
-    }
-  pthread_mutex_unlock(&g_mu);
 }
 
-static VkDeviceSize mem_size_of(VkDeviceMemory mem)
-{
-  VkDeviceSize s = 0;
-  pthread_mutex_lock(&g_mu);
-  for (size_t i = 0; i < g_nmem; ++i)
-    if (g_mem[i].mem == mem) {
-      s = g_mem[i].size;
-      break;
-    }
-  pthread_mutex_unlock(&g_mu);
-  return s;
-}
-
-static void declare_mapping(VkDeviceMemory mem, VkDeviceSize offset,
+static void declare_mapping(VkDevice dev, VkDeviceMemory mem, VkDeviceSize offset,
                             VkDeviceSize size, void *ptr)
 {
   if (!ptr) return;
   if (size == VK_WHOLE_SIZE) {
-    const VkDeviceSize total = mem_size_of(mem);
+    const VkDeviceSize total = memory_size(dev, mem, false);
     size = total > offset ? total - offset : 0;
   }
   if (size) arm64_exec_declare_host_range((uint64_t)(uintptr_t)ptr, size);
@@ -803,7 +1175,7 @@ static void h_map_memory(HostCallArgs *a, uintptr_t idx)
   const VkResult r = map && pp ? map(dev, mem, a->x[2], a->x[3],
                                      (VkMemoryMapFlags)a->x[4], pp)
                      : VK_ERROR_MEMORY_MAP_FAILED;
-  if (r == VK_SUCCESS) declare_mapping(mem, a->x[2], a->x[3], *pp);
+  if (r == VK_SUCCESS) declare_mapping(dev, mem, a->x[2], a->x[3], *pp);
   a->ret = vk_ret(r);
 }
 
@@ -816,7 +1188,7 @@ static void h_map_memory2(HostCallArgs *a, uintptr_t idx)
   const VkResult r = map && info && pp ? map(dev, info, pp)
                      : VK_ERROR_MEMORY_MAP_FAILED;
   if (r == VK_SUCCESS)
-    declare_mapping(info->memory, info->offset, info->size, *pp);
+    declare_mapping(dev, info->memory, info->offset, info->size, *pp);
   a->ret = vk_ret(r);
 }
 
@@ -1002,139 +1374,95 @@ static void h_present_rects(HostCallArgs *a, uintptr_t idx)
 /* ---- swapchains ------------------------------------------------------------ */
 
 #define MAX_IMAGES 4
+_Static_assert(MAX_IMAGES <= UINT8_MAX, "swapchain index overflow");
 
 struct lvk_swapchain {
-  VkDevice dev;
+  struct lvk_device *device;
   VkFormat format;
   VkExtent2D extent;
-  uint32_t count, next;
-  bool fifo;
+  uint32_t pool_family;
+  uint8_t count, next;
+  bool fifo, signaled, borrowed;
   VkImage img[MAX_IMAGES];
   VkDeviceMemory mem[MAX_IMAGES];
   VkBuffer buf;                       /* readback target               */
   VkDeviceMemory buf_mem;
   void *map;
   VkCommandPool pool;
-  uint32_t pool_family;
   VkCommandBuffer cb[MAX_IMAGES];
-  bool recorded[MAX_IMAGES];
   VkFence fence;
 };
 
-static int memory_type(VkPhysicalDevice pd, uint32_t bits,
-                       VkMemoryPropertyFlags want)
+static int memory_type(uint32_t compatible, uint32_t preferred)
 {
-  PFN_vkGetPhysicalDeviceMemoryProperties get =
-    HOST(vkGetPhysicalDeviceMemoryProperties);
-  if (!get) return -1;
-  VkPhysicalDeviceMemoryProperties mp;
-  get(pd, &mp);
-  for (uint32_t i = 0; i < mp.memoryTypeCount; ++i)
-    if ((bits & (1u << i)) &&
-        (mp.memoryTypes[i].propertyFlags & want) == want)
-      return (int)i;
-  return -1;
+  uint32_t best = compatible & preferred;
+  return compatible ? __builtin_ctz(best ? best : compatible) : -1;
 }
 
 static void swapchain_free(struct lvk_swapchain *sc)
 {
   if (!sc) return;
-  VkDevice d = sc->dev;
+  VkDevice d = sc->device->dev;
   PFN_vkDestroyImage di = HOST(vkDestroyImage);
   PFN_vkFreeMemory fm = HOST(vkFreeMemory);
-  PFN_vkDestroyBuffer db = HOST(vkDestroyBuffer);
-  PFN_vkUnmapMemory um = HOST(vkUnmapMemory);
-  PFN_vkDestroyCommandPool dp = HOST(vkDestroyCommandPool);
-  PFN_vkDestroyFence df = HOST(vkDestroyFence);
-  if (sc->pool) dp(d, sc->pool, NULL);
-  for (uint32_t i = 0; i < MAX_IMAGES; ++i) {
+  if (sc->pool) HOST(vkDestroyCommandPool)(d, sc->pool, NULL);
+  for (uint32_t i = 0; i < sc->count; ++i) {
     if (sc->img[i]) di(d, sc->img[i], NULL);
     if (sc->mem[i]) fm(d, sc->mem[i], NULL);
   }
-  if (sc->map) um(d, sc->buf_mem);
-  if (sc->buf) db(d, sc->buf, NULL);
+  if (sc->map) {
+    if (sc->borrowed) luna_comp_reclaim_mapping(sc->map);
+    HOST(vkUnmapMemory)(d, sc->buf_mem);
+  }
+  if (sc->buf) HOST(vkDestroyBuffer)(d, sc->buf, NULL);
   if (sc->buf_mem) fm(d, sc->buf_mem, NULL);
-  if (sc->fence) df(d, sc->fence, NULL);
+  if (sc->fence) HOST(vkDestroyFence)(d, sc->fence, NULL);
   free(sc);
 }
 
 static VkResult swapchain_make(struct lvk_swapchain *sc,
                                const VkSwapchainCreateInfoKHR *ci)
 {
-  VkDevice d = sc->dev;
-  VkPhysicalDevice pd = pd_of(d);
+  VkDevice d = sc->device->dev;
   PFN_vkCreateImage ci_ = HOST(vkCreateImage);
   PFN_vkGetImageMemoryRequirements imr = HOST(vkGetImageMemoryRequirements);
   PFN_vkAllocateMemory am = HOST(vkAllocateMemory);
   PFN_vkBindImageMemory bim = HOST(vkBindImageMemory);
-  PFN_vkCreateBuffer cb = HOST(vkCreateBuffer);
-  PFN_vkGetBufferMemoryRequirements bmr = HOST(vkGetBufferMemoryRequirements);
-  PFN_vkBindBufferMemory bbm = HOST(vkBindBufferMemory);
-  PFN_vkMapMemory mm = HOST(vkMapMemory);
-  PFN_vkCreateFence cf = HOST(vkCreateFence);
-  if (!pd || !ci_ || !imr || !am || !bim || !cb || !bmr || !bbm || !mm || !cf)
+  if (!sc->device->pd || !ci_ || !imr || !am || !bim)
     return VK_ERROR_INITIALIZATION_FAILED;
 
+  VkImageCreateInfo ic = {
+    .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+    .imageType = VK_IMAGE_TYPE_2D,
+    .format = sc->format,
+    .extent = { sc->extent.width, sc->extent.height, 1 },
+    .mipLevels = 1,
+    .arrayLayers = ci->imageArrayLayers ? ci->imageArrayLayers : 1,
+    .samples = VK_SAMPLE_COUNT_1_BIT,
+    .tiling = VK_IMAGE_TILING_OPTIMAL,
+    .usage = ci->imageUsage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+    .sharingMode = ci->imageSharingMode,
+    .queueFamilyIndexCount = ci->queueFamilyIndexCount,
+    .pQueueFamilyIndices = ci->pQueueFamilyIndices,
+    .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+  };
   for (uint32_t i = 0; i < sc->count; ++i) {
-    VkImageCreateInfo ic = {
-      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-      .imageType = VK_IMAGE_TYPE_2D,
-      .format = sc->format,
-      .extent = { sc->extent.width, sc->extent.height, 1 },
-      .mipLevels = 1,
-      .arrayLayers = ci->imageArrayLayers ? ci->imageArrayLayers : 1,
-      .samples = VK_SAMPLE_COUNT_1_BIT,
-      .tiling = VK_IMAGE_TILING_OPTIMAL,
-      .usage = ci->imageUsage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-      .sharingMode = ci->imageSharingMode,
-      .queueFamilyIndexCount = ci->queueFamilyIndexCount,
-      .pQueueFamilyIndices = ci->pQueueFamilyIndices,
-      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-    };
     VkResult r = ci_(d, &ic, NULL, &sc->img[i]);
     if (r != VK_SUCCESS) return r;
     VkMemoryRequirements req;
     imr(d, sc->img[i], &req);
-    int type = memory_type(pd, req.memoryTypeBits,
-                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (type < 0) type = memory_type(pd, req.memoryTypeBits, 0);
+    int type = memory_type(req.memoryTypeBits, sc->device->types.local);
+    if (type < 0) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     VkMemoryAllocateInfo ai = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
       .allocationSize = req.size,
       .memoryTypeIndex = (uint32_t)type,
     };
-    if (type < 0) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     if ((r = am(d, &ai, NULL, &sc->mem[i])) != VK_SUCCESS) return r;
     if ((r = bim(d, sc->img[i], sc->mem[i], 0)) != VK_SUCCESS) return r;
   }
 
-  VkBufferCreateInfo bc = {
-    .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-    .size = (VkDeviceSize)sc->extent.width * sc->extent.height * 4u,
-    .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-    .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-  };
-  VkResult r = cb(d, &bc, NULL, &sc->buf);
-  if (r != VK_SUCCESS) return r;
-  VkMemoryRequirements req;
-  bmr(d, sc->buf, &req);
-  const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                     VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-  int type = memory_type(pd, req.memoryTypeBits,
-                         host | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
-  if (type < 0) type = memory_type(pd, req.memoryTypeBits, host);
-  if (type < 0) return VK_ERROR_OUT_OF_HOST_MEMORY;
-  VkMemoryAllocateInfo ai = {
-    .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-    .allocationSize = req.size,
-    .memoryTypeIndex = (uint32_t)type,
-  };
-  if ((r = am(d, &ai, NULL, &sc->buf_mem)) != VK_SUCCESS) return r;
-  if ((r = bbm(d, sc->buf, sc->buf_mem, 0)) != VK_SUCCESS) return r;
-  if ((r = mm(d, sc->buf_mem, 0, VK_WHOLE_SIZE, 0, &sc->map)) != VK_SUCCESS)
-    return r;
-  VkFenceCreateInfo fc = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-  return cf(d, &fc, NULL, &sc->fence);
+  return VK_SUCCESS;
 }
 
 static void h_create_swapchain(HostCallArgs *a, uintptr_t idx)
@@ -1149,7 +1477,12 @@ static void h_create_swapchain(HostCallArgs *a, uintptr_t idx)
     a->ret = vk_ret(VK_ERROR_OUT_OF_HOST_MEMORY);
     return;
   }
-  sc->dev = dev;
+  sc->device = dev ? device_of(dev) : NULL;
+  if (!sc->device) {
+    free(sc);
+    a->ret = vk_ret(VK_ERROR_INITIALIZATION_FAILED);
+    return;
+  }
   sc->format = ci->imageFormat;
   sc->extent = ci->imageExtent;
   sc->count = ci->minImageCount < 2 ? 2
@@ -1189,34 +1522,40 @@ static void h_get_swapchain_images(HostCallArgs *a, uintptr_t idx)
                              sizeof sc->img[0]));
 }
 
-/* The image is free at once (present waits for its copy), so an acquire
- * only has to signal what the application gave it to wait on. */
-static VkResult acquire(VkDevice dev, struct lvk_swapchain *sc,
+static VkResult signal_image(struct lvk_device *device, VkSemaphore sem, VkFence fence)
+{
+  struct lvk_queue *q = atomic_load(&device->graphics);
+  if (!q) return VK_ERROR_DEVICE_LOST;
+  PFN_vkQueueSubmit submit = HOST(vkQueueSubmit);
+  if (!submit) return VK_ERROR_DEVICE_LOST;
+  /* A fence alone can follow the queue without an empty batch. */
+  if (!sem) return queue_submit(q->handle, &q->mu, submit, 0, NULL, fence);
+  VkSubmitInfo si = {
+    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+    .signalSemaphoreCount = 1, .pSignalSemaphores = &sem,
+  };
+  return queue_submit(q->handle, &q->mu, submit, 1, &si, fence);
+}
+
+/* Present waits for its copy. Commit the image index only after signaling
+ * succeeds so a failed acquire leaves the same image available for retry. */
+static VkResult acquire(struct lvk_swapchain *sc,
                         VkSemaphore sem, VkFence fence, uint32_t *index)
 {
   if (!sc || !index) return VK_ERROR_SURFACE_LOST_KHR;
-  *index = sc->next;
-  sc->next = (sc->next + 1u) % sc->count;
-  if (!sem && !fence) return VK_SUCCESS;
-  VkQueue q = queue_of(dev);
-  PFN_vkQueueSubmit submit = HOST(vkQueueSubmit);
-  if (!q || !submit) return VK_ERROR_DEVICE_LOST;
-  VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
-  if (sem) {
-    si.signalSemaphoreCount = 1;
-    si.pSignalSemaphores = &sem;
+  if (sem || fence) {
+    VkResult r = signal_image(sc->device, sem, fence);
+    if (r != VK_SUCCESS) return r;
   }
-  pthread_mutex_lock(&g_queue_mu);
-  const VkResult r = submit(q, 1, &si, fence);
-  pthread_mutex_unlock(&g_queue_mu);
-  return r;
+  *index = sc->next;
+  if (++sc->next == sc->count) sc->next = 0;
+  return VK_SUCCESS;
 }
 
 static void h_acquire_next_image(HostCallArgs *a, uintptr_t idx)
 {
   (void)idx;
-  a->ret = vk_ret(acquire((VkDevice)(uintptr_t)a->x[0],
-                          (struct lvk_swapchain *)(uintptr_t)a->x[1],
+  a->ret = vk_ret(acquire((struct lvk_swapchain *)(uintptr_t)a->x[1],
                           (VkSemaphore)(uintptr_t)a->x[3], (VkFence)(uintptr_t)a->x[4],
                           (uint32_t *)(uintptr_t)a->x[5]));
 }
@@ -1230,10 +1569,58 @@ static void h_acquire_next_image2(HostCallArgs *a, uintptr_t idx)
     a->ret = vk_ret(VK_ERROR_INITIALIZATION_FAILED);
     return;
   }
-  a->ret = vk_ret(acquire((VkDevice)(uintptr_t)a->x[0],
-                          (struct lvk_swapchain *)(uintptr_t)info->swapchain,
+  a->ret = vk_ret(acquire((struct lvk_swapchain *)(uintptr_t)info->swapchain,
                           info->semaphore, info->fence,
                           (uint32_t *)(uintptr_t)a->x[2]));
+}
+
+/* Hidden swapchains do not need a transfer buffer. Keep a successful
+ * binding for retries even if the first map fails. */
+static VkResult map_readback(struct lvk_swapchain *sc)
+{
+  VkDevice dev = sc->device->dev;
+  PFN_vkMapMemory map = HOST(vkMapMemory);
+  if (!map) return VK_ERROR_INITIALIZATION_FAILED;
+  if (!sc->buf_mem) {
+    PFN_vkCreateBuffer create = HOST(vkCreateBuffer);
+    PFN_vkGetBufferMemoryRequirements requirements = HOST(vkGetBufferMemoryRequirements);
+    PFN_vkBindBufferMemory bind = HOST(vkBindBufferMemory);
+    if (!create || !requirements || !bind) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!sc->buf) {
+      VkBufferCreateInfo bc = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = (VkDeviceSize)sc->extent.width * sc->extent.height * 4u,
+        .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+      };
+      VkBuffer buf;
+      VkResult r = create(dev, &bc, NULL, &buf);
+      if (r != VK_SUCCESS) return r;
+      sc->buf = buf;
+    }
+    VkMemoryRequirements req;
+    requirements(dev, sc->buf, &req);
+    const struct memory_types *types = &sc->device->types;
+    int type = memory_type(req.memoryTypeBits & types->readback, types->cached);
+    if (type < 0) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    VkMemoryAllocateInfo ai = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = req.size, .memoryTypeIndex = (uint32_t)type,
+    };
+    VkDeviceMemory mem;
+    VkResult r = HOST(vkAllocateMemory)(dev, &ai, NULL, &mem);
+    if (r != VK_SUCCESS) return r;
+    r = bind(dev, sc->buf, mem, 0);
+    if (r != VK_SUCCESS) {
+      HOST(vkFreeMemory)(dev, mem, NULL);
+      return r;
+    }
+    sc->buf_mem = mem;
+  }
+  void *pixels;
+  VkResult r = map(dev, sc->buf_mem, 0, VK_WHOLE_SIZE, 0, &pixels);
+  if (r == VK_SUCCESS) sc->map = pixels;
+  return r;
 }
 
 /* The copy of one swapchain image into the readback buffer, recorded once
@@ -1241,11 +1628,11 @@ static void h_acquire_next_image2(HostCallArgs *a, uintptr_t idx)
 static VkResult readback_commands(struct lvk_swapchain *sc, uint32_t i,
                                   uint32_t family)
 {
-  VkDevice d = sc->dev;
+  VkDevice d = sc->device->dev;
   if (sc->pool && sc->pool_family != family) {
     HOST(vkDestroyCommandPool)(d, sc->pool, NULL);
     sc->pool = VK_NULL_HANDLE;
-    memset(sc->recorded, 0, sizeof sc->recorded);
+    memset(sc->cb, 0, sizeof sc->cb);
   }
   if (!sc->pool) {
     VkCommandPoolCreateInfo pc = {
@@ -1254,24 +1641,26 @@ static VkResult readback_commands(struct lvk_swapchain *sc, uint32_t i,
     };
     VkResult r = HOST(vkCreateCommandPool)(d, &pc, NULL, &sc->pool);
     if (r != VK_SUCCESS) return r;
-    VkCommandBufferAllocateInfo ai = {
-      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-      .commandPool = sc->pool,
-      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-      .commandBufferCount = sc->count,
-    };
-    if ((r = HOST(vkAllocateCommandBuffers)(d, &ai, sc->cb)) != VK_SUCCESS)
-      return r;
     sc->pool_family = family;
   }
-  if (sc->recorded[i]) return VK_SUCCESS;
+  if (sc->cb[i]) return VK_SUCCESS;
 
-  VkCommandBuffer cb = sc->cb[i];
+  /* Publish only fully recorded buffers. Unused images cost no commands. */
+  VkCommandBufferAllocateInfo ai = {
+    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+    .commandPool = sc->pool,
+    .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+    .commandBufferCount = 1,
+  };
+  VkCommandBuffer cb;
+  VkResult r = HOST(vkAllocateCommandBuffers)(d, &ai, &cb);
+  if (r != VK_SUCCESS) return r;
+  if (!sc->map && (r = map_readback(sc)) != VK_SUCCESS) goto fail;
   VkCommandBufferBeginInfo bi = {
     .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
   };
-  VkResult r = HOST(vkBeginCommandBuffer)(cb, &bi);
-  if (r != VK_SUCCESS) return r;
+  r = HOST(vkBeginCommandBuffer)(cb, &bi);
+  if (r != VK_SUCCESS) goto fail;
   const VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
   VkImageMemoryBarrier to_src = {
     .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -1313,8 +1702,111 @@ static VkResult readback_commands(struct lvk_swapchain *sc, uint32_t i,
                              VK_PIPELINE_STAGE_HOST_BIT |
                              VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                              0, 0, NULL, 1, &to_host, 1, &back);
-  if ((r = HOST(vkEndCommandBuffer)(cb)) != VK_SUCCESS) return r;
-  sc->recorded[i] = true;
+  r = HOST(vkEndCommandBuffer)(cb);
+  if (r != VK_SUCCESS) goto fail;
+  sc->cb[i] = cb;
+  return VK_SUCCESS;
+fail:
+  HOST(vkFreeCommandBuffers)(d, sc->pool, 1, &cb);
+  return r;
+}
+
+/* Only submission needs queue exclusion. Never hold it while waiting for
+ * the readback fence or handing pixels to the compositor. */
+static VkResult submit_readback(VkQueue q, pthread_mutex_t *mu, PFN_vkQueueSubmit submit,
+                                const VkCommandBuffer *cb, VkFence fence,
+                                uint32_t count, const VkSemaphore *semaphores)
+{
+  /* The stage mask is identical for every semaphore on every queue. */
+  enum { ALL = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT };
+  static const VkPipelineStageFlags common[] = {
+    ALL, ALL, ALL, ALL, ALL, ALL, ALL, ALL,
+    ALL, ALL, ALL, ALL, ALL, ALL, ALL, ALL,
+  };
+  VkPipelineStageFlags *extra = NULL;
+  if (count > sizeof common / sizeof *common) {
+    extra = calloc(count, sizeof *extra);
+    if (!extra) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    for (uint32_t k = 0; k < count; ++k) extra[k] = ALL;
+  }
+  VkSubmitInfo si = {
+    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+    .commandBufferCount = cb ? 1 : 0, .pCommandBuffers = cb,
+    .waitSemaphoreCount = count, .pWaitSemaphores = semaphores, .pWaitDstStageMask = extra ? extra : common,
+  };
+  VkResult result = queue_submit(q, mu, submit, 1, &si, fence);
+  if (extra) free(extra);
+  return result;
+}
+
+/* A semaphore-only present uses the fence but never borrows the mapping. */
+static VkResult prepare_fence(struct lvk_swapchain *sc)
+{
+  VkDevice dev = sc->device->dev;
+  if (!sc->fence) {
+    PFN_vkCreateFence create = HOST(vkCreateFence);
+    if (!create) return VK_ERROR_INITIALIZATION_FAILED;
+    VkFenceCreateInfo info = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    VkFence fence;
+    VkResult r = create(dev, &info, NULL, &fence);
+    if (r == VK_SUCCESS) sc->fence = fence;
+    return r;
+  }
+  if (!sc->signaled) return VK_SUCCESS;
+  VkResult r = HOST(vkResetFences)(dev, 1, &sc->fence);
+  if (r == VK_SUCCESS) sc->signaled = false;
+  return r;
+}
+
+static VkResult present_image(VkQueue q, struct lvk_swapchain *sc, uint32_t i,
+                              uint32_t count, const VkSemaphore *semaphores)
+{
+  if (!sc || i >= sc->count) return VK_ERROR_SURFACE_LOST_KHR;
+  int w = (int)sc->extent.width, h = (int)sc->extent.height;
+  bool display = luna_comp_active();
+  bool raw = !display || !luna_comp_captures_qfkey();
+  if (raw) {
+    luna_qfkey_start("lunaria", w, h);
+    raw = luna_qfkey_wants_frame() && luna_qfkey_frame_fits(w, h);
+  }
+  /* No consumer needs pixels. Still consume guest wait semaphores once. */
+  bool readback = display || raw;
+  if (!readback && !count) return VK_SUCCESS;
+
+  struct lvk_queue *queue = device_queue(sc->device, q);
+  if (readback) {
+    VkResult r = readback_commands(sc, i, queue ? queue->family : 0);
+    if (r != VK_SUCCESS) return r;
+  }
+  VkResult r = prepare_fence(sc);
+  if (r != VK_SUCCESS) return r;
+  if (readback && sc->borrowed) {
+    luna_comp_reclaim_mapping(sc->map);
+    sc->borrowed = false;
+  }
+  r = submit_readback(q, queue ? &queue->mu : &g_untracked_mu, HOST(vkQueueSubmit),
+                      readback ? &sc->cb[i] : NULL, sc->fence, count, semaphores);
+  if (r != VK_SUCCESS) return r;
+  r = HOST(vkWaitForFences)(sc->device->dev, 1, &sc->fence, VK_TRUE, UINT64_MAX);
+  if (r != VK_SUCCESS) return r;
+  sc->signaled = true;
+  if (!readback) return VK_SUCCESS;
+
+  static atomic_uint presented;
+  if (g_trace_frames || !atomic_load_explicit(&presented, memory_order_relaxed)) {
+    unsigned n = atomic_fetch_add_explicit(&presented, 1, memory_order_relaxed) + 1;
+    if (n == 1 || (g_trace_frames && n % 60 == 0))
+      fprintf(stderr, "[vulkan] vkQueuePresentKHR #%u %ux%u\n", n,
+              sc->extent.width, sc->extent.height);
+  }
+  bool bgra = sc->format == VK_FORMAT_B8G8R8A8_UNORM || sc->format == VK_FORMAT_B8G8R8A8_SRGB;
+  if (raw) luna_qfkey_publish(sc->map, w, h, w * 4, bgra);
+  if (display && sc->fifo) {
+    luna_comp_submit_mapping(w, h, sc->map, bgra);
+    sc->borrowed = true;
+  } else if (display) {
+    luna_comp_submit_pixels(w, h, sc->map, w * 4, bgra, 0);
+  }
   return VK_SUCCESS;
 }
 
@@ -1327,58 +1819,11 @@ static void h_queue_present(HostCallArgs *a, uintptr_t idx)
     a->ret = vk_ret(VK_ERROR_INITIALIZATION_FAILED);
     return;
   }
-  PFN_vkQueueSubmit submit = HOST(vkQueueSubmit);
-  PFN_vkWaitForFences wait = HOST(vkWaitForFences);
-  PFN_vkResetFences reset = HOST(vkResetFences);
-  const uint32_t family = family_of(q);
   VkResult result = VK_SUCCESS;
-  VkPipelineStageFlags stages[16];
-  for (uint32_t k = 0; k < 16; ++k) stages[k] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-
   for (uint32_t s = 0; s < pi->swapchainCount; ++s) {
     struct lvk_swapchain *sc = (struct lvk_swapchain *)(uintptr_t)pi->pSwapchains[s];
-    const uint32_t i = pi->pImageIndices[s];
-    VkResult r = sc && i < sc->count ? readback_commands(sc, i, family)
-                 : VK_ERROR_SURFACE_LOST_KHR;
-    if (r == VK_SUCCESS) {
-      VkSubmitInfo si = {
-        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-        .commandBufferCount = 1,
-        .pCommandBuffers = &sc->cb[i],
-      };
-      if (s == 0 && pi->waitSemaphoreCount) {
-        si.waitSemaphoreCount = pi->waitSemaphoreCount < 16
-                                ? pi->waitSemaphoreCount : 16;
-        si.pWaitSemaphores = pi->pWaitSemaphores;
-        si.pWaitDstStageMask = stages;
-      }
-      pthread_mutex_lock(&g_queue_mu);
-      r = submit(q, 1, &si, sc->fence);
-      pthread_mutex_unlock(&g_queue_mu);
-    }
-    if (r == VK_SUCCESS) {
-      /* The next present reuses this fence and the mapped buffer.  Only
-       * reset after the GPU has finished accessing both. */
-      r = wait(sc->dev, 1, &sc->fence, VK_TRUE, UINT64_MAX);
-      if (r == VK_SUCCESS) r = reset(sc->dev, 1, &sc->fence);
-    }
-    if (r == VK_SUCCESS) {
-      const bool bgra = sc->format == VK_FORMAT_B8G8R8A8_UNORM ||
-                        sc->format == VK_FORMAT_B8G8R8A8_SRGB;
-      {
-        static atomic_uint presented;
-        const unsigned n = atomic_fetch_add(&presented, 1) + 1;
-        if (n == 1 || (getenv("LUNARIA_TRACE_VK") && n % 60 == 0))
-          fprintf(stderr, "[vulkan] vkQueuePresentKHR #%u %ux%u\n", n,
-                  sc->extent.width, sc->extent.height);
-      }
-      luna_qfkey_start("lunaria", (int)sc->extent.width, (int)sc->extent.height);
-      luna_qfkey_publish(sc->map, (int)sc->extent.width, (int)sc->extent.height,
-                         (int)sc->extent.width * 4, bgra);
-      luna_comp_submit_pixels((int)sc->extent.width, (int)sc->extent.height,
-                              sc->map, (int)sc->extent.width * 4, bgra,
-                              sc->fifo ? 1 : 0);
-    }
+    VkResult r = present_image(q, sc, pi->pImageIndices[s],
+                               s == 0 ? pi->waitSemaphoreCount : 0, pi->pWaitSemaphores);
     if (pi->pResults) pi->pResults[s] = r;
     if (r != VK_SUCCESS && result == VK_SUCCESS) result = r;
   }
@@ -1393,56 +1838,54 @@ static void h_swapchain_status(HostCallArgs *a, uintptr_t idx)
 
 /* ---- setup ----------------------------------------------------------------- */
 
-static const struct {
-  const char *name;
-  HostCallFn fn;
-} k_special[] = {
-  { "vkGetInstanceProcAddr", h_get_instance_proc_addr },
-  { "vkGetDeviceProcAddr", h_get_device_proc_addr },
-  { "vkEnumerateInstanceExtensionProperties", h_enum_instance_ext },
-  { "vkEnumerateInstanceLayerProperties", h_enum_instance_layers },
-  { "vkEnumerateDeviceExtensionProperties", h_enum_device_ext },
-  { "vkEnumerateDeviceLayerProperties", h_enum_device_layers },
-  { "vkCreateInstance", h_create_instance },
-  { "vkDestroyInstance", h_destroy_instance },
-  { "vkCreateDevice", h_create_device },
-  { "vkDestroyDevice", h_destroy_device },
-  { "vkGetDeviceQueue", h_get_device_queue },
-  { "vkGetDeviceQueue2", h_get_device_queue2 },
-  { "vkAllocateMemory", h_allocate_memory },
-  { "vkFreeMemory", h_free_memory },
-  { "vkMapMemory", h_map_memory },
-  { "vkMapMemory2", h_map_memory2 },
-  { "vkMapMemory2KHR", h_map_memory2 },
-  { "vkCreateDebugUtilsMessengerEXT", h_create_debug_object },
-  { "vkDestroyDebugUtilsMessengerEXT", h_nothing },
-  { "vkSubmitDebugUtilsMessageEXT", h_nothing },
-  { "vkCreateDebugReportCallbackEXT", h_create_debug_object },
-  { "vkDestroyDebugReportCallbackEXT", h_nothing },
-  { "vkDebugReportMessageEXT", h_nothing },
-  { "vkCreateAndroidSurfaceKHR", h_create_android_surface },
-  { "vkDestroySurfaceKHR", h_destroy_android_surface },
-  { "vkGetPhysicalDeviceSurfaceSupportKHR", h_surface_support },
-  { "vkGetPhysicalDeviceSurfaceCapabilitiesKHR", h_surface_caps },
-  { "vkGetPhysicalDeviceSurfaceCapabilities2KHR", h_surface_caps2 },
-  { "vkGetPhysicalDeviceSurfaceFormatsKHR", h_surface_formats },
-  { "vkGetPhysicalDeviceSurfaceFormats2KHR", h_surface_formats2 },
-  { "vkGetPhysicalDeviceSurfacePresentModesKHR", h_present_modes },
-  { "vkGetDeviceGroupSurfacePresentModesKHR", h_group_present_modes },
-  { "vkGetPhysicalDevicePresentRectanglesKHR", h_present_rects },
-  { "vkCreateSwapchainKHR", h_create_swapchain },
-  { "vkDestroySwapchainKHR", h_destroy_swapchain },
-  { "vkGetSwapchainImagesKHR", h_get_swapchain_images },
-  { "vkAcquireNextImageKHR", h_acquire_next_image },
-  { "vkAcquireNextImage2KHR", h_acquire_next_image2 },
-  { "vkQueuePresentKHR", h_queue_present },
-  { "vkGetSwapchainStatusKHR", h_swapchain_status },
-};
-
-/* Operations on a queue (or on every queue, vkDeviceWaitIdle). */
-static const char *const k_queue_ops[] = {
-  "vkQueueSubmit", "vkQueueSubmit2", "vkQueueSubmit2KHR", "vkQueueWaitIdle",
-  "vkQueueBindSparse", "vkDeviceWaitIdle", NULL,
+static const struct vk_handler k_handlers[] = {
+  { .fn = vk_generic },
+  { LVK_vkGetInstanceProcAddr, h_get_instance_proc_addr },
+  { LVK_vkGetDeviceProcAddr, h_get_device_proc_addr },
+  { LVK_vkEnumerateInstanceExtensionProperties, h_enum_instance_ext },
+  { LVK_vkEnumerateInstanceLayerProperties, h_enum_instance_layers },
+  { LVK_vkEnumerateDeviceExtensionProperties, h_enum_device_ext },
+  { LVK_vkEnumerateDeviceLayerProperties, h_enum_device_layers },
+  { LVK_vkCreateInstance, h_create_instance },
+  { LVK_vkDestroyInstance, h_destroy_instance },
+  { LVK_vkCreateDevice, h_create_device },
+  { LVK_vkDestroyDevice, h_destroy_device },
+  { LVK_vkDeviceWaitIdle, h_device_wait_idle },
+  { LVK_vkQueueSubmit, h_queue_call },
+  { LVK_vkQueueSubmit2, h_queue_call },
+  { LVK_vkQueueSubmit2KHR, h_queue_call },
+  { LVK_vkQueueWaitIdle, h_queue_call },
+  { LVK_vkQueueBindSparse, h_queue_call },
+  { LVK_vkGetDeviceQueue, h_get_device_queue },
+  { LVK_vkGetDeviceQueue2, h_get_device_queue2 },
+  { LVK_vkAllocateMemory, h_allocate_memory },
+  { LVK_vkFreeMemory, h_free_memory },
+  { LVK_vkMapMemory, h_map_memory },
+  { LVK_vkMapMemory2, h_map_memory2 },
+  { LVK_vkMapMemory2KHR, h_map_memory2 },
+  { LVK_vkCreateDebugUtilsMessengerEXT, h_create_debug_object },
+  { LVK_vkDestroyDebugUtilsMessengerEXT, h_nothing },
+  { LVK_vkSubmitDebugUtilsMessageEXT, h_nothing },
+  { LVK_vkCreateDebugReportCallbackEXT, h_create_debug_object },
+  { LVK_vkDestroyDebugReportCallbackEXT, h_nothing },
+  { LVK_vkDebugReportMessageEXT, h_nothing },
+  { LVK_vkCreateAndroidSurfaceKHR, h_create_android_surface },
+  { LVK_vkDestroySurfaceKHR, h_destroy_android_surface },
+  { LVK_vkGetPhysicalDeviceSurfaceSupportKHR, h_surface_support },
+  { LVK_vkGetPhysicalDeviceSurfaceCapabilitiesKHR, h_surface_caps },
+  { LVK_vkGetPhysicalDeviceSurfaceCapabilities2KHR, h_surface_caps2 },
+  { LVK_vkGetPhysicalDeviceSurfaceFormatsKHR, h_surface_formats },
+  { LVK_vkGetPhysicalDeviceSurfaceFormats2KHR, h_surface_formats2 },
+  { LVK_vkGetPhysicalDeviceSurfacePresentModesKHR, h_present_modes },
+  { LVK_vkGetDeviceGroupSurfacePresentModesKHR, h_group_present_modes },
+  { LVK_vkGetPhysicalDevicePresentRectanglesKHR, h_present_rects },
+  { LVK_vkCreateSwapchainKHR, h_create_swapchain },
+  { LVK_vkDestroySwapchainKHR, h_destroy_swapchain },
+  { LVK_vkGetSwapchainImagesKHR, h_get_swapchain_images },
+  { LVK_vkAcquireNextImageKHR, h_acquire_next_image },
+  { LVK_vkAcquireNextImage2KHR, h_acquire_next_image2 },
+  { LVK_vkQueuePresentKHR, h_queue_present },
+  { LVK_vkGetSwapchainStatusKHR, h_swapchain_status },
 };
 
 static void vk_init(void)
@@ -1472,26 +1915,16 @@ static void vk_init(void)
     fprintf(stderr, "[vulkan] host libvulkan has no vkGetInstanceProcAddr\n");
     return;
   }
-  for (uint32_t i = 0; i < NCMD; ++i) {
-    const uint32_t h = fnv1a(lvk_cmds[i].name);
-    for (uint32_t k = 0; k < HASH_SIZE; ++k) {
-      uint16_t *slot = &g_hash[(h + k) & (HASH_SIZE - 1u)];
-      if (!*slot) {
-        *slot = (uint16_t)(i + 1u);
-        break;
-      }
-    }
-  }
-  for (size_t i = 0; i < sizeof k_special / sizeof k_special[0]; ++i) {
-    const int c = cmd_index(k_special[i].name);
-    if (c >= 0) g_special[c] = k_special[i].fn;
-    else fprintf(stderr, "[vulkan] %s is not in the command table\n",
-                   k_special[i].name);
-  }
-  for (const char *const *q = k_queue_ops; *q; ++q) {
-    const int c = cmd_index(*q);
-    if (c >= 0) g_queue_op[c] = true;
-  }
+  enum { HANDLERS = sizeof k_handlers / sizeof k_handlers[0] };
+  _Static_assert(HANDLERS <= UINT8_MAX + 1, "Vulkan handler index overflow");
+  const char *trace = getenv("LUNARIA_TRACE_VK");
+  const char *skip = getenv("LUNARIA_TRACE_VK_SKIP");
+  g_trace_frames = trace != NULL;
+  g_trace_calls = trace && atoi(trace) >= 2;
+  g_trace_skip = skip ? (unsigned)strtoul(skip, NULL, 0) : 0;
+  g_handlers = k_handlers;
+  for (size_t i = 1; i < HANDLERS; ++i)
+    g_handler_index[k_handlers[i].command] = (uint8_t)i;
   g_ok = true;
   fprintf(stderr, "[vulkan] bridging to the host's libvulkan (%u commands)\n",
           (unsigned)NCMD);
@@ -1511,6 +1944,6 @@ uint64_t luna_vk_symbol(const char *name)
   if (i < 0) return 0;
   /* dlsym() on libvulkan.so: what the host loader exports, plus the
    * Android entry points emulated here. */
-  if (!g_special[i] && !luna_os_library_symbol(g_lib, name)) return 0;
+  if (needs_host_symbol(i) && !luna_os_library_symbol(g_lib, name)) return 0;
   return tramp_at(i);
 }

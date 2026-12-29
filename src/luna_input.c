@@ -15,6 +15,8 @@
 #include <math.h>
 #include <stdlib.h>
 #include <pthread.h>
+#include <stdatomic.h>
+#include <errno.h>
 #include <time.h>
 int luna_event_count(const luna_touch_event *e)
 {
@@ -312,32 +314,54 @@ void luna_input_set_clock(long long (*now_ms)(void)) {
   clock_fn = now_ms;
 }
 
-static int queue_put(luna_keymap *m, long long at, int id, int action, float x, float y, int macro)
+/* pending counts contacts, so a cursor with work left always reaches a tap. */
+static void macro_skip_waits(luna_macro_cursor *c, const luna_macro *mc)
 {
-  m->queue[m->nqueue++] = (luna_timed) {
-    at, id, action, macro, x, y
-  };
-  return 1;
+  while (!mc->steps[c->step].npoints)
+    c->at_ms += mc->steps[c->step++].wait_ms;
 }
-/* Lays a macro's whole timeline down at once; nothing is queued unless it fits. */
+
 static void macro_start(luna_keymap *m, int index, long long now)
 {
   luna_macro *mc = &m->macros[index];
   int need = 0;
   for (int i = 0; i < mc->nsteps; ++i) need += 2 * mc->steps[i].npoints;
   if (!need || m->nqueue + need > LUNA_TIMED_MAX) return;
-  long long t = now;
-  for (int i = 0; i < mc->nsteps; ++i) {
-    const luna_macro_step *st = &mc->steps[i];
-    if (!st->npoints) {
-      t += st->wait_ms;
-      continue;
-    }
-    for (int p = 0; p < st->npoints; ++p) queue_put(m, t, mc->id + p, 0, st->x[p], st->y[p], index);
-    t += st->hold_ms;
-    for (int p = st->npoints - 1; p >= 0; --p) queue_put(m, t, mc->id + p, 1, st->x[p], st->y[p], index);
-  }
   mc->pending = need;
+  m->nqueue += need;
+  luna_macro_cursor *c = &m->active[m->active_count++];
+  *c = (luna_macro_cursor){ .at_ms = now, .macro = index };
+  macro_skip_waits(c, mc);
+}
+
+static void macro_tick(luna_keymap *m, long long now, float w, float h, luna_keymap_emit emit, void *ctx)
+{
+  while (m->active_count) {
+    int best = 0;
+    for (int i = 1; i < m->active_count; ++i)
+      if (m->active[i].at_ms < m->active[best].at_ms) best = i;
+    luna_macro_cursor *c = &m->active[best];
+    if (c->at_ms > now) break;
+    luna_macro *mc = &m->macros[c->macro];
+    const luna_macro_step *st = &mc->steps[c->step];
+    /* Press in declaration order, release in reverse. */
+    int up = c->offset >= st->npoints;
+    int p = up ? 2 * st->npoints - 1 - c->offset : c->offset;
+    if (up) mc->down &= ~(1u << p);
+    else mc->down |= 1u << p;
+    --m->nqueue;
+    if (!--mc->pending) {
+      --m->active_count;
+      memmove(c, c + 1, (m->active_count - best) * sizeof *c);
+    } else if (++c->offset == st->npoints) {
+      c->at_ms += st->hold_ms;
+    } else if (c->offset == 2 * st->npoints) {
+      c->offset = 0;
+      ++c->step;
+      macro_skip_waits(c, mc);
+    }
+    emit(ctx, mc->id + p, up, st->x[p] * w, st->y[p] * h);
+  }
 }
 static void stick_event(luna_keymap *m, float w, float h, luna_keymap_emit emit, void *ctx)
 {
@@ -520,23 +544,35 @@ void luna_keymap_release(luna_keymap *m, float w, float h, luna_keymap_emit emit
     mc->held = 0;
     mc->pending = 0;
   }
-  m->nqueue = 0;
+  m->active_count = m->nqueue = 0;
 }
 
 
 /* ---- recording and replay ------------------------------------------------ */
 static pthread_mutex_t rec_lock = PTHREAD_MUTEX_INITIALIZER;
 static FILE *rec_file;
+static atomic_bool recording;
 static long long rec_start_ms;
 static char rec_last[4096];
 static __thread int replaying;   /* replayed contacts are not recorded again */
+struct play_touch {
+  float x, y;
+  unsigned char id, action;
+};
+/* Keep millisecond timestamps at full precision without tail padding
+ * on 64-bit hosts. Only the touch payload leaves the replay lock. */
+#pragma pack(push, 4)
 struct play_event {
   long long ms;
-  int id, action;
-  float x, y;
+  struct play_touch touch;
 };
+#pragma pack(pop)
 static struct play_event *play_events;
-static int play_count, play_next, play_loop, play_stop;
+/* Monotonic times and file offsets are nonnegative signed 64-bit values.
+ * Their unsigned sum leaves UINT64_MAX available for inactive replay. */
+static _Atomic uint64_t play_due = UINT64_MAX;
+static int play_count;
+static int play_next, play_loop, play_stop;
 static long long play_start_ms;
 static unsigned play_down;       /* ids 0..31 currently pressed by the replay */
 
@@ -552,6 +588,7 @@ int luna_record_start(const char *path)
     snprintf(rec_last, sizeof rec_last, "%s", path);
   }
   int ok = rec_file != NULL;
+  atomic_store(&recording, ok);
   pthread_mutex_unlock(&rec_lock);
   return ok;
 }
@@ -561,19 +598,17 @@ void luna_record_stop(void)
   if (rec_file) {
     fclose(rec_file);
     rec_file = NULL;
+    atomic_store(&recording, false);
   }
   pthread_mutex_unlock(&rec_lock);
 }
 int luna_record_active(void)
 {
-  pthread_mutex_lock(&rec_lock);
-  int on = rec_file != NULL;
-  pthread_mutex_unlock(&rec_lock);
-  return on;
+  return atomic_load_explicit(&recording, memory_order_relaxed);
 }
 void luna_record_event(int id, int action, float nx, float ny)
 {
-  if (replaying) return;
+  if (replaying || !luna_record_active()) return;
   pthread_mutex_lock(&rec_lock);
   if (rec_file)
     fprintf(rec_file, "%lld %d %d %.6f %.6f\n", clock_ms() - rec_start_ms, id, action, nx, ny);
@@ -586,112 +621,143 @@ void luna_record_last_path(char *out, size_t cap)
   snprintf(out, cap, "%s", rec_last);
   pthread_mutex_unlock(&rec_lock);
 }
+/* Parse the five recording fields without narrowing untrusted integers. */
+static int parse_play_event(const char *line, struct play_event *event)
+{
+  char *end;
+  errno = 0;
+  long long ms = strtoll(line, &end, 10);
+  if (end == line || errno == ERANGE) return 0;
+  const char *p = end;
+  long id = strtol(p, &end, 10);
+  if (end == p || id < 0 || id > 31) return 0;
+  p = end;
+  long action = strtol(p, &end, 10);
+  if (end == p || action < 0 || action > 3) return 0;
+  p = end;
+  float x = strtof(p, &end);
+  if (end == p || !isfinite(x)) return 0;
+  p = end;
+  float y = strtof(p, &end);
+  if (end == p || !isfinite(y)) return 0;
+  *event = (struct play_event){ms, {x, y, (unsigned char)id, (unsigned char)action}};
+  return 1;
+}
+
 int luna_play_start(const char *path, int loop)
 {
+  enum { MAX_EVENTS = 200000 };
   FILE *f = path && *path ? fopen(path, "r") : NULL;
   if (!f) return 0;
   struct play_event *ev = NULL;
-  int n = 0, cap = 0, ok = 1;
+  int n = 0, cap = 0;
   char line[256];
   long long last = 0;
   while (fgets(line, sizeof line, f)) {
     struct play_event e;
     if (line[0] == '#' || line[0] == '\n') continue;
-    if (sscanf(line, "%lld %d %d %f %f", &e.ms, &e.id, &e.action, &e.x, &e.y) != 5 ||
-        e.ms < last || e.id < 0 || e.id > 31 || e.action < 0 || e.action > 3 ||
-        !isfinite(e.x) || !isfinite(e.y) || n >= 200000) {
-      ok = 0;
-      break;
-    }
+    if (n == MAX_EVENTS || !parse_play_event(line, &e) || e.ms < last) goto fail;
     if (n == cap) {
-      struct play_event *grown = realloc(ev, (size_t)(cap ? cap * 2 : 256) * sizeof *ev);
-      if (!grown) {
-        ok = 0;
-        break;
-      }
+      cap = cap ? cap * 2 : 16;
+      if (cap > MAX_EVENTS) cap = MAX_EVENTS;
+      struct play_event *grown = realloc(ev, (size_t)cap * sizeof *ev);
+      if (!grown) goto fail;
       ev = grown;
-      cap = cap ? cap * 2 : 256;
     }
     last = e.ms;
     ev[n++] = e;
   }
+  if (ferror(f) || !n) goto fail;
   fclose(f);
-  if (!ok || !n) {
-    free(ev);
-    return 0;
+  if (n < cap) {
+    struct play_event *trimmed = realloc(ev, (size_t)n * sizeof *ev);
+    if (trimmed) ev = trimmed;
   }
   pthread_mutex_lock(&rec_lock);
-  free(play_events);
+  struct play_event *old = play_events;
   play_events = ev;
-  play_count = n;
   play_next = 0;
   play_loop = !!loop;
   play_stop = 0;
   play_start_ms = clock_ms();
+  play_count = n;
+  atomic_store(&play_due, (uint64_t)play_start_ms + ev[0].ms);
   snprintf(rec_last, sizeof rec_last, "%s", path);
   pthread_mutex_unlock(&rec_lock);
+  free(old);
   return 1;
+fail:
+  fclose(f);
+  free(ev);
+  return 0;
 }
 void luna_play_stop(void)
 {
   pthread_mutex_lock(&rec_lock);
-  if (play_events) play_stop = 1;     /* the tick releases what is held */
+  if (play_events) {
+    play_stop = 1;
+    atomic_store(&play_due, 0); /* Release held contacts on the next tick. */
+  }
   pthread_mutex_unlock(&rec_lock);
 }
 int luna_play_active(void)
 {
-  pthread_mutex_lock(&rec_lock);
-  int on = play_events != NULL;
-  pthread_mutex_unlock(&rec_lock);
-  return on;
+  return atomic_load_explicit(&play_due, memory_order_relaxed) != UINT64_MAX;
 }
-static void play_tick(float w, float h, luna_keymap_emit emit, void *ctx)
+static void play_tick(long long now, float w, float h, luna_keymap_emit emit, void *ctx)
 {
-  struct play_event due[64];
-  int n = 0, finished = 0, release = 0;
-  long long now = clock_ms();
+  enum { BATCH = 64 };
+  struct play_touch due[BATCH];
+  int n = 0;
   pthread_mutex_lock(&rec_lock);
+  int count = play_count;
   if (!play_events) {
     pthread_mutex_unlock(&rec_lock);
     return;
   }
-  if (play_stop) {
-    release = finished = 1;
+  if (!play_stop) {
+    long long elapsed = now - play_start_ms;
+    const struct play_event *events = play_events + play_next;
+    int limit = count - play_next;
+    if (limit > BATCH) limit = BATCH;
+    for (; n < limit && events[n].ms <= elapsed; ++n)
+      due[n] = events[n].touch;
+    play_next += n;
   }
-  else {
-    while (play_next < play_count && n < 64 && play_events[play_next].ms <= now - play_start_ms)
-      due[n++] = play_events[play_next++];
-    if (play_next == play_count) {
-      if (play_loop) {
-        play_next = 0;
-        play_start_ms = now;
-        release = 1;
-      }
-      else finished = 1;
-    }
-  }
-  if (finished) {
-    free(play_events);
+  struct play_event *finished = NULL;
+  bool release = play_stop || play_next == count;
+  if (release && play_loop && !play_stop) {
+    play_next = 0;
+    play_start_ms = now;
+  } else if (release) {
+    finished = play_events;
     play_events = NULL;
-    play_count = 0;
   }
+  atomic_store(&play_due, play_events ? (uint64_t)play_start_ms + play_events[play_next].ms : UINT64_MAX);
   pthread_mutex_unlock(&rec_lock);
+  free(finished);
+  if (!n && !release) return;
   replaying = 1;
   for (int i = 0; i < n; ++i) {
     if (due[i].action == 0) play_down |= 1u << due[i].id;
-    else if (due[i].action == 1 || due[i].action == 3) play_down &= due[i].action == 3 ? 0u : ~(1u << due[i].id);
+    else if (due[i].action == 1) play_down &= ~(1u << due[i].id);
+    else if (due[i].action == 3) play_down = 0;
     emit(ctx, due[i].id, due[i].action, due[i].x * w, due[i].y * h);
   }
-  if (release || finished)
+  if (release) {
     for (int id = 0; id < 32; ++id) if (play_down & (1u << id)) emit(ctx, id, 1, 0, 0);
-  if (release || finished) play_down = 0;
+    play_down = 0;
+  }
   replaying = 0;
 }
 
 void luna_input_tick(luna_keymap *m, float w, float h, luna_keymap_emit emit, void *ctx)
 {
+  bool mapped = m && m->enabled && w > 0 && h > 0;
+  uint64_t due = atomic_load_explicit(&play_due, memory_order_relaxed);
+  if (!mapped && due == UINT64_MAX) return;
   long long now = clock_ms();
-  if (m && m->enabled && w > 0 && h > 0) {
+  if (mapped) {
     for (int i = 0; i < m->count; ++i) {
       luna_key_binding *b = &m->buttons[i];
       if (!b->repeat_ms || !b->held) continue;
@@ -706,56 +772,46 @@ void luna_input_tick(luna_keymap *m, float w, float h, luna_keymap_emit emit, vo
         b->phase = 1;
       }
     }
-    for (;;) {
-      int best = -1;
-      for (int i = 0; i < m->nqueue; ++i)
-        if (m->queue[i].at_ms <= now && (best < 0 || m->queue[i].at_ms < m->queue[best].at_ms)) best = i;
-      if (best < 0) break;
-      luna_timed e = m->queue[best];
-      memmove(&m->queue[best], &m->queue[best + 1], (size_t)(--m->nqueue - best) * sizeof e);
-      luna_macro *mc = &m->macros[e.macro];
-      unsigned bit = 1u << (e.id - mc->id);
-      if (e.action == 0) mc->down |= bit;
-      else mc->down &= ~bit;
-      --mc->pending;
-      emit(ctx, e.id, e.action, e.x * w, e.y * h);
-    }
+    macro_tick(m, now, w, h, emit, ctx);
     for (int i = 0; i < m->nmacros; ++i)
       if (m->macros[i].loop && m->macros[i].held && !m->macros[i].pending) macro_start(m, i, now);
     look_tick(m, now, w, h, emit, ctx);
   }
-  play_tick(w, h, emit, ctx);
+  if ((uint64_t)now >= due) play_tick(now, w, h, emit, ctx);
 }
 
 /* One process-wide selection, shared by the overlay and the input producer. */
 static pthread_mutex_t selection_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t selection_once = PTHREAD_ONCE_INIT;
-static luna_keymap selection;
+static _Atomic(luna_keymap *) selection;
 static char selection_path[4096];
-static int selection_pending;
 static void selection_init(void)
 {
   const char *path = getenv("LUNARIA_KEYMAP");
   if (!path || !*path) path = "off";
-  if (strlen(path) < sizeof selection_path && luna_keymap_load(&selection, path))
-    snprintf(selection_path, sizeof selection_path, "%s", path);
-  else {
-    strcpy(selection_path, "off");
+  luna_keymap *initial = calloc(1, sizeof *initial);
+  if (!initial || strlen(path) >= sizeof selection_path || !luna_keymap_load(initial, path)) {
     fprintf(stderr, "[input] invalid keymap: %s\n", path);
+    path = "off";
   }
-  selection_pending = 1;
+  strcpy(selection_path, path);
+  atomic_store(&selection, initial);
 }
 int luna_keymap_select(const char *path)
 {
-  luna_keymap next;
   if (!path || !*path) path = "off";
-  if (strlen(path) >= sizeof selection_path || !luna_keymap_load(&next, path)) return 0;
+  if (strlen(path) >= sizeof selection_path) return 0;
+  luna_keymap *next = malloc(sizeof *next);
+  if (!next || !luna_keymap_load(next, path)) {
+    free(next);
+    return 0;
+  }
   pthread_once(&selection_once, selection_init);
   pthread_mutex_lock(&selection_lock);
-  selection = next;
-  snprintf(selection_path, sizeof selection_path, "%s", path);
-  selection_pending = 1;
+  strcpy(selection_path, path);
+  luna_keymap *old = atomic_exchange(&selection, next);
   pthread_mutex_unlock(&selection_lock);
+  free(old);
   return 1;
 }
 void luna_keymap_current(char *out, size_t cap)
@@ -769,14 +825,13 @@ void luna_keymap_current(char *out, size_t cap)
 int luna_keymap_take(luna_keymap *out)
 {
   pthread_once(&selection_once, selection_init);
-  pthread_mutex_lock(&selection_lock);
-  int pending = selection_pending;
-  if (pending) {
-    *out = selection;
-    selection_pending = 0;
-  }
-  pthread_mutex_unlock(&selection_lock);
-  return pending;
+  /* The exchange hands the consumer exclusive ownership of the snapshot. */
+  if (!atomic_load_explicit(&selection, memory_order_relaxed)) return 0;
+  luna_keymap *next = atomic_exchange(&selection, NULL);
+  if (!next) return 0;
+  *out = *next;
+  free(next);
+  return 1;
 }
 
 

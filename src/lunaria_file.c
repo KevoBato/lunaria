@@ -26,20 +26,20 @@ static char temp_root[4096];
 static long temp_owner;
 static int temp_registered;
 
-char *luna_java_file_normalize(const char *path)
+static size_t append_path(char *out,size_t used,const char *path,size_t length)
 {
-  if(!path) {
-    errno=EINVAL;
-    return NULL;
+  /* A nonempty parent already ends in a separator. */
+  while (used && *path=='/') {
+    ++path;
+    --length;
   }
-  size_t n=strlen(path),used=0;
-  char *out=malloc(n+1);
-  if(!out)return NULL;
-  for(size_t i=0; i<n; ++i)
-    if(path[i]!='/' || !used || out[used-1]!='/')out[used++]=path[i];
-  if(used>1 && out[used-1]=='/')--used;
-  out[used]=0;
-  return out;
+  if (!strstr(path,"//")) {
+    memcpy(out+used,path,length);
+    return used+length;
+  }
+  for (; *path; ++path)
+    if (*path!='/' || !used || out[used-1]!='/') out[used++]=*path;
+  return used;
 }
 
 char *luna_java_file_resolve(const char *parent,const char *child)
@@ -48,34 +48,34 @@ char *luna_java_file_resolve(const char *parent,const char *child)
     errno=EINVAL;
     return NULL;
   }
-  if(!parent)return luna_java_file_normalize(child);
-  char *p=luna_java_file_normalize(*parent ? parent : "/");
-  char *c=luna_java_file_normalize(child);
-  if(!p || !c) {
-    free(p);
-    free(c);
-    return NULL;
-  }
-  size_t pn=strlen(p),cn=strlen(c);
+  size_t pn=parent ? strlen(parent) : 0,cn=strlen(child);
   if(pn>SIZE_MAX-cn-2) {
-    free(p);
-    free(c);
     errno=ENOMEM;
     return NULL;
   }
-  char *out=malloc(pn+cn+2);
-  if(out) {
-    const char *tail=c[0]=='/' ? c+1 : c;
-    snprintf(out,pn+cn+2,"%s%s%s",p,*tail && p[pn-1]!='/' ? "/" : "",tail);
+  char *out=malloc(pn+cn+(parent ? 2 : 1));
+  if(!out)return NULL;
+
+  size_t used=0;
+  if(parent) {
+    used=append_path(out,0,parent,pn);
+    /* An empty parent denotes the root. */
+    if(!used || out[used-1]!='/')out[used++]='/';
   }
-  free(p);
-  free(c);
+  used=append_path(out,used,child,cn);
+  if(used>1 && out[used-1]=='/')--used;
+  out[used]=0;
   return out;
+}
+
+char *luna_java_file_normalize(const char *path)
+{
+  return luna_java_file_resolve(NULL,path);
 }
 
 /* Never follow a link out of our private namespace. Only this process's
  * mkdtemp directory is visited, never a glob of other Lunaria executions. */
-static void temp_remove(const char *path)
+static void temp_remove(char *path, size_t capacity)
 {
   luna_file_info info;
   if (luna_file_infoat(LUNA_AT_FDCWD, path, &info, LUNA_AT_NOFOLLOW)) return;
@@ -86,15 +86,25 @@ static void temp_remove(const char *path)
   (void)luna_file_chmodat(LUNA_AT_FDCWD, path, 0700, 0);
   luna_directory *dir = luna_directory_open(path);
   if (!dir) return;
+  const size_t base = strlen(path);
   luna_directory_entry *entry;
   while ((entry = luna_directory_read(dir))) {
     if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
-    size_t length = strlen(path) + strlen(entry->d_name) + 2;
-    char *child = malloc(length);
-    if (!child) continue;
-    snprintf(child, length, "%s/%s", path, entry->d_name);
-    temp_remove(child);
-    free(child);
+    /* Reuse the private root buffer throughout the walk. */
+    size_t name = strlen(entry->d_name);
+    if (base > SIZE_MAX - name - 2) continue;
+    size_t need = base + name + 2;
+    char *child = path;
+    if (need > capacity) {
+      child = malloc(need);
+      if (!child) continue;
+      memcpy(child, path, base);
+    }
+    child[base] = '/';
+    memcpy(child + base + 1, entry->d_name, name + 1);
+    temp_remove(child, child == path ? capacity : need);
+    if (child != path) free(child);
+    path[base] = 0;
   }
   luna_directory_close(dir);
   (void)luna_file_unlinkat(LUNA_AT_FDCWD, path, LUNA_AT_REMOVEDIR);
@@ -105,7 +115,7 @@ static void temp_finish(void)
   /* fork children inherit atexit handlers but do not own the parent's files. */
   if (temp_owner != (long)getpid()) return;
   pthread_mutex_lock(&temp_lock);
-  if (temp_root[0]) temp_remove(temp_root);
+  if (temp_root[0]) temp_remove(temp_root, sizeof temp_root);
   temp_root[0] = 0;
   pthread_mutex_unlock(&temp_lock);
 }
@@ -131,7 +141,7 @@ int luna_temp_path(char *path, size_t capacity, const char *name)
     temp_owner = (long)getpid();
     if (!temp_registered) {
       if (atexit(temp_finish)) {
-        temp_remove(temp_root);
+        temp_remove(temp_root, sizeof temp_root);
         temp_root[0] = 0;
         pthread_mutex_unlock(&temp_lock);
         errno = ENOMEM;
@@ -140,27 +150,24 @@ int luna_temp_path(char *path, size_t capacity, const char *name)
       temp_registered = 1;
     }
   }
-  int result = snprintf(path, capacity, "%s/%s", temp_root, name);
-  pthread_mutex_unlock(&temp_lock);
-  if (result < 0 || (size_t)result >= capacity) {
+  size_t root = strlen(temp_root), length = strlen(name);
+  if (capacity <= root + 1 || length >= capacity - root - 1) {
+    pthread_mutex_unlock(&temp_lock);
     errno = ENAMETOOLONG;
     return -1;
   }
+  /* mkstemp and mkdtemp supply a basename within the output buffer. */
+  memmove(path + root + 1, name, length + 1);
+  memcpy(path, temp_root, root);
+  path[root] = '/';
+  pthread_mutex_unlock(&temp_lock);
   return 0;
 }
 
 static int temp_rebase(char *pattern, size_t capacity)
 {
   const char *leaf = strrchr(pattern, '/');
-  leaf = leaf ? leaf + 1 : pattern;
-  char *name = strdup(leaf);
-  if (!name) {
-    errno = ENOMEM;
-    return -1;
-  }
-  int result = luna_temp_path(pattern, capacity, name);
-  free(name);
-  return result;
+  return luna_temp_path(pattern, capacity, leaf ? leaf + 1 : pattern);
 }
 
 int luna_temp_mkstemp(char *pattern, size_t capacity)
@@ -277,8 +284,17 @@ void luna_file_set_credentials(unsigned uid,unsigned gid,luna_file_inode_mapper 
 #define VERDICT_SLOTS 512
 #define VERDICT_TTL_NS 1000000000ull
 struct verdict {
-  uint64_t hash, expires, generation;
-  char path[SYM_PATH];
+  uint64_t expires, generation;
+  uint32_t hash, length;
+  union {
+    char path[72]; /* Keep the whole slot within 96 bytes. */
+    char *long_path;
+  };
+};
+struct verdict_key {
+  const char *path;
+  size_t length;
+  uint32_t hash;
 };
 static struct verdict verdicts[3][VERDICT_SLOTS];
 static void verdicts_changed(void) {
@@ -291,39 +307,66 @@ static uint64_t verdict_now(void)
   clock_gettime(CLOCK_MONOTONIC,&t);
   return (uint64_t)t.tv_sec*1000000000ull+(uint64_t)t.tv_nsec;
 }
-static uint64_t verdict_hash(const char *path)
+/* Carry the lookup hash and length through a miss to insertion. */
+static struct verdict_key verdict_key(const char *path, size_t length)
 {
-  uint64_t h=1469598103934665603ull;
-  for (; *path; ++path) h=(h^(unsigned char)*path)*1099511628211ull;
-  return h|1;
+  /* Keys are local to this process. Compare the full bytes on every hit. */
+  uint64_t h = length;
+  size_t i = 0;
+  for (; length - i >= 8; i += 8) {
+    uint64_t word;
+    memcpy(&word, path + i, sizeof word);
+    h = (h ^ word) * UINT64_C(0x9e3779b97f4a7c15);
+  }
+  for (; i < length; ++i) h = (h ^ (unsigned char)path[i]) * 1099511628211ull;
+  h ^= h >> 32;
+  h *= UINT64_C(0x9e3779b97f4a7c15);
+  return (struct verdict_key){path, length, (uint32_t)(h >> 32)};
 }
-static int verdict_known(int kind,const char *path)
+static int verdict_known(int kind,struct verdict_key key)
 {
-  struct verdict *v=&verdicts[kind][verdict_hash(path)%VERDICT_SLOTS];
-  return v->hash==verdict_hash(path) && v->generation==verdict_generation &&
-         verdict_now()<v->expires && !strcmp(v->path,path);
+  const struct verdict *v=&verdicts[kind][key.hash%VERDICT_SLOTS];
+  return v->hash==key.hash && v->generation==verdict_generation &&
+         v->length==key.length && verdict_now()<v->expires &&
+         !memcmp(v->length<=sizeof v->path ? v->path : v->long_path,key.path,key.length);
 }
-static void verdict_remember(int kind,const char *path)
+static void verdict_remember(int kind,struct verdict_key key)
 {
-  if (strlen(path)>=SYM_PATH) return;
-  uint64_t h=verdict_hash(path);
-  struct verdict *v=&verdicts[kind][h%VERDICT_SLOTS];
-  v->hash=h;
+  if (key.length>=SYM_PATH) return;
+  struct verdict *v=&verdicts[kind][key.hash%VERDICT_SLOTS];
+  char *old=v->length<=sizeof v->path ? NULL : v->long_path;
+  char *dest=v->path;
+  if (key.length<=sizeof v->path) {
+    free(old);
+  } else {
+    /* Allocation failure only skips caching. Preserve the caller's errno. */
+    int saved=errno;
+    dest=realloc(old,key.length);
+    errno=saved;
+    if (!dest) return;
+    v->long_path=dest;
+  }
+  /* A directory key can be a prefix ending just before a slash. */
+  memcpy(dest,key.path,key.length);
+  v->length=(uint32_t)key.length;
+  v->hash=key.hash;
   v->generation=verdict_generation;
   v->expires=verdict_now()+VERDICT_TTL_NS;
-  strcpy(v->path,path);
 }
 /* Ownership follows the inode, including paths containing parent components.
  * Search checks still run on the original components before normalization. */
+static __attribute__((noinline)) int sym_real_inode(const char *path,luna_file_info *info)
+{
+  char actual[SYM_PATH];
+  if (!luna_file_realpath(path,actual,sizeof actual)) return 0;
+  return inode_mapper(actual,info);
+}
 static int sym_inode(const char *path,luna_file_info *info)
 {
   if (!inode_mapper) return 0;
-  size_t n=strlen(path);
-  char actual[SYM_PATH];
-  if (strstr(path,"/../") || strstr(path,"/./") ||
-      (n>=3 && !strcmp(path+n-3,"/..")) || (n>=2 && !strcmp(path+n-2,"/."))) {
-    if (!luna_file_realpath(path,actual,sizeof actual)) return 0;
-    path=actual;
+  for (const char *p=path; (p=strstr(p,"/.")); p+=2) {
+    const char *end=p+2+(p[2]=='.');
+    if (!*end || *end=='/') return sym_real_inode(path,info);
   }
   return inode_mapper(path,info);
 }
@@ -340,35 +383,31 @@ static int sym_check_permission(const char *path,int mode,luna_file_info *info)
  * plumbing, not part of the guest's tree, so a walk to something inside the guest root does not
  * ask the guest principal for search permission on them. */
 static char namespace_root[SYM_PATH];
+static size_t namespace_root_length;
 void luna_file_set_namespace_root(const char *root)
 {
   sym_enter();
   verdicts_changed();
   snprintf(namespace_root,sizeof namespace_root,"%s",root ? root : "");
+  namespace_root_length=strlen(namespace_root);
   sym_leave();
 }
-static int sym_above_namespace(const char *prefix)
+/* Only paths inside the namespace may skip its host-side ancestors.  The
+ * emulator's own temporary directory is plumbing in the same way: what lives
+ * there (the files behind a synthetic /proc) is shown to the guest under
+ * another name, so the host directories that hold it are not on any path the
+ * guest walks.  temp_root is written once, before anything inside it exists,
+ * so a path that starts with it was made after it was complete. */
+static size_t sym_namespace_length(const char *path)
 {
-  const size_t n=strlen(prefix),r=strlen(namespace_root);
-  return r>n && !strncmp(namespace_root,prefix,n) && (n==1 || namespace_root[n]=='/');
+  size_t n=namespace_root_length;
+  if (n && !strncmp(path,namespace_root,n) && (!path[n] || path[n]=='/')) return n;
+  n=strlen(temp_root);
+  return n && !strncmp(path,temp_root,n) && (!path[n] || path[n]=='/') ? n : 0;
 }
-static int sym_inside_namespace(const char *path)
-{
-  const size_t r=strlen(namespace_root);
-  return r && !strncmp(path,namespace_root,r) && (!path[r] || path[r]=='/');
-}
-static int sym_permission_uncached(const char *path,int mode,int directory);
 static int sym_permission(const char *path,int mode,int directory)
 {
   if (!inode_mapper) return 0;
-  const int searchable=directory && mode==1;   /* the check made for every path component */
-  if (searchable && verdict_known(0,path)) return 0;
-  int r=sym_permission_uncached(path,mode,directory);
-  if (searchable && !r) verdict_remember(0,path);
-  return r;
-}
-static int sym_permission_uncached(const char *path,int mode,int directory)
-{
   luna_file_info info;
   if (luna_file_infoat(LUNA_AT_FDCWD,path,&info,0)) return -1;
   if (directory && (info.mode&0170000)!=0040000) {
@@ -376,6 +415,24 @@ static int sym_permission_uncached(const char *path,int mode,int directory)
     return -1;
   }
   return sym_check_permission(path,mode,&info);
+}
+/* Only a miss needs a NUL-terminated copy of a path component. */
+static int sym_search_miss(struct verdict_key key)
+{
+  const char *path=key.path;
+  char prefix[SYM_PATH];
+  if (path[key.length]) {
+    memcpy(prefix,path,key.length);
+    prefix[key.length]=0;
+    path=prefix;
+  }
+  if (sym_permission(path,1,1)) return -1;
+  verdict_remember(0,key);
+  return 0;
+}
+static int sym_search(struct verdict_key key)
+{
+  return verdict_known(0,key) ? 0 : sym_search_miss(key);
 }
 static int sym_parent_permission(const char *path,int mode)
 {
@@ -430,7 +487,7 @@ static int sym_copy(char *out,size_t cap,const char *text)
     errno=ENAMETOOLONG;
     return -1;
   }
-  memcpy(out,text,n+1);
+  if (out!=text) memmove(out,text,n+1);
   return 0;
 }
 static int sym_name(const char *path,char *out,size_t cap)
@@ -457,24 +514,13 @@ static int sym_text(const char *metadata,char *target,size_t cap)
 {
   int fd=luna_file_open(metadata,O_RDONLY|LUNA_FILE_CLOEXEC|LUNA_FILE_NOFOLLOW,0);
   if (fd<0) return errno==ENOENT || errno==ENOTDIR || errno==ELOOP ? 0 : -1;
-  char header[sizeof marker-1];
-  size_t have=0;
-  while (have<sizeof header) {
-    ptrdiff_t n=luna_fd_read(fd,header+have,sizeof header-have);
-    if (n<0 && errno==EINTR) continue;
-    if (n<=0) {
-      luna_fd_close(fd);
-      return n<0 ? -1 : 0;
-    }
-    have+=(size_t)n;
-  }
-  if (memcmp(header,marker,sizeof header)) {
-    luna_fd_close(fd);
-    return 0;
-  }
-  have=0;
+  /* Read the marker and short targets together. Remove the marker once
+   * complete so a long target still has the entire buffer available. */
+  size_t have=0,header=sizeof marker-1;
   while (have<cap) {
-    ptrdiff_t n=luna_fd_read(fd,target+have,cap-have);
+    /* A regular file with a .sym. name needs only a small probe. */
+    size_t limit=header && cap>256 ? 256 : cap;
+    ptrdiff_t n=luna_fd_read(fd,target+have,limit-have);
     if (n<0 && errno==EINTR) continue;
     if (n<0) {
       int e=errno;
@@ -484,9 +530,15 @@ static int sym_text(const char *metadata,char *target,size_t cap)
     }
     if (!n) break;
     have+=(size_t)n;
+    if (header && have>=header) {
+      if (memcmp(target,marker,header)) break;
+      have-=header;
+      memmove(target,target+header,have);
+      header=0;
+    }
   }
   luna_fd_close(fd);
-  if (!have || have>=cap || memchr(target,0,have)) return 0;
+  if (header || !have || have>=cap || memchr(target,0,have)) return 0;
   target[have]=0;
   return 1;
 }
@@ -504,10 +556,11 @@ static int sym_dir_has_no_links(const char *path)
   if (verdict_dirty) return 0;
   const char *slash=strrchr(path,'/');
   if (!slash || slash==path || (size_t)(slash-path)>=SYM_PATH) return 0;
+  struct verdict_key key=verdict_key(path,(size_t)(slash-path));
+  if (verdict_known(2,key)) return 1;
   char dirpath[SYM_PATH];
-  memcpy(dirpath,path,(size_t)(slash-path));
-  dirpath[slash-path]=0;
-  if (verdict_known(2,dirpath)) return 1;
+  memcpy(dirpath,path,key.length);
+  dirpath[key.length]=0;
   luna_directory *dir=luna_directory_open(dirpath);
   if (!dir) return 0;
   int complete=1,found=0;
@@ -525,37 +578,34 @@ static int sym_dir_has_no_links(const char *path)
   }
   luna_directory_close(dir);
   if (!complete || found) return 0;
-  verdict_remember(2,dirpath);
+  verdict_remember(2,key);
   return 1;
 }
-static int sym_probe(const char *path,char *metadata,char *target)
+static int sym_probe_key(struct verdict_key key,char *metadata,char *target)
 {
+  const char *path=key.path;
   luna_file_info info;
-  if (verdict_known(1,path)) {
-    (void)sym_name(path,metadata,SYM_PATH);  /* known not to be a link */
-    return 0;
-  }
+  /* Only a positive result supplies metadata and target. */
+  if (verdict_known(1,key)) return 0;
   if (!luna_file_infoat(LUNA_AT_FDCWD,path,&info,LUNA_AT_NOFOLLOW)) {
-    verdict_remember(1,path);
+    verdict_remember(1,key);
     return 0;
   }
   if (errno!=ENOENT && errno!=ENOTDIR) return -1;
-  if (errno==ENOENT && sym_dir_has_no_links(path)) {
-    (void)sym_name(path,metadata,SYM_PATH);
-    return 0;
-  }
+  if (errno==ENOENT && sym_dir_has_no_links(path)) return 0;
   if (sym_name(path,metadata,SYM_PATH)) return 0;
   int link=sym_text(metadata,target,SYM_PATH);
-  if (link==0) verdict_remember(1,path);
+  if (link==0) verdict_remember(1,key);
   return link;
 }
-static int sym_hidden(const char *path)
+static int sym_probe(const char *path,char *metadata,char *target)
 {
-  const char *leaf=strrchr(path,'/');
-  leaf=leaf ? leaf+1 : path;
+  return sym_probe_key(verdict_key(path,strlen(path)),metadata,target);
+}
+static int sym_hidden(const char *path,const char *leaf,char *target)
+{
   if (strncmp(leaf,".sym.",5) && strncmp(leaf,".sym-stage-",11)) return 0;
-  char target[SYM_PATH];
-  int text=sym_text(path,target,sizeof target);
+  int text=sym_text(path,target,SYM_PATH);
   if (text!=1) return text;
   if (!strncmp(leaf,".sym-stage-",11)) return 1;
   char logical[SYM_PATH];
@@ -567,6 +617,22 @@ static int sym_hidden(const char *path)
   return luna_file_infoat(LUNA_AT_FDCWD,logical,&info,LUNA_AT_NOFOLLOW) && errno==ENOENT;
 }
 
+/* Replace the resolved component, keeping the original suffix (including
+ * repeated separators). A reverse mapper may return a slice of work. */
+static int sym_expand(char *work,size_t pos,const char *anchor,size_t parent,const char *target)
+{
+  size_t length=strlen(target),suffix=strlen(work+pos);
+  if (parent>=SYM_PATH || length>=SYM_PATH-parent || suffix>=SYM_PATH-parent-length) {
+    errno=ENAMETOOLONG;
+    return -1;
+  }
+  if (parent && parent<=pos && anchor!=work) memmove(work,anchor,parent);
+  memmove(work+parent+length,work+pos,suffix+1);
+  if (parent>pos) memcpy(work,anchor,parent);
+  memcpy(work+parent,target,length);
+  return 0;
+}
+
 /* Expand directory links in the guest namespace before lexical '..' removal
  * or host mapping. Doing those in the opposite order changes link/../file. */
 int luna_symlink_namespace(const char *path,char *out,size_t cap,luna_symlink_mapper raw)
@@ -576,14 +642,15 @@ int luna_symlink_namespace(const char *path,char *out,size_t cap,luna_symlink_ma
     return -1;
   }
   sym_enter();
-  char work[SYM_PATH],prefix[SYM_PATH];
+  char work[SYM_PATH];
   int result=-1;
   unsigned hops=0;
+  size_t used,pos;
   if (sym_copy(work,sizeof work,path)) goto done;
 restart_namespace:
-  strcpy(prefix,"/");
-  size_t used=1;
-  for (size_t pos=1;;) {
+  /* Compact the parsed prefix in place. used never advances past pos. */
+  used=pos=1;
+  for (;;) {
     while (work[pos]=='/') ++pos;
     if (!work[pos]) break;
     size_t start=pos;
@@ -591,184 +658,122 @@ restart_namespace:
     size_t length=pos-start;
     char host[SYM_PATH];
     if ((length==1 && work[start]=='.') || (length==2 && work[start]=='.' && work[start+1]=='.')) {
-      const char *physical=raw(prefix,host,sizeof host);
+      work[used]=0;
+      const char *physical=raw(work,host,sizeof host);
       luna_file_info info;
       if (!physical || luna_file_infoat(LUNA_AT_FDCWD,physical,&info,0)) goto done;
       if ((info.mode&0170000)!=0040000) {
         errno=ENOTDIR;
         goto done;
       }
-      if (sym_permission(physical,1,1)) goto done;
+      if (sym_check_permission(physical,1,&info)) goto done;
       if (length==2 && used>1) {
-        while (used>1 && prefix[used-1]!='/') --used;
+        while (used>1 && work[used-1]!='/') --used;
         if (used>1) --used;
-        prefix[used]=0;
       }
       continue;
     }
-    if (used+length+1>=sizeof prefix) {
+    if (used+length+1>=sizeof work) {
       errno=ENAMETOOLONG;
       goto done;
     }
-    if (used>1) prefix[used++]='/';
-    memcpy(prefix+used,work+start,length);
+    if (used>1) work[used++]='/';
+    size_t parent=used;
+    if (used!=start) memmove(work+used,work+start,length);
     used+=length;
-    prefix[used]=0;
     if (!work[pos]) break; /* final link belongs to open/lstat/unlink */
-    const char *physical=raw(prefix,host,sizeof host);
+    work[used]=0;
+    const char *physical=raw(work,host,sizeof host);
     if (!physical) goto done;
     char metadata[SYM_PATH],target[SYM_PATH];
     int link=sym_probe(physical,metadata,target);
+    /* Terminating an uncompacted prefix temporarily hid the separator. */
+    work[pos]='/';
     if (link<0) goto done;
     if (link) {
       if (++hops>40) {
         errno=ELOOP;
         goto done;
       }
-      char next[SYM_PATH];
-      int n;
-      if (target[0]=='/') n=snprintf(next,sizeof next,"%s%s",target,work+pos);
-      else {
-        const char *slash=strrchr(prefix,'/');
-        size_t parent=(size_t)(slash-prefix+1);
-        n=snprintf(next,sizeof next,"%.*s%s%s",(int)parent,prefix,target,work+pos);
-      }
-      if (n<0 || (size_t)n>=sizeof next) {
-        errno=ENAMETOOLONG;
-        goto done;
-      }
-      strcpy(work,next);
+      if (sym_expand(work,pos,work,target[0]=='/' ? 0 : parent,target)) goto done;
       goto restart_namespace;
     }
   }
-  if (work[strlen(work)-1]=='/' && used>1) {
-    prefix[used++]='/';
-    prefix[used]=0;
-  }
-  result=sym_copy(out,cap,prefix);
+  if (work[pos-1]=='/' && used>1) work[used++]='/';
+  work[used]=0;
+  result=sym_copy(out,cap,work);
 done:
   sym_leave();
   return result;
 }
-/* Return 1 if the lookup that resolved the path also supplies the requested
- * stat, 0 if only the path is ready, and -1 on error. */
-static int sym_resolve_info(const char *path,char *out,size_t cap,int follow,
-                            luna_file_info *info,int flags)
+/* Keep per-link scratch buffers off the ordinary file lookup stack. */
+static int sym_walk_links(char *work,int follow)
 {
-  if (!path) {
-    errno=EFAULT;
-    return -1;
-  }
-  if (!*path) {
-    errno=ENOENT;
-    return -1;
-  }
-  /* Ordinary existing paths need no component walk or metadata file reads. */
-  luna_file_info existing;
-  if (!strstr(path,".sym.") && !strstr(path,".sym-stage-") &&
-      !luna_file_infoat(LUNA_AT_FDCWD,path,&existing,
-                        LUNA_AT_NOFOLLOW | (flags & LUNA_AT_NO_AUTOMOUNT))) {
-    if (inode_mapper) {
-      char prefix[SYM_PATH];
-      if (sym_copy(prefix,sizeof prefix,path)) return -1;
-      for (size_t i=1; prefix[i]; ++i) if (prefix[i]=='/' && prefix[i-1]!='/') {
-          prefix[i]=0;
-          int r=sym_above_namespace(prefix) && sym_inside_namespace(path) ? 0 : sym_permission(prefix,1,1);
-          prefix[i]='/';
-          if (r) return -1;
-        }
-    }
-    if (sym_copy(out,cap,path)) return -1;
-    /* A native link still needs a following lookup. On Windows a reparse
-     * point can also be reported as a directory (for example, a junction). */
-    int matches=!follow;
-#ifndef _WIN32
-    matches=matches || !S_ISLNK(existing.mode);
-#endif
-    if (info && matches) {
-      *info=existing;
-      return 1;
-    }
-    return 0;
-  }
-  char work[SYM_PATH];
-  if (sym_copy(work,sizeof work,path)) return -1;
+  size_t root=sym_namespace_length(work);
   unsigned hops=0;
 restart:
-  for (size_t i=0;; ++i) {
-    if (work[i] && work[i]!='/') continue;
-    if (!i || (i && work[i-1]=='/')) {
-      if (!work[i]) break;
-      continue;
+  for (size_t start=0;;) {
+    while (work[start]=='/') ++start;
+    if (!work[start]) break;
+    size_t i=start;
+    while (work[i] && work[i]!='/') ++i;
+    /* Terminate the component in place. Restore the suffix before expanding
+     * a link, or before continuing to the next component. */
+    char separator=work[i];
+    work[i]=0;
+    char scratch[SYM_PATH],target[SYM_PATH];
+    if (work[start]=='.') {
+      int hidden=sym_hidden(work,work+start,target);
+      if (hidden<0) return -1;
+      if (hidden) {
+        errno=ENOENT;
+        return -1;
+      }
     }
-    char prefix[SYM_PATH],metadata[SYM_PATH],target[SYM_PATH];
-    memcpy(prefix,work,i);
-    prefix[i]=0;
-    int hidden=sym_hidden(prefix);
-    if (hidden<0) return -1;
-    if (hidden) {
-      errno=ENOENT;
-      return -1;
-    }
-    int link=sym_probe(prefix,metadata,target);
+    struct verdict_key key=verdict_key(work,i);
+    int link=sym_probe_key(key,scratch,target);
     if (link<0) return -1;
-    if (!link && work[i] && !(sym_above_namespace(prefix) && sym_inside_namespace(path)) &&
-        sym_permission(prefix,1,1)) return -1;
-    if (link && (follow || work[i])) {
+    if (!link && separator && inode_mapper) {
+      int above=i<root && (i==1 || namespace_root[i]=='/') && !memcmp(work,namespace_root,i);
+      if (!above && sym_search(key)) return -1;
+    }
+    if (link && (follow || separator)) {
       if (++hops>40) {
         errno=ELOOP;
         return -1;
       }
-      char next[SYM_PATH],mapped[SYM_PATH];
-      const char *dest=target;
-      int absolute=target[0]=='/' || (target[0] && target[1]==':');
-      if (absolute && path_mapper) {
-        dest=path_mapper(target,mapped,sizeof mapped);
+      /* The probe's metadata path is no longer needed. Reuse its space
+       * for mapped paths, keeping the unresolved suffix in work intact. */
+      const char *anchor="",*dest=target;
+      size_t parent=0;
+      bool remap=false;
+      if (target[0]=='/' || (target[0] && target[1]==':')) {
+        if (path_mapper) dest=path_mapper(target,scratch,sizeof scratch);
         if (!dest) return -1;
-      }
-      int n;
-      if (absolute) n=snprintf(next,sizeof next,"%s%s",dest,work+i);
-      else {
-        char guest[SYM_PATH],logical[SYM_PATH];
-        const char *anchor=prefix;
-        if (reverse_mapper) {
-          anchor=reverse_mapper(prefix,guest,sizeof guest);
-          if (!anchor) return -1;
-        }
+      } else {
+        anchor=reverse_mapper ? reverse_mapper(work,scratch,sizeof scratch) : work;
+        if (!anchor) return -1;
         const char *slash=strrchr(anchor,'/');
-        size_t parent=slash ? (size_t)(slash-anchor+1) : 0;
-        n=snprintf(logical,sizeof logical,"%.*s%s%s",(int)parent,anchor,target,work+i);
-        if (n<0 || (size_t)n>=sizeof logical) {
-          errno=ENAMETOOLONG;
-          return -1;
-        }
-        if (path_mapper && anchor!=prefix) {
-          dest=path_mapper(logical,mapped,sizeof mapped);
-          if (!dest) return -1;
-          n=snprintf(next,sizeof next,"%s",dest);
-        } else n=snprintf(next,sizeof next,"%s",logical);
+        if (slash) parent=(size_t)(slash-anchor+1);
+        remap=path_mapper && anchor!=work;
       }
-      if (n<0 || (size_t)n>=sizeof next) {
-        errno=ENAMETOOLONG;
-        return -1;
+      work[i]=separator;
+      if (sym_expand(work,i,anchor,parent,dest)) return -1;
+      if (remap) {
+        dest=path_mapper(work,scratch,sizeof scratch);
+        if (!dest || (dest!=work && sym_copy(work,SYM_PATH,dest))) return -1;
       }
-      strcpy(work,next);
       goto restart;
     }
-    if (!work[i]) break;
+    work[i]=separator;
+    start=i;
   }
-  return sym_copy(out,cap,work);
+  return 0;
 }
-static int sym_resolve(const char *path,char *out,size_t cap,int follow)
+static bool sym_metadata_path(const char *path)
 {
-  return sym_resolve_info(path,out,cap,follow,NULL,0);
-}
-int luna_symlink_resolve(const char *path,char *out,size_t cap,int follow)
-{
-  sym_enter();
-  int r=sym_resolve(path,out,cap,follow);
-  sym_leave();
-  return r;
+  const char *marker_path=strstr(path,".sym");
+  return marker_path && (strstr(marker_path,".sym.") || strstr(marker_path,".sym-stage-"));
 }
 
 static int sym_fd_path(int fd,char *out,size_t cap)
@@ -814,27 +819,130 @@ static int sym_fd_path(int fd,char *out,size_t cap)
   return 0;
 #endif
 }
-static int sym_at(int fd,const char *path,char *out)
+/* A nonempty relative lookup also checks the descriptor is a directory.
+ * Retain its result for the caller, but still map the full guest path. */
+static int sym_at(int fd,const char *path,char *out,luna_file_info *child,int flags)
 {
   if (!path) {
     errno=EFAULT;
     return -1;
   }
-  if (fd==LUNA_AT_FDCWD || path[0]=='/' || (path[0] && path[1]==':')) return sym_copy(out,SYM_PATH,path);
-  luna_file_info info;
-  if (luna_file_fd_info(fd,&info)) return -1;
-  if ((info.mode&0170000)!=0040000) {
-    errno=ENOTDIR;
-    return -1;
+  if (fd==LUNA_AT_FDCWD || path[0]=='/' || (path[0] && path[1]==':'))
+    return path==out ? 0 : sym_copy(out,SYM_PATH,path);
+  int found=0;
+#ifdef __linux__
+  found=child && *path && !luna_file_infoat(fd,path,child,flags);
+#else
+  (void)child;
+  (void)flags;
+#endif
+  if (!found) {
+    luna_file_info info;
+    if (luna_file_fd_info(fd,&info)) return -1;
+    if ((info.mode&0170000)!=0040000) {
+      errno=ENOTDIR;
+      return -1;
+    }
   }
-  char parent[SYM_PATH];
-  if (sym_fd_path(fd,parent,sizeof parent)) return -1;
-  int n=snprintf(out,SYM_PATH,"%s/%s",parent,path);
-  if (n<0 || n>=SYM_PATH) {
+  if (sym_fd_path(fd,out,SYM_PATH)) return -1;
+  size_t base=strlen(out),length=strlen(path);
+  if (base>=SYM_PATH-1 || length>=SYM_PATH-base-1) {
     errno=ENAMETOOLONG;
     return -1;
   }
-  return 0;
+  out[base]='/';
+  memcpy(out+base+1,path,length+1);
+  return found;
+}
+
+/* A host entry takes precedence over .sym. Only missing or reserved
+ * names require a mutable buffer for component-by-component resolution. */
+static int sym_existing(const char *actual,luna_file_info *info,int lookup,int found)
+{
+  if (!*actual) {
+    errno=ENOENT;
+    return -1;
+  }
+  if (sym_metadata_path(actual) ||
+      (!found && luna_file_infoat(LUNA_AT_FDCWD,actual,info,lookup)))
+    return 0;
+
+  if (inode_mapper) {
+    size_t root=sym_namespace_length(actual);
+    const char *slash=actual+(root ? root : 1);
+    while ((slash=strchr(slash,'/'))) {
+      if (slash[-1]!='/' && sym_search(verdict_key(actual,(size_t)(slash-actual)))) return -1;
+      ++slash;
+    }
+  }
+  return 1;
+}
+
+/* Windows junctions can look like directories. */
+static bool sym_needs_follow(const luna_file_info *info)
+{
+#ifdef _WIN32
+  (void)info;
+  return true;
+#else
+  return S_ISLNK(info->mode);
+#endif
+}
+
+/* Return 1 if the lookup supplies the requested stat, 0 if only the path
+ * is ready, and -1 on error. The caller owns a full SYM_PATH work buffer. */
+static int sym_resolve_at(int fd,const char *path,char *actual,int follow,
+                          luna_file_info *info,int flags)
+{
+  luna_file_info existing;
+  int lookup=LUNA_AT_NOFOLLOW | (flags & LUNA_AT_NO_AUTOMOUNT);
+  int found=sym_at(fd,path,actual,&existing,lookup);
+  if (found<0) return -1;
+  int present=sym_existing(actual,&existing,lookup,found);
+  if (present<0) return -1;
+  if (!present) return sym_walk_links(actual,follow);
+  if (!info || (follow && sym_needs_follow(&existing))) return 0;
+  *info=existing;
+  return 1;
+}
+
+static int sym_resolve(const char *path,char *actual,int follow)
+{
+  return sym_resolve_at(LUNA_AT_FDCWD,path,actual,follow,NULL,0);
+}
+
+static __attribute__((noinline)) int sym_resolve_links(const char *path,char *out,size_t cap,int follow)
+{
+  char actual[SYM_PATH];
+  if (sym_copy(actual,sizeof actual,path) || sym_walk_links(actual,follow)) return -1;
+  return sym_copy(out,cap,actual);
+}
+int luna_symlink_resolve(const char *path,char *out,size_t cap,int follow)
+{
+  if (!path || strlen(path)>=SYM_PATH) {
+    errno=path ? ENAMETOOLONG : EFAULT;
+    return -1;
+  }
+  sym_enter();
+  luna_file_info info;
+  int r=sym_existing(path,&info,LUNA_AT_NOFOLLOW,0);
+  if (r>0) r=sym_copy(out,cap,path);
+  else if (!r) r=sym_resolve_links(path,out,cap,follow);
+  sym_leave();
+  return r;
+}
+
+/* Keep metadata and target buffers off the normal follow path. */
+static __attribute__((noinline)) int sym_is_link(const char *path,luna_file_info *info)
+{
+  char metadata[SYM_PATH],target[SYM_PATH];
+  int link=sym_probe(path,metadata,target);
+  if (link==1 && info) {
+    if (luna_file_infoat(LUNA_AT_FDCWD,metadata,info,LUNA_AT_NOFOLLOW)) return -1;
+    info->mode=0120000|0777;
+    info->size=(int64_t)strlen(target);
+  }
+  return link;
 }
 static int sym_publish(const char *from,const char *to)
 {
@@ -891,7 +999,7 @@ int luna_symlink_create(const char *target,const char *path)
   verdicts_changed();
   char actual[SYM_PATH],metadata[SYM_PATH],stage[SYM_PATH];
   int r=-1;
-  if (sym_resolve(path,actual,sizeof actual,0) || sym_name(actual,metadata,sizeof metadata)) goto done;
+  if (sym_resolve(path,actual,0) || sym_name(actual,metadata,sizeof metadata)) goto done;
   if (sym_parent_permission(actual,3)) goto done;
   luna_file_info info;
   if (!luna_file_infoat(LUNA_AT_FDCWD,actual,&info,LUNA_AT_NOFOLLOW) ||
@@ -950,7 +1058,7 @@ ptrdiff_t luna_symlink_readlink(const char *path,char *out,size_t cap)
   sym_enter();
   char actual[SYM_PATH],metadata[SYM_PATH],target[SYM_PATH];
   ptrdiff_t r=-1;
-  if (!sym_resolve(path,actual,sizeof actual,0)) {
+  if (!sym_resolve(path,actual,0)) {
     int link=sym_probe(actual,metadata,target);
     if (link==1) {
       size_t n=strlen(target);
@@ -963,21 +1071,28 @@ ptrdiff_t luna_symlink_readlink(const char *path,char *out,size_t cap)
   sym_leave();
   return r;
 }
+static int sym_prepare_open(int fd,const char *path,char *actual,int flags,int exclusive)
+{
+  int nofollow=exclusive || (flags&LUNA_FILE_NOFOLLOW);
+  luna_file_info info;
+  int resolved=sym_resolve_at(fd,path,actual,!nofollow,&info,0);
+  if (resolved<0) return -1;
+  if (nofollow && !resolved) {
+    int link=sym_is_link(actual,NULL);
+    if (link<0) return -1;
+    if (link) {
+      errno=exclusive ? EEXIST : ELOOP;
+      return -1;
+    }
+  }
+  return sym_open_permission(actual,flags,resolved && !sym_needs_follow(&info) ? &info : NULL);
+}
 int luna_symlink_openat(int fd,const char *path,int flags,unsigned mode)
 {
   sym_enter();
-  char absolute[SYM_PATH],actual[SYM_PATH],metadata[SYM_PATH],target[SYM_PATH];
-  int r=-1;
-  int nofollow=(flags&LUNA_FILE_NOFOLLOW) || ((flags&O_CREAT)&&(flags&O_EXCL));
-  luna_file_info info;
-  int resolved=sym_at(fd,path,absolute);
-  if (!resolved)
-    resolved=sym_resolve_info(absolute,actual,sizeof actual,!nofollow,nofollow ? NULL : &info,0);
-  if (resolved>=0) {
-    int link=nofollow ? sym_probe(actual,metadata,target) : 0;
-    if (link==1) errno=(flags&O_CREAT)&&(flags&O_EXCL) ? EEXIST : ELOOP;
-    else if (!link && !sym_open_permission(actual,flags,resolved ? &info : NULL)) r=luna_file_open(actual,flags,mode);
-  }
+  char actual[SYM_PATH];
+  int exclusive=(flags&O_CREAT) && (flags&O_EXCL);
+  int r=sym_prepare_open(fd,path,actual,flags,exclusive) ? -1 : luna_file_open(actual,flags,mode);
   sym_leave();
   return r;
 }
@@ -988,20 +1103,13 @@ int luna_symlink_open(const char *p,int flags,unsigned mode)
 FILE *luna_symlink_fopen(const char *path,const char *mode)
 {
   sym_enter();
-  char actual[SYM_PATH],metadata[SYM_PATH],target[SYM_PATH];
+  char actual[SYM_PATH];
+  int flags=mode && *mode=='r' ? O_RDONLY : O_WRONLY|O_CREAT;
+  if (mode && strchr(mode,'+')) flags=(flags&~O_ACCMODE)|O_RDWR;
+  if (mode && *mode=='w') flags|=O_TRUNC;
+  if (mode && strchr(mode,'x')) flags|=O_EXCL;
   FILE *r=NULL;
-  int exclusive=mode && strchr(mode,'x');
-  luna_file_info info;
-  int resolved=sym_resolve_info(path,actual,sizeof actual,!exclusive,exclusive ? NULL : &info,0);
-  if (resolved>=0) {
-    int link=exclusive ? sym_probe(actual,metadata,target) : 0;
-    int flags=mode && *mode=='r' ? O_RDONLY : O_WRONLY|O_CREAT;
-    if (mode && strchr(mode,'+')) flags=(flags&~O_ACCMODE)|O_RDWR;
-    if (mode && *mode=='w') flags|=O_TRUNC;
-    if (exclusive) flags|=O_EXCL;
-    if (link==1) errno=EEXIST;
-    else if (!link && !sym_open_permission(actual,flags,resolved ? &info : NULL)) r=luna_file_fopen(actual,mode);
-  }
+  if (!sym_prepare_open(LUNA_AT_FDCWD,path,actual,flags,flags&O_EXCL)) r=luna_file_fopen(actual,mode);
   sym_leave();
   return r;
 }
@@ -1042,22 +1150,11 @@ int luna_symlink_infoat(int fd,const char *path,luna_file_info *info,int flags)
   }
   if (path && !*path && (flags&LUNA_AT_EMPTY_PATH) && fd!=LUNA_AT_FDCWD) return luna_symlink_fd_info(fd,info);
   sym_enter();
-  char absolute[SYM_PATH],actual[SYM_PATH],metadata[SYM_PATH],target[SYM_PATH];
-  int r=-1;
-  int resolved=sym_at(fd,path,absolute);
-  if (!resolved)
-    resolved=sym_resolve_info(absolute,actual,sizeof actual,!(flags&LUNA_AT_NOFOLLOW),info,flags);
-  if (resolved==1) r=0;
-  else if (!resolved) {
-    int link=flags&LUNA_AT_NOFOLLOW ? sym_probe(actual,metadata,target) : 0;
-    if (link==1) {
-      r=luna_file_infoat(LUNA_AT_FDCWD,metadata,info,LUNA_AT_NOFOLLOW);
-      if (!r) {
-        info->mode=0120000|0777;
-        info->size=(int64_t)strlen(target);
-      }
-    } else if (!link) r=luna_file_infoat(LUNA_AT_FDCWD,actual,info,flags);
-  }
+  char actual[SYM_PATH];
+  int resolved=sym_resolve_at(fd,path,actual,!(flags&LUNA_AT_NOFOLLOW),info,flags);
+  if (!resolved && (flags&LUNA_AT_NOFOLLOW)) resolved=sym_is_link(actual,info);
+  int r=resolved>0 ? 0 : resolved;
+  if (!resolved) r=luna_file_infoat(LUNA_AT_FDCWD,actual,info,flags);
   if (!r && inode_mapper) sym_inode(actual,info);
   sym_leave();
   return r;
@@ -1070,9 +1167,9 @@ int luna_symlink_unlinkat(int fd,const char *path,int flags)
   }
   sym_enter();
   verdicts_changed();
-  char absolute[SYM_PATH],actual[SYM_PATH],metadata[SYM_PATH],target[SYM_PATH];
+  char actual[SYM_PATH],metadata[SYM_PATH],target[SYM_PATH];
   int r=-1;
-  if (!sym_at(fd,path,absolute) && !sym_resolve(absolute,actual,sizeof actual,0)) {
+  if (!sym_resolve_at(fd,path,actual,0,NULL,0)) {
     int link=sym_probe(actual,metadata,target);
     if (sym_parent_permission(actual,3)) link=-1;
     if (link==1) {
@@ -1093,12 +1190,18 @@ int luna_symlink_accessat(int fd,const char *path,int mode,int flags)
     return -1;
   }
   sym_enter();
-  char absolute[SYM_PATH],actual[SYM_PATH],metadata[SYM_PATH],target[SYM_PATH];
+  char actual[SYM_PATH];
   int r=-1;
-  if (!sym_at(fd,path,absolute) && !sym_resolve(absolute,actual,sizeof actual,!(flags&LUNA_AT_NOFOLLOW))) {
-    int link=flags&LUNA_AT_NOFOLLOW ? sym_probe(actual,metadata,target) : 0;
+  int follow=!(flags&LUNA_AT_NOFOLLOW);
+  luna_file_info info;
+  int resolved=sym_resolve_at(fd,path,actual,follow,&info,0);
+  if (resolved>=0) {
+    int link=follow || resolved ? 0 : sym_is_link(actual,NULL);
     if (link==1) r=0;
-    else if (!link && !sym_permission(actual,mode,0)) r=luna_file_accessat(LUNA_AT_FDCWD,actual,mode,flags);
+    else if (!link) {
+      int denied=resolved && !sym_needs_follow(&info) ? sym_check_permission(actual,mode,&info) : sym_permission(actual,mode,0);
+      if (!denied) r=luna_file_accessat(LUNA_AT_FDCWD,actual,mode,flags);
+    }
   }
   sym_leave();
   return r;
@@ -1109,47 +1212,40 @@ int luna_symlink_access(const char *p,int mode) {
 
 int luna_symlink_mkdirat(int dirfd,const char *path,unsigned mode)
 {
+  if (path && !*path) {
+    errno=ENOENT;
+    return -1;
+  }
   sym_enter();
-  char absolute[SYM_PATH];
+  char actual[SYM_PATH];
   int r=-1;
-  if (path && !*path) errno=ENOENT;
-  else if (!sym_at(dirfd,path,absolute)) r=luna_symlink_mkdir(absolute,mode);
-  sym_leave();
-  return r;
-}
-
-int luna_symlink_mkdir(const char *path,unsigned mode)
-{
-  sym_enter();
+  if (sym_at(dirfd,path,actual,NULL,0)) goto done;
   verdicts_changed();
-  char actual[SYM_PATH],metadata[SYM_PATH],target[SYM_PATH];
-  int r=-1;
-  char name[SYM_PATH];
-  if (!path) {
-    errno=EFAULT;
-    goto done;
-  }
-  if (sym_copy(name,sizeof name,path)) goto done;
-  size_t n=strlen(name);
-  while (n>1 && name[n-1]=='/' && !(n==3 && name[1]==':')) name[--n]=0;
-  if (!sym_resolve(name,actual,sizeof actual,0)) {
-    int link=sym_probe(actual,metadata,target);
-    luna_file_info existing;
-    if (link==1 || !luna_file_infoat(LUNA_AT_FDCWD,actual,&existing,LUNA_AT_NOFOLLOW)) errno=EEXIST;
-    else if (!link && !sym_parent_permission(actual,3)) r=luna_file_mkdir(actual,mode);
-  }
+  size_t n=strlen(actual);
+  while (n>1 && actual[n-1]=='/' && !(n==3 && actual[1]==':')) actual[--n]=0;
+  luna_file_info existing;
+  int resolved=sym_resolve_at(LUNA_AT_FDCWD,actual,actual,0,&existing,0);
+  if (resolved<0) goto done;
+  int link=resolved ? 0 : sym_is_link(actual,NULL);
+  if (resolved || link==1 || !luna_file_infoat(LUNA_AT_FDCWD,actual,&existing,LUNA_AT_NOFOLLOW))
+    errno=EEXIST;
+  else if (!link && !sym_parent_permission(actual,3)) r=luna_file_mkdir(actual,mode);
 done:
   sym_leave();
   return r;
+}
+int luna_symlink_mkdir(const char *path,unsigned mode)
+{
+  return luna_symlink_mkdirat(LUNA_AT_FDCWD,path,mode);
 }
 int luna_symlink_chmodat(int fd,const char *path,unsigned mode,int flags)
 {
   sym_enter();
   verdicts_changed();
-  char absolute[SYM_PATH],actual[SYM_PATH],metadata[SYM_PATH],target[SYM_PATH];
+  char actual[SYM_PATH];
   int r=-1;
-  if (!sym_at(fd,path,absolute) && !sym_resolve(absolute,actual,sizeof actual,!(flags&LUNA_AT_NOFOLLOW))) {
-    int link=flags&LUNA_AT_NOFOLLOW ? sym_probe(actual,metadata,target) : 0;
+  if (!sym_resolve_at(fd,path,actual,!(flags&LUNA_AT_NOFOLLOW),NULL,0)) {
+    int link=flags&LUNA_AT_NOFOLLOW ? sym_is_link(actual,NULL) : 0;
     if (link==1) errno=EOPNOTSUPP;
     else if (!link && !sym_owner_permission(actual)) r=luna_file_chmodat(LUNA_AT_FDCWD,actual,mode,flags);
   }
@@ -1160,9 +1256,9 @@ int luna_symlink_timesat(int fd,const char *path,const luna_file_time times[2],i
 {
   if (path && !*path) return luna_file_timesat(fd,path,times,flags);
   sym_enter();
-  char absolute[SYM_PATH],actual[SYM_PATH],metadata[SYM_PATH],target[SYM_PATH];
+  char actual[SYM_PATH],metadata[SYM_PATH],target[SYM_PATH];
   int r=-1;
-  if (!sym_at(fd,path,absolute) && !sym_resolve(absolute,actual,sizeof actual,!(flags&LUNA_AT_NOFOLLOW))) {
+  if (!sym_resolve_at(fd,path,actual,!(flags&LUNA_AT_NOFOLLOW),NULL,0)) {
     int link=flags&LUNA_AT_NOFOLLOW ? sym_probe(actual,metadata,target) : 0;
     if (link>=0 && !sym_owner_permission(link ? metadata : actual)) r=luna_file_timesat(LUNA_AT_FDCWD,link ? metadata : actual,times,flags);
   }
@@ -1174,7 +1270,7 @@ int luna_symlink_set_modified(const char *path,int64_t ms)
   sym_enter();
   char actual[SYM_PATH];
   int r=-1;
-  if (!sym_resolve(path,actual,sizeof actual,1) && !sym_owner_permission(actual)) r=luna_file_set_modified(actual,ms);
+  if (!sym_resolve(path,actual,1) && !sym_owner_permission(actual)) r=luna_file_set_modified(actual,ms);
   sym_leave();
   return r;
 }
@@ -1184,7 +1280,7 @@ int luna_symlink_link(const char *from,const char *to)
   verdicts_changed();
   char a[SYM_PATH],b[SYM_PATH],ma[SYM_PATH],mb[SYM_PATH],target[SYM_PATH];
   int r=-1;
-  if (!sym_resolve(from,a,sizeof a,0) && !sym_resolve(to,b,sizeof b,0) && !sym_parent_permission(b,3)) {
+  if (!sym_resolve(from,a,0) && !sym_resolve(to,b,0) && !sym_parent_permission(b,3)) {
     int sa=sym_probe(a,ma,target),sb=sym_probe(b,mb,target);
     if (sb==1) errno=EEXIST;
     else if (sa>=0 && !sb) {
@@ -1203,7 +1299,7 @@ static int sym_stat(const char *path,struct stat *info,int follow)
   sym_enter();
   char actual[SYM_PATH],metadata[SYM_PATH],target[SYM_PATH];
   int r=-1;
-  if (!sym_resolve(path,actual,sizeof actual,follow)) {
+  if (!sym_resolve(path,actual,follow)) {
     int link=!follow ? sym_probe(actual,metadata,target) : 0;
     if (link==1) {
       r=stat(metadata,info);
@@ -1239,15 +1335,12 @@ static int sym_stat(const char *path,struct stat *info,int follow)
 int luna_file_stat_follow(const char *p,struct stat *info) {
   return sym_stat(p,info,1);
 }
-int luna_file_stat_nofollow(const char *p,struct stat *info) {
-  return sym_stat(p,info,0);
-}
 char *luna_symlink_realpath(const char *path,char *out,size_t cap)
 {
   sym_enter();
   char actual[SYM_PATH];
   char *r=NULL;
-  if (!sym_resolve(path,actual,sizeof actual,1)) r=luna_file_realpath(actual,out,cap);
+  if (!sym_resolve(path,actual,1)) r=luna_file_realpath(actual,out,cap);
   sym_leave();
   return r;
 }
@@ -1258,7 +1351,8 @@ char *luna_file_canonical_namespace(const char *path,char *out,size_t capacity,
     errno=EINVAL;
     return NULL;
   }
-  char work[SYM_PATH]="/",mapped[SYM_PATH],resolved[SYM_PATH],projected[SYM_PATH];
+  char work[SYM_PATH],mapped[SYM_PATH],resolved[SYM_PATH];
+  strcpy(work,"/");
   size_t used=1;
   for(size_t at=1; path[at];) {
     while(path[at]=='/')++at;
@@ -1287,7 +1381,7 @@ char *luna_file_canonical_namespace(const char *path,char *out,size_t capacity,
       return NULL;
     }
     if(luna_symlink_realpath(physical,resolved,sizeof resolved)) {
-      const char *logical=reverse ? reverse(resolved,projected,sizeof projected) : resolved;
+      const char *logical=reverse ? reverse(resolved,mapped,sizeof mapped) : resolved;
       if(!logical)return NULL;
       /* Unprojected host mount details are not Android path components. */
       if(logical!=resolved) {
@@ -1310,19 +1404,12 @@ char *luna_file_canonical_namespace(const char *path,char *out,size_t capacity,
 int luna_symlink_renameat(int fromfd,const char *from,int tofd,const char *to)
 {
   sym_enter();
-  char a[SYM_PATH],b[SYM_PATH];
-  int r=sym_at(fromfd,from,a) || sym_at(tofd,to,b) ? -1 : luna_symlink_rename(a,b);
-  sym_leave();
-  return r;
-}
-
-int luna_symlink_rename(const char *from,const char *to)
-{
-  sym_enter();
-  verdicts_changed();
   char a[SYM_PATH],b[SYM_PATH],ma[SYM_PATH],mb[SYM_PATH],target[SYM_PATH];
   int r=-1;
-  if (sym_resolve(from,a,sizeof a,0) || sym_resolve(to,b,sizeof b,0)) goto done;
+  /* Validate both dirfds before resolving either path. */
+  if (sym_at(fromfd,from,a,NULL,0) || sym_at(tofd,to,b,NULL,0)) goto done;
+  verdicts_changed();
+  if (sym_resolve(a,a,0) || sym_resolve(b,b,0)) goto done;
   if (sym_parent_permission(a,3) || sym_parent_permission(b,3)) goto done;
   int sa=sym_probe(a,ma,target),sb=sym_probe(b,mb,target);
   if (sa<0 || sb<0) goto done;
@@ -1363,25 +1450,34 @@ done:
   return r;
 }
 
+int luna_symlink_rename(const char *from,const char *to)
+{
+  return luna_symlink_renameat(LUNA_AT_FDCWD,from,LUNA_AT_FDCWD,to);
+}
+
 struct sym_directory {
   luna_directory *native;
-  char *path;
+  size_t path_len;
   luna_directory_entry entry;
   unsigned extras;
   struct sym_directory *next;
+  char path[];
 };
 static struct sym_directory *directories;
 static luna_directory *sym_register_dir(luna_directory *dir,const char *path)
 {
   if (!dir) return NULL;
-  struct sym_directory *record=calloc(1,sizeof *record);
-  if (!record || !(record->path=strdup(path))) {
-    free(record);
+  size_t length=strlen(path);
+  struct sym_directory *record=malloc(sizeof *record+length+1);
+  if (!record) {
     luna_directory_close(dir);
     errno=ENOMEM;
     return NULL;
   }
   record->native=dir;
+  record->extras=0;
+  record->path_len=length;
+  memcpy(record->path,path,length+1);
   record->next=directories;
   directories=record;
   return dir;
@@ -1391,7 +1487,7 @@ luna_directory *luna_symlink_directory_open(const char *path)
   sym_enter();
   char actual[SYM_PATH];
   luna_directory *r=NULL;
-  if (!sym_resolve(path,actual,sizeof actual,1) && !sym_permission(actual,4,1)) r=sym_register_dir(luna_directory_open(actual),actual);
+  if (!sym_resolve(path,actual,1) && !sym_permission(actual,4,1)) r=sym_register_dir(luna_directory_open(actual),actual);
   sym_leave();
   return r;
 }
@@ -1412,17 +1508,30 @@ luna_directory_entry *luna_symlink_directory_read(luna_directory *dir)
   luna_directory_entry *entry;
   while ((entry=luna_directory_read(dir)) && record) {
     if (dir_hide && dir_hide(record->path,entry->d_name)) continue;
-    if (strncmp(entry->d_name,".sym.",5) && strncmp(entry->d_name,".sym-stage-",11)) break;
+    const char *name=entry->d_name;
+    if (strncmp(name,".sym",4)) break;
+    bool staging=!strncmp(name,".sym-stage-",11);
+    if (!staging && name[4]!='.') break;
     char full[SYM_PATH],target[SYM_PATH];
-    int n=snprintf(full,sizeof full,"%s/%s",record->path,entry->d_name);
-    if (n<0 || (size_t)n>=sizeof full || sym_text(full,target,sizeof target)!=1) break;
-    if (!strncmp(entry->d_name,".sym-stage-",11)) continue;
-    char logical[SYM_PATH];
-    snprintf(logical,sizeof logical,"%s/%s",record->path,entry->d_name+5);
+    size_t base=record->path_len, length=strlen(name);
+    if (base+length+2>sizeof full) break;
+    memcpy(full,record->path,base);
+    full[base++]='/';
+    memcpy(full+base,name,length+1);
+    if (sym_text(full,target,sizeof target)!=1) break;
+    if (staging) continue;
+    /* Reuse the directory prefix for the real-file collision check. */
+    size_t bytes=length-5+1;
+    if (bytes>sizeof record->entry.d_name) break;
+    memcpy(full+base,name+5,bytes);
     luna_file_info info;
-    if (!luna_file_infoat(LUNA_AT_FDCWD,logical,&info,LUNA_AT_NOFOLLOW)) break;
-    record->entry=*entry;
-    memmove(record->entry.d_name,entry->d_name+5,strlen(entry->d_name+5)+1);
+    if (!luna_file_infoat(LUNA_AT_FDCWD,full,&info,LUNA_AT_NOFOLLOW)) break;
+    /* Native readdir records may be shorter than sizeof(struct dirent). */
+    memcpy(&record->entry,entry,offsetof(luna_directory_entry,d_name));
+    memcpy(record->entry.d_name,name+5,bytes);
+#ifdef _DIRENT_HAVE_D_NAMLEN
+    record->entry.d_namlen=bytes-1;
+#endif
     record->entry.d_type=LUNA_DT_LNK;
     entry=&record->entry;
     break;
@@ -1450,7 +1559,6 @@ int luna_symlink_directory_close(luna_directory *dir)
   if (*at) {
     struct sym_directory *old=*at;
     *at=old->next;
-    free(old->path);
     free(old);
   }
   int r=luna_directory_close(dir);
@@ -1590,6 +1698,17 @@ int luna_android_fs_prepare(const char *root)
     }
     if (luna_android_fs_directory(path,android_fs_dirs[i].mode)) return -1;
   }
+  /* The root of an Android device carries /etc -> /system/etc; libraries such as
+   * Unity's font engine open /etc/fonts.xml through it. */
+  char link[4096];
+  luna_file_info info;
+  int n=snprintf(link,sizeof link,"%s/etc",root);
+  if (n<0 || (size_t)n>=sizeof link) {
+    errno=ENAMETOOLONG;
+    return -1;
+  }
+  if (luna_symlink_infoat(LUNA_AT_FDCWD,link,&info,LUNA_AT_NOFOLLOW) &&
+      luna_symlink_create("/system/etc",link) && errno!=EEXIST) return -1;
   /* /data/user/0 is a bind alias of /data/data. The path mapper implements
    * that binding, including the parent directory and not only app children. */
   return 0;

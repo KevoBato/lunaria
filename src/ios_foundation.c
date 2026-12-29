@@ -25,15 +25,14 @@
 #include <time.h>
 #include <iconv.h>
 #include <glib.h>
-#include <plist/plist.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 
 #include "ios_host.h"
+#include "luna_unicode.h"
 #include "ios_objc.h"
 
-#include "ios_foundation.h"
 
 static inline void *gp(ios_va va) { return ios_gp(va); }
 
@@ -54,9 +53,9 @@ struct hobj {
     ios_va pos;                   /* enumerator position */
     union {
         struct { int is_float; int64_t i; double d; } num;
-        struct { ios_va *item; ios_va n, cap; } arr;
-        struct { ios_va *key, *val; ios_va n, cap; } dict;
-        struct { uint8_t *p; ios_va n, cap; } data;
+        struct { ios_va *item; ios_va n, cap, small[2]; } arr;
+        struct { ios_va *key, *val; uint32_t n, cap; ios_va small[2]; } dict;
+        struct { uint8_t *p; ios_va n, cap, guest; } data;
         struct { ios_va path, text, host, scheme; int directory; } url;
         struct { plist_t node; struct keyed_writer *writer; struct keyed_reader *reader; } coder;
         double date;
@@ -75,12 +74,29 @@ static struct hobj *H(ios_va obj)
     return h && h < obj_count && objs[h] && objs[h]->guest == obj ? objs[h] : NULL;
 }
 
+static void arr_init(struct hobj *h)
+{
+    h->u.arr.item = h->u.arr.small;
+    h->u.arr.cap = 2;
+    h->u.arr.n = 0;
+}
+
+static void dict_init(struct hobj *h)
+{
+    h->u.dict.key = h->u.dict.small;
+    h->u.dict.val = h->u.dict.small + 1;
+    h->u.dict.cap = 1;
+    h->u.dict.n = 0;
+}
+
 static ios_va hobj_new(enum kind kind, ios_va cls)
 {
     ios_va obj = ios_objc_new_object(cls, 0);
     if (!obj) return 0;
     struct hobj *h = calloc(1, sizeof *h);
     h->kind = kind;
+    if (kind == K_ARRAY) arr_init(h);
+    if (kind == K_DICT) dict_init(h);
     h->guest = obj;
     ios_va id;
     if (obj_free_n) id = obj_free[--obj_free_n];
@@ -101,6 +117,7 @@ static ios_va hobj_new(enum kind kind, ios_va cls)
 
 #define STR_UTF16 0x10u
 #define STR_FLAGS 0x7c8u
+#define STR_OWNED 0x1000u
 
 static ios_va cls_string, cls_mstring, cls_array, cls_marray, cls_dict, cls_mdict;
 static ios_va cls_enum, cls_number, cls_data, cls_mdata, cls_date, cls_null;
@@ -118,64 +135,275 @@ static ios_va str_char(ios_va s, ios_va i)
     return flags & STR_UTF16 ? *(uint16_t *)gp(data + 2 * i) : *(uint8_t *)gp(data + i);
 }
 
-/* Malloc'd UTF-8 copy of a string object. */
+/* Borrow the backing store, without widening Latin-1 literals. */
+struct str_view {
+    const uint8_t *bytes;
+    const uint16_t *units;
+};
+
+static struct str_view str_view_of(ios_va s)
+{
+    const void *data = gp(ios_rdp(s + F2));
+    if (ios_rd32(s + F1) & STR_UTF16) return (struct str_view){.units = data};
+    return (struct str_view){.bytes = data};
+}
+
+static inline uint16_t str_unit(struct str_view v, size_t i)
+{
+    return v.units ? v.units[i] : v.bytes[i];
+}
+
+struct str_reader {
+    struct str_view view;
+    size_t index, length;
+};
+
+static struct str_reader str_reader(ios_va s)
+{
+    static const uint8_t missing[] = "(null)";
+    if (!s) return (struct str_reader){.view.bytes = missing, .length = sizeof missing - 1};
+    struct str_reader reader = {.length = str_length(s)};
+    if (reader.length) reader.view = str_view_of(s);
+    return reader;
+}
+
+static inline uint32_t str_decode_pair(uint32_t c, struct str_reader *reader)
+{
+    if (c >= 0xd800 && c < 0xdc00 && reader->index < reader->length) {
+        uint32_t low = reader->view.units[reader->index];
+        if (low >= 0xdc00 && low < 0xe000) {
+            ++reader->index;
+            return 0x10000 + ((c - 0xd800) << 10) + low - 0xdc00;
+        }
+    }
+    return c;
+}
+
+static inline uint32_t str_read_codepoint(struct str_reader *reader)
+{
+    if (reader->index == reader->length) return 0;
+    size_t i = reader->index++;
+    if (reader->view.bytes) return reader->view.bytes[i];
+    return str_decode_pair(reader->view.units[i], reader);
+}
+
+/* The caller owns any trailing NUL. */
+static size_t str_encode_utf8(ios_va s, char *out, size_t capacity)
+{
+    struct str_reader reader = str_reader(s);
+    size_t used = 0;
+    while (reader.index < reader.length) {
+        size_t i = reader.index++;
+        uint32_t c = str_unit(reader.view, i);
+        if (c < 0x80) {
+            if (used == capacity) break;
+            out[used++] = (char)c;
+            continue;
+        }
+        c = str_decode_pair(c, &reader);
+        size_t width = 2 + (c >= 0x800) + (c >= 0x10000);
+        if (width > capacity - used) break;
+        static const uint8_t lead[] = {0, 0, 0xc0, 0xe0, 0xf0};
+        for (size_t j = width - 1; j; --j) {
+            out[used + j] = (char)(0x80 | (c & 63));
+            c >>= 6;
+        }
+        out[used] = (char)(lead[width] | c);
+        used += width;
+    }
+    return used;
+}
+
+static size_t str_utf8_length(ios_va s)
+{
+    size_t n = str_length(s), bytes = n;
+    if (!n) return 0;
+    struct str_view v = str_view_of(s);
+    if (v.bytes) {
+        for (size_t i = 0; i < n; ++i) bytes += v.bytes[i] >= 0x80;
+    } else {
+        for (size_t i = 0; i < n; ++i) {
+            uint16_t c = v.units[i];
+            bytes += (c >= 0x80) + (c >= 0x800);
+            /* A pair takes four bytes instead of two three-byte units. */
+            if ((c & 0xfc00) == 0xdc00 && i && (v.units[i-1] & 0xfc00) == 0xd800) bytes -= 2;
+        }
+    }
+    return bytes;
+}
+
+/* Use caller storage for short-lived UTF-8, or return an owned string. */
+static char *str_utf8_buffer(ios_va s, char *local, size_t capacity)
+{
+    size_t n = s ? str_utf8_length(s) : sizeof "(null)" - 1;
+    char *out = n < capacity ? local : malloc(n + 1);
+    if (out) out[str_encode_utf8(s, out, n)] = 0;
+    return out;
+}
+
 char *ns_utf8(ios_va s)
 {
-    if (!s) return strdup("(null)");
-    ios_va n = str_length(s);
-    char *out = malloc((size_t)n * 3 + 1), *w = out;
-    for (ios_va i = 0; i < n; i++) {
-        ios_va c = str_char(s, i);
-        if (c >= 0xd800 && c < 0xdc00 && i + 1 < n) {
-            c = 0x10000 + ((c - 0xd800) << 10) + (str_char(s, ++i) - 0xdc00);
-        }
-        if (c < 0x80) *w++ = (char)c;
-        else if (c < 0x800) { *w++ = (char)(0xc0 | c >> 6); *w++ = (char)(0x80 | (c & 63)); }
-        else if (c < 0x10000) { *w++ = (char)(0xe0 | c >> 12); *w++ = (char)(0x80 | (c >> 6 & 63)); *w++ = (char)(0x80 | (c & 63)); }
-        else { *w++ = (char)(0xf0 | c >> 18); *w++ = (char)(0x80 | (c >> 12 & 63));
-               *w++ = (char)(0x80 | (c >> 6 & 63)); *w++ = (char)(0x80 | (c & 63)); }
+    return str_utf8_buffer(s, NULL, 0);
+}
+
+/* NSString ranges count UTF-16 units. Constant strings may store Latin-1. */
+#define STR_MAX_UNITS ((UINT32_MAX - 2u) / 2u)
+#define STR_LOCAL_UNITS 256
+
+static void str_copy_bytes(uint16_t *dst, const uint8_t *src, size_t n)
+{
+    for (size_t i = 0; i < n; ++i) dst[i] = src[i];
+}
+
+static void str_copy_view(uint16_t *dst, struct str_view view, size_t start, size_t n)
+{
+    if (!n) return;
+    if (view.units) memmove(dst, view.units + start, n * sizeof *dst);
+    else str_copy_bytes(dst, view.bytes + start, n);
+}
+
+static void str_copy_units(uint16_t *dst, ios_va src, ios_va start, ios_va n)
+{
+    if (n) str_copy_view(dst, str_view_of(src), start, n);
+}
+
+/* Preserve the prefix only for appends. Never resize borrowed literals. */
+static uint16_t *str_reserve(ios_va s, ios_va prefix, ios_va extra)
+{
+    if (prefix > STR_MAX_UNITS || extra > STR_MAX_UNITS - prefix) return NULL;
+    ios_va needed = (prefix + extra + 1) * 2;
+    uint32_t flags = ios_rd32(s + F1);
+    ios_va buf = (flags & STR_OWNED) ? ios_rdp(s + F2) : 0;
+    ios_va cap = buf ? ios_usable_size(buf) : 0;
+    if (cap < needed) {
+        if (prefix && cap <= UINT32_MAX / 2 && cap * 2 > needed) needed = cap * 2;
+        ios_va grown = buf ? ios_realloc(buf, needed) : ios_malloc(needed);
+        if (!grown) return NULL;
+        if (!buf && prefix) str_copy_units(gp(grown), s, 0, prefix);
+        buf = grown;
+        ios_wrp(s + F2, buf);
     }
-    *w = 0;
-    return out;
+    uint16_t *out = gp(buf);
+    if ((flags & STR_OWNED) && !(flags & STR_UTF16)) {
+        /* Expand owned byte strings backwards so unread bytes survive. */
+        const uint8_t *bytes = (const uint8_t *)out;
+        for (size_t i = prefix; i; --i) out[i - 1] = bytes[i - 1];
+    }
+    if (!(flags & STR_OWNED) || !(flags & STR_UTF16))
+        ios_wr32(s + F1, STR_FLAGS | STR_UTF16 | STR_OWNED);
+    return out + prefix;
+}
+
+/* A truncated sequence still emits a single unit. Only a complete
+ * four-byte sequence whose value reaches U+10000 needs a surrogate pair. */
+static size_t str_decoded_length(const uint8_t *src, size_t len)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < len; ++n) {
+        uint8_t c = src[i];
+        if (c < 0xc0) ++i;
+        else if (c < 0xe0) i += 2;
+        else if (c < 0xf0) i += 3;
+        else {
+            if (len - i >= 4 && ((c & 7) || (src[i + 1] & 0x30))) ++n;
+            i += 4;
+        }
+    }
+    return n;
+}
+
+static size_t str_decode_utf8(const uint8_t *src, size_t len, uint16_t *out, size_t capacity)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < len && n < capacity;) {
+        uint32_t c = src[i++];
+        if (c < 0x80) { out[n++] = (uint16_t)c; continue; }
+        if (c < 0xc0) c = 0xfffd;
+        else {
+            uint8_t lead = c;
+            c &= lead < 0xe0 ? 31 : lead < 0xf0 ? 15 : 7;
+            if (i < len) c = (c << 6) | (src[i++] & 63);
+            if (lead >= 0xe0 && i < len) c = (c << 6) | (src[i++] & 63);
+            if (lead >= 0xf0 && i < len) c = (c << 6) | (src[i++] & 63);
+        }
+        if (c >= 0x10000) {
+            if (capacity - n < 2) break;
+            out[n++] = (uint16_t)(0xd800 + ((c - 0x10000) >> 10));
+            c = 0xdc00 + (c & 1023);
+        }
+        out[n++] = (uint16_t)c;
+    }
+    return n;
+}
+
+static int str_write_utf8(ios_va s, ios_va prefix, const char *u, size_t len)
+{
+    if (!s || len > SIZE_MAX / 2) return 0;
+    const uint8_t *src = (const uint8_t *)u;
+    uint16_t *out;
+    size_t n;
+    if (len <= STR_LOCAL_UNITS) {
+        uint16_t local[STR_LOCAL_UNITS];
+        n = str_decode_utf8(src, len, local, len);
+        out = str_reserve(s, prefix, n);
+        if (!out) return 0;
+        memcpy(out, local, n * sizeof *out);
+    } else {
+        /* A mutable string may borrow input from its own allocation.
+         * Preserve that input before str_reserve can move or overwrite it. */
+        uint8_t *copy = NULL;
+        ios_va old = (ios_rd32(s + F1) & STR_OWNED) ? ios_rdp(s + F2) : 0;
+        if (old && (uintptr_t)src - (uintptr_t)gp(old) < ios_usable_size(old)) {
+            copy = malloc(len);
+            if (!copy) return 0;
+            src = memcpy(copy, src, len);
+        }
+        size_t ascii = luna_ascii_prefix(src, len);
+        n = ascii + str_decoded_length(src + ascii, len - ascii);
+        out = str_reserve(s, prefix, n);
+        if (out) {
+            str_copy_bytes(out, src, ascii);
+            n = ascii + str_decode_utf8(src + ascii, len - ascii, out + ascii, n - ascii);
+        }
+        free(copy);
+        if (!out) return 0;
+    }
+    out[n] = 0;
+    ios_wr32(s + F3, prefix + n);
+    return 1;
 }
 
 static void str_set_utf8(ios_va s, const char *u, size_t len)
 {
-    uint16_t *tmp = malloc((len + 1) * 2);
-    ios_va n = 0;
-    for (size_t i = 0; i < len;) {
-        uint8_t b = (uint8_t)u[i];
-        ios_va c, extra;
-        if (b < 0x80) { c = b; extra = 0; }
-        else if (b >= 0xf0) { c = b & 7; extra = 3; }
-        else if (b >= 0xe0) { c = b & 15; extra = 2; }
-        else if (b >= 0xc0) { c = b & 31; extra = 1; }
-        else { c = 0xfffd; extra = 0; }
-        i++;
-        while (extra-- && i < len) c = c << 6 | ((uint8_t)u[i++] & 63);
-        if (c >= 0x10000) {
-            tmp[n++] = (uint16_t)(0xd800 + ((c - 0x10000) >> 10));
-            tmp[n++] = (uint16_t)(0xdc00 + ((c - 0x10000) & 1023));
-        } else tmp[n++] = (uint16_t)c;
-    }
-    ios_va old = ios_rdp(s +F2), flags = ios_rd32(s +F1);
-    ios_va needed=n*2+2;
-    ios_va buf=old && (flags & 0x1000) ? old : 0;
-    if (!buf) buf=ios_malloc(needed);
-    else if (ios_usable_size(buf)<needed) buf=ios_realloc(buf,needed);
-    if (!buf) { free(tmp); return; }
-    tmp[n]=0;
-    memcpy(gp(buf),tmp,needed);
-    free(tmp);
-    ios_wr32(s +F1, STR_FLAGS | STR_UTF16 | 0x1000);
-    ios_wrp(s +F2, buf);
-    ios_wr32(s +F3, n);
+    str_write_utf8(s, 0, u, len);
 }
+
+/* Retain the one-byte layout for Latin-1 and ASCII results. */
+static ios_va str_alloc_storage(ios_va cls, ios_va n, int wide)
+{
+    if (n > STR_MAX_UNITS) return 0;
+    ios_va obj = ios_objc_new_object(cls, 0);
+    if (!obj) return 0;
+    size_t width = wide ? 2 : 1;
+    ios_va buf = ios_malloc((n + 1) * width);
+    if (!buf) { ios_objc_release(NULL, obj); return 0; }
+    memset((uint8_t *)gp(buf) + n * width, 0, width);
+    ios_wr32(obj + F1, STR_FLAGS | STR_OWNED | (wide ? STR_UTF16 : 0));
+    ios_wrp(obj + F2, buf);
+    ios_wr32(obj + F3, n);
+    return obj;
+}
+
+static ios_va str_alloc_units(ios_va cls, ios_va n) { return str_alloc_storage(cls, n, 1); }
+static ios_va str_alloc_ascii(ios_va n) { return str_alloc_storage(cls_string, n, 0); }
 
 static ios_va str_new(const char *u, size_t len, ios_va cls)
 {
     ios_va s = ios_objc_new_object(cls, 0);
-    str_set_utf8(s, u, len);
+    if (s && !str_write_utf8(s, 0, u, len)) {
+        ios_objc_release(NULL, s);
+        return 0;
+    }
     return s;
 }
 
@@ -184,19 +412,88 @@ ios_va ns_string(const char *utf8)
     return ios_objc_autorelease(str_new(utf8, strlen(utf8), cls_string));
 }
 
+static ios_va str_slice(ios_va cls, ios_va src, ios_va start, ios_va n)
+{
+    ios_va len = str_length(src);
+    if (start > len || n > len - start) return 0;
+    int wide = ios_rd32(src + F1) & STR_UTF16;
+    ios_va obj = str_alloc_storage(cls, n, wide);
+    if (obj && n) {
+        size_t width = wide ? 2 : 1;
+        memcpy(gp(ios_rdp(obj + F2)), gp(ios_rdp(src + F2) + start * width), n * width);
+    }
+    return obj;
+}
+
+static int str_matches(struct str_view a, ios_va start, struct str_view b, ios_va n)
+{
+    if (a.units && b.units) return !memcmp(a.units + start, b.units, n * 2);
+    if (a.bytes && b.bytes) return !memcmp(a.bytes + start, b.bytes, n);
+    const uint16_t *wide = a.units ? a.units + start : b.units;
+    const uint8_t *bytes = a.bytes ? a.bytes + start : b.bytes;
+    for (ios_va i = 0; i < n; ++i) if (wide[i] != bytes[i]) return 0;
+    return 1;
+}
+
+static int str_at(ios_va a, ios_va start, ios_va b, ios_va n)
+{
+    return !n || str_matches(str_view_of(a), start, str_view_of(b), n);
+}
+
+static int inside_pair(const uint16_t *u, ios_va i)
+{
+    return (u[i] & 0xfc00) == 0xdc00 && (u[i - 1] & 0xfc00) == 0xd800;
+}
+
+/* Return len when there is no nonempty match. */
+static size_t str_next(const struct str_reader *src, size_t start, const struct str_reader *key)
+{
+    size_t len = src->length, n = key->length;
+    if (!n || n > len || start > len - n) return len;
+    struct str_view a = src->view, b = key->view;
+    uint16_t first = str_unit(b, 0), last = str_unit(b, n - 1);
+    if (a.bytes && (first > 255 || last > 255)) return len;
+    /* Search for the final unit first to skip repeated prefixes. */
+    for (size_t end = start + n - 1; end < len; ++end) {
+        if (a.units) {
+            while (end < len && a.units[end] != last) ++end;
+            if (end == len) return len;
+        } else if (a.bytes[end] != last) {
+            const uint8_t *hit = memchr(a.bytes + end, last, len - end);
+            if (!hit) return len;
+            end = hit - a.bytes;
+        }
+        size_t i = end + 1 - n;
+        if (n > 1 && str_unit(a, i) != first) continue;
+        if (n > 2 && !str_matches(a, i, b, n)) continue;
+        if (a.units && ((i && inside_pair(a.units, i)) ||
+                        (i + n < len && inside_pair(a.units, i + n)))) continue;
+        return i;
+    }
+    return len;
+}
+
 static int str_equal(ios_va a, ios_va b)
 {
     if (a == b) return 1;
-    if (!is_string(a) || !is_string(b) || str_length(a) != str_length(b)) return 0;
-    for (ios_va i = 0; i < str_length(a); i++)
-        if (str_char(a, i) != str_char(b, i)) return 0;
-    return 1;
+    if (!is_string(a) || !is_string(b)) return 0;
+    ios_va n = str_length(a);
+    return n == str_length(b) && str_at(a, 0, b, n);
 }
 
 static uint32_t str_hash(ios_va s)
 {
     uint32_t h = 5381;
-    for (ios_va i = 0; i < str_length(s); i++) h = h * 33 + str_char(s, i);
+    ios_va n = str_length(s);
+    if (!n) return h;
+    const void *data = gp(ios_rdp(s + F2));
+    if (ios_rd32(s + F1) & STR_UTF16) {
+        const uint16_t *units = data;
+        for (ios_va i = 0; i < n; ++i) h = h * 33 + units[i];
+    } else {
+        const uint8_t *bytes = data;
+        for (ios_va i = 0; i < n; ++i) h = h * 33 + bytes[i];
+    }
     return h;
 }
 
@@ -211,6 +508,8 @@ static ios_va num_new(int is_float, int64_t i, double d)
     h->u.num.d = is_float ? d : (double)i;
     return ios_objc_autorelease(n);
 }
+
+ios_va ns_number_double(double value) { return num_new(1, 0, value); }
 
 static int is_number(ios_va o) { struct hobj *h = H(o); return h && h->kind == K_NUMBER && ios_objc_is_kind_of(o, "NSNumber"); }
 
@@ -235,9 +534,10 @@ static int describe(ios_va obj, char *buf, size_t cap)
 {
     if (!obj) return snprintf(buf, cap, "(null)");
     if (is_string(obj)) {
-        char *u = ns_utf8(obj);
-        int n = snprintf(buf, cap, "%s", u);
-        free(u);
+        char local[128];
+        char *u = str_utf8_buffer(obj, local, sizeof local);
+        int n = u ? snprintf(buf, cap, "%s", u) : -1;
+        if (u != local) free(u);
         return n;
     }
     if (is_number(obj)) {
@@ -252,13 +552,46 @@ static int describe(ios_va obj, char *buf, size_t cap)
 
 /* ---- arrays ------------------------------------------------------------------- */
 
-static void arr_add(struct hobj *h, ios_va item)
+/* Two inline elements fit in the existing object union. For bulk copies
+ * allocate the exact initial size, then grow geometrically on mutation. */
+static int arr_reserve(struct hobj *h, ios_va extra)
 {
-    if (h->u.arr.n == h->u.arr.cap) {
-        h->u.arr.cap = h->u.arr.cap ? h->u.arr.cap * 2 : 8;
-        h->u.arr.item = realloc(h->u.arr.item, h->u.arr.cap * sizeof(ios_va));
-    }
+    if (!h || extra > SIZE_MAX / sizeof(ios_va) - h->u.arr.n) return 0;
+    ios_va cap = h->u.arr.n + extra;
+    if (cap <= h->u.arr.cap) return 1;
+    if (h->u.arr.n && cap < h->u.arr.cap * 2 && h->u.arr.cap <= SIZE_MAX / sizeof(ios_va) / 2)
+        cap = h->u.arr.cap * 2;
+    int small = h->u.arr.item == h->u.arr.small;
+    ios_va *items = realloc(small ? NULL : h->u.arr.item, cap * sizeof *items);
+    if (!items) return 0;
+    if (small) memcpy(items, h->u.arr.small, h->u.arr.n * sizeof *items);
+    h->u.arr.item = items;
+    h->u.arr.cap = cap;
+    return 1;
+}
+
+static int arr_add(struct hobj *h, ios_va item)
+{
+    if (!h || (h->u.arr.n == h->u.arr.cap && !arr_reserve(h, 1))) return 0;
     h->u.arr.item[h->u.arr.n++] = ios_objc_retain(item);
+    return 1;
+}
+
+static void arr_extend(struct hobj *dst, const struct hobj *src, ios_va start, ios_va count)
+{
+    if (!src || start >= src->u.arr.n) return;
+    if (count > src->u.arr.n - start) count = src->u.arr.n - start;
+    if (!arr_reserve(dst, count)) return;
+    /* Read the source pointer after growing: src and dst can be identical. */
+    for (ios_va i = 0; i < count; ++i)
+        dst->u.arr.item[dst->u.arr.n++] = ios_objc_retain(src->u.arr.item[start + i]);
+}
+
+static void arr_guest_items(struct hobj *h, ios_va guest, ios_va count)
+{
+    if (!arr_reserve(h, count)) return;
+    for (ios_va i = 0; i < count; ++i)
+        h->u.arr.item[h->u.arr.n++] = ios_objc_retain(ios_rdp(guest + W * i));
 }
 
 static ios_va arr_new(ios_va cls) { return hobj_new(K_ARRAY, cls); }
@@ -268,13 +601,85 @@ static struct hobj *arr_of(ios_va o)
     return h && h->kind == K_ARRAY ? h : NULL;
 }
 
+static ios_va arr_find(const struct hobj *h, ios_va key)
+{
+    for (ios_va i = 0; h && i < h->u.arr.n; ++i)
+        if (obj_equal(h->u.arr.item[i], key)) return i;
+    return UINT64_MAX;
+}
+
+static void arr_clear(struct hobj *h, int keep_storage)
+{
+    if (!h) return;
+    for (ios_va i = 0; i < h->u.arr.n; ++i) ios_objc_release(NULL, h->u.arr.item[i]);
+    h->u.arr.n = 0;
+    if (!keep_storage && h->u.arr.item != h->u.arr.small) {
+        free(h->u.arr.item);
+        arr_init(h);
+    }
+}
+
 /* ---- dictionaries -------------------------------------------------------------- */
+
+/* Large dictionaries keep one filter byte per key after the value array.
+ * Zero means compare normally (mutable strings, numbers and other objects). */
+enum { DICT_TAG_MIN = 16 };
+
+static uint8_t *dict_tags(struct hobj *h)
+{
+    return h->u.dict.cap >= DICT_TAG_MIN ? (uint8_t *)(h->u.dict.val + h->u.dict.cap) : NULL;
+}
+
+static uint8_t dict_tag(ios_va key)
+{
+    if (!is_string(key) || ios_objc_is_kind_of(key, "NSMutableString")) return 0;
+    uint32_t hash = str_hash(key);
+    return 1 + hash % 255;
+}
 
 static int dict_index(struct hobj *h, ios_va key)
 {
-    for (ios_va i = 0; i < h->u.dict.n; i++)
+    const uint8_t *tags = dict_tags(h);
+    uint8_t tag = tags && is_string(key) ? 1 + str_hash(key) % 255 : 0;
+    size_t n = h->u.dict.n;
+    /* Zero tags must participate in the same order as exact tag matches. */
+    if (tags && (!tag || !memchr(tags, 0, n))) {
+        const uint8_t *end = tags + n;
+        for (const uint8_t *p = tags; (p = memchr(p, tag, end - p)); ++p) {
+            size_t i = p - tags;
+            if (obj_equal(h->u.dict.key[i], key)) return (int)i;
+        }
+        return -1;
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        if (tags && tags[i] && tags[i] != tag) continue;
         if (obj_equal(h->u.dict.key[i], key)) return (int)i;
+    }
     return -1;
+}
+
+static int dict_reserve(struct hobj *h, size_t cap)
+{
+    if (cap <= h->u.dict.cap) return 1;
+    if (cap > INT32_MAX || cap > SIZE_MAX / (2 * sizeof(ios_va) + 1)) return 0;
+    size_t n = h->u.dict.n;
+    int small = h->u.dict.key == h->u.dict.small;
+    size_t bytes = 2 * cap * sizeof(ios_va) + (cap >= DICT_TAG_MIN ? cap : 0);
+    ios_va *items = realloc(small ? NULL : h->u.dict.key, bytes);
+    if (!items) return 0;
+    /* Move the tags first: the expanded value array may overlap their old location. */
+    size_t old_cap = h->u.dict.cap;
+    if (old_cap >= DICT_TAG_MIN) memmove(items + 2 * cap, items + 2 * old_cap, n);
+    if (small && n) items[0] = h->u.dict.small[0];
+    if (n) memmove(items + cap, small ? h->u.dict.small + 1 : items + old_cap,
+                   n * sizeof *items);
+    h->u.dict.key = items;
+    h->u.dict.val = items + cap;
+    h->u.dict.cap = cap;
+    uint8_t *tags = dict_tags(h);
+    if (tags && old_cap < DICT_TAG_MIN)
+        for (size_t i = 0; i < n; ++i) tags[i] = dict_tag(items[i]);
+    return 1;
 }
 
 static void dict_set(struct hobj *h, ios_va key, ios_va val)
@@ -286,13 +691,13 @@ static void dict_set(struct hobj *h, ios_va key, ios_va val)
         h->u.dict.val[i] = val;
         return;
     }
-    if (h->u.dict.n == h->u.dict.cap) {
-        h->u.dict.cap = h->u.dict.cap ? h->u.dict.cap * 2 : 8;
-        h->u.dict.key = realloc(h->u.dict.key, h->u.dict.cap * sizeof(ios_va));
-        h->u.dict.val = realloc(h->u.dict.val, h->u.dict.cap * sizeof(ios_va));
-    }
-    h->u.dict.key[h->u.dict.n] = ios_objc_retain(key);
-    h->u.dict.val[h->u.dict.n++] = ios_objc_retain(val);
+    size_t n = h->u.dict.n;
+    if (n == h->u.dict.cap && !dict_reserve(h, n + (n + 1) / 2)) return;
+    uint8_t *tags = dict_tags(h);
+    if (tags) tags[n] = dict_tag(key);
+    h->u.dict.key[n] = ios_objc_retain(key);
+    h->u.dict.val[n] = ios_objc_retain(val);
+    ++h->u.dict.n;
 }
 
 static struct hobj *dict_of(ios_va o)
@@ -303,14 +708,65 @@ static struct hobj *dict_of(ios_va o)
 
 /* ---- data ----------------------------------------------------------------------- */
 
-static void data_set(struct hobj *h, const void *p, ios_va n)
+/* Host-only data stays compact. Once bytes are exposed, the guest allocation
+ * becomes the backing store so mutableBytes writes are visible to both sides. */
+static void data_clear(struct hobj *h)
 {
-    if (n > h->u.data.cap) {
+    if (h->u.data.guest) ios_free(h->u.data.guest);
+    else free(h->u.data.p);
+    memset(&h->u.data, 0, sizeof h->u.data);
+}
+
+static int data_reserve(struct hobj *h, ios_va n)
+{
+    if (!h || h->kind != K_DATA || n > PTRDIFF_MAX || (!ios_guest64 && n >= UINT32_MAX)) return 0;
+    if (n <= h->u.data.cap) return 1;
+    ios_va cap = h->u.data.cap;
+    if (cap <= UINT32_MAX / 2 && cap * 2 > n) n = cap * 2;
+    if (h->u.data.guest) {
+        ios_va g = ios_realloc(h->u.data.guest, n);
+        if (!g) return 0;
+        h->u.data.guest = g;
+        h->u.data.p = gp(g);
+        h->u.data.cap = ios_usable_size(g);
+    } else {
+        uint8_t *p = realloc(h->u.data.p, n);
+        if (!p) return 0;
+        h->u.data.p = p;
         h->u.data.cap = n;
-        h->u.data.p = realloc(h->u.data.p, n ? n : 1);
     }
-    if (n && p) memcpy(h->u.data.p, p, n);
+    return 1;
+}
+
+static int data_set(struct hobj *h, const void *p, ios_va n)
+{
+    if (!data_reserve(h, n)) return 0;
+    if (n && p) memmove(h->u.data.p, p, n);
     h->u.data.n = n;
+    return 1;
+}
+
+static void data_resize(struct hobj *h, ios_va n)
+{
+    if (!h || h->kind != K_DATA) return;
+    if (!n) { data_clear(h); return; }
+    if (!data_reserve(h, n)) return;
+    if (n > h->u.data.n) memset(h->u.data.p + h->u.data.n, 0, n - h->u.data.n);
+    h->u.data.n = n;
+}
+
+static void data_append(struct hobj *h, const void *bytes, ios_va n)
+{
+    if (!h || h->kind != K_DATA || !bytes || !n) return;
+    ios_va old = h->u.data.n;
+    if (n > PTRDIFF_MAX - old) return;
+    /* appendData:self and subranges of mutableBytes may move on growth. */
+    uintptr_t offset = (uintptr_t)bytes - (uintptr_t)h->u.data.p;
+    if (offset < h->u.data.cap && (offset >= old || n > old - offset)) return;
+    if (!data_reserve(h, old + n)) return;
+    if (offset < old) bytes = h->u.data.p + offset;
+    memcpy(h->u.data.p + old, bytes, n);
+    h->u.data.n = old + n;
 }
 
 /* ---- NSObject ---------------------------------------------------------------------- */
@@ -330,11 +786,14 @@ static void m_release(ios_reg *r) { ios_objc_release(r, r[0]); }
 static void m_autorelease(ios_reg *r) { ios_objc_autorelease(r[0]); }
 static void dict_clear(struct hobj *h)
 {
-    while (h && h->u.dict.n) {
+    if (!h) return;
+    while (h->u.dict.n) {
         ios_va i=--h->u.dict.n;
         ios_objc_release(NULL,h->u.dict.key[i]);
         ios_objc_release(NULL,h->u.dict.val[i]);
     }
+    if (h->u.dict.key != h->u.dict.small) free(h->u.dict.key);
+    dict_init(h);
 }
 static void d_remove_all(ios_reg *r) { dict_clear(dict_of(r[0])); }
 static void m_dealloc(ios_reg *r)
@@ -345,19 +804,16 @@ static void m_dealloc(ios_reg *r)
     if (h && h->guest == obj && !is_string(obj)) {   /* H() verifies the back pointer */
         switch (h->kind) {
         case K_ARRAY:
-            for (ios_va i = 0; i < h->u.arr.n; i++) ios_objc_release(NULL, h->u.arr.item[i]);
-            free(h->u.arr.item);
+            arr_clear(h, 0);
             break;
         case K_DICT:
             dict_clear(h);
-            free(h->u.dict.key);
-            free(h->u.dict.val);
             break;
         case K_FILE_URL:
             ios_objc_release(NULL,h->u.url.path); ios_objc_release(NULL,h->u.url.text);
             ios_objc_release(NULL,h->u.url.host); ios_objc_release(NULL,h->u.url.scheme);
             break;
-        case K_DATA: free(h->u.data.p); break;
+        case K_DATA: data_clear(h); break;
         case K_CSET: ios_objc_release(NULL, h->u.url.text); break;
         case K_EXCEPTION:
             ios_objc_release(NULL,h->u.url.path); ios_objc_release(NULL,h->u.url.text); ios_objc_release(NULL,h->u.url.host);
@@ -373,7 +829,7 @@ static void m_dealloc(ios_reg *r)
             obj_free = realloc(obj_free, obj_free_cap * sizeof *obj_free);
         }
         obj_free[obj_free_n++] = id;
-    } else if (is_string(obj) && (ios_rd32(obj +F1) & 0x1000)) {
+    } else if (is_string(obj) && (ios_rd32(obj +F1) & STR_OWNED)) {
         ios_free(ios_rdp(obj +F2));
     }
     ios_free(obj - (ios_guest64 ? 16u : 8u));
@@ -420,28 +876,67 @@ static void s_stringWithUTF8(ios_reg *r)
     r[0] = ios_objc_autorelease(str_new(u, strlen(u), r[0] == ios_objc_class("NSMutableString") ? cls_mstring : cls_string));
 }
 static void s_string(ios_reg *r) { r[0] = ios_objc_autorelease(str_new("", 0, r[0])); }
-static void s_format_into(ios_va self, const char *fmt, const ios_reg *r, ios_va first)
+/* Foundation limits formatted output to 65535 bytes. Only messages over 255 bytes
+ * need heap storage. Both formatters restart from the original guest args. */
+struct formatted_text {
+    char local[256];
+    char *text;
+    size_t length;
+};
+
+static void format_release(struct formatted_text *out)
 {
-    char *buf = malloc(65536);
-    int n = ios_host_format(buf, 65536, fmt, r, first);
-    str_set_utf8(self, buf, n < 65536 ? (size_t)n : 65535);
-    free(buf);
+    if (out->text != out->local) free(out->text);
+}
+
+static bool foundation_format(struct formatted_text *out, const ios_reg *r, unsigned index, bool list)
+{
+    char local[128];
+    char *fmt = str_utf8_buffer(r[index], local, sizeof local);
+    if (!fmt) return false;
+    size_t cap = sizeof out->local;
+    out->text = out->local;
+    int n;
+    for (;;) {
+        n = list ? ios_host_vformat(out->text, cap, fmt, r[index + 1])
+                 : ios_host_format(out->text, cap, fmt, r, index + 1);
+        if (n < 0 || (size_t)n < cap || out->text != out->local) break;
+        cap = n < 65536 ? (size_t)n + 1 : 65536;
+        out->text = malloc(cap);
+        if (!out->text) break;
+    }
+    if (fmt != local) free(fmt);
+    if (!out->text) return false;
+    if (n < 0) {
+        format_release(out);
+        return false;
+    }
+    out->length = (size_t)n < cap ? (size_t)n : cap - 1;
+    return true;
+}
+
+static void s_format_into(ios_va self, ios_va prefix, const ios_reg *r, bool list)
+{
+    struct formatted_text out;
+    if (!foundation_format(&out, r, 2, list)) return;
+    str_write_utf8(self, prefix, out.text, out.length);
+    format_release(&out);
 }
 static void s_stringWithFormat(ios_reg *r)
 {
-    char *fmt = ns_utf8(r[2]);
     ios_va s = ios_objc_new_object(r[0], 0);
-    s_format_into(s, fmt, r, 3);
-    free(fmt);
+    s_format_into(s, 0, r, false);
     r[0] = ios_objc_autorelease(s);
 }
 /* There is no unwinder behind an Objective-C exception, so +raise:format: reports the reason and ends the run. */
 static void exception_raise_format(ios_reg *r)
 {
-    char *name = ns_utf8(r[2]), *fmt = ns_utf8(r[3]), *buf = malloc(65536);
-    ios_host_format(buf, 65536, fmt, r, 4);
-    fprintf(stderr, "[ios] *** NSException %s: %s (lr=%#llx)\n", name, buf, (unsigned long long)r[14]);
-    free(name); free(fmt); free(buf);
+    struct formatted_text out;
+    bool formatted = foundation_format(&out, r, 3, false);
+    char *name = ns_utf8(r[2]);
+    fprintf(stderr, "[ios] *** NSException %s: %s (lr=%#llx)\n", name ? name : "", formatted ? out.text : "", (unsigned long long)r[14]);
+    free(name);
+    if (formatted) format_release(&out);
     ios_host_jump(0xffffffffu);
 }
 /* Compiler-made constant literals (iOS 14+): the object lives in the app's data and has no host header, so every
@@ -510,62 +1005,56 @@ static void scan_init(ios_reg *r)
     scanner_init(o, r[2]);
     r[0] = o;
 }
+static ios_va scan_nonspace(ios_va s, ios_va i, ios_va n)
+{
+    if (i >= n) return i;
+    struct str_view v = str_view_of(s);
+    while (i < n) {
+        uint16_t c = str_unit(v, i);
+        if (c != ' ' && (c < 9 || c > 13)) break;
+        ++i;
+    }
+    return i;
+}
 static void scan_skip(struct hobj *h)
 {
-    ios_va s = (ios_va)h->u.num.i, n = str_length(s);
-    while (h->pos < n) {
-        ios_va c = str_char(s, h->pos);
-        if (!(c == ' ' || c == '\t' || (c >= 10 && c <= 13))) break;
-        h->pos++;
-    }
+    ios_va s = h->u.num.i;
+    h->pos = scan_nonspace(s, h->pos, str_length(s));
 }
 static void scan_string(ios_reg *r)               /* scanString:intoString: */
 {
     struct hobj *h = scanner_of(r[0]);
     if (!h) { r[0] = 0; return; }
     scan_skip(h);
-    ios_va s = (ios_va)h->u.num.i, n = str_length(s), m = str_length(r[2]), i;
-    if (h->pos + m > n) { r[0] = 0; return; }
-    for (i = 0; i < m; i++) if (str_char(s, h->pos + i) != str_char(r[2], i)) { r[0] = 0; return; }
+    ios_va s = (ios_va)h->u.num.i, n = str_length(s), m = str_length(r[2]);
+    if (h->pos > n || m > n - h->pos || !str_at(s, h->pos, r[2], m)) { r[0] = 0; return; }
     h->pos += m;
     if (r[3]) ios_wrp(r[3], r[2]);
     r[0] = 1;
-}
-static ios_va scan_substring(ios_va s, ios_va from, ios_va to)
-{
-    uint16_t *u = g_new(uint16_t, to - from + 1);
-    for (ios_va i = from; i < to; i++) u[i - from] = (uint16_t)str_char(s, i);
-    char *utf8 = g_utf16_to_utf8(u, to - from, NULL, NULL, NULL);
-    ios_va r = ns_string(utf8 ? utf8 : "");
-    g_free(utf8); g_free(u);
-    return r;
 }
 static void scan_up_to_string(ios_reg *r)         /* scanUpToString:intoString: */
 {
     struct hobj *h = scanner_of(r[0]);
     if (!h) { r[0] = 0; return; }
     scan_skip(h);
-    ios_va s = (ios_va)h->u.num.i, n = str_length(s), m = str_length(r[2]), from = h->pos, i = from;
-    for (; i < n; i++) {
-        ios_va k = 0;
-        while (k < m && i + k < n && str_char(s, i + k) == str_char(r[2], k)) k++;
-        if (k == m && m) break;
-    }
-    if (i == from) { r[0] = 0; return; }
+    ios_va s = (ios_va)h->u.num.i, from = h->pos;
+    struct str_reader src = str_reader(s), key = str_reader(r[2]);
+    ios_va i = str_next(&src, from, &key);
+    if (i <= from) { r[0] = 0; return; }
     h->pos = i;
-    if (r[3]) ios_wrp(r[3], scan_substring(s, from, i));
+    if (r[3]) ios_wrp(r[3], ios_objc_autorelease(str_slice(cls_string, s, from, i - from)));
     r[0] = 1;
 }
 static void scan_up_to_set(ios_reg *r, int stop_in_set)
 {
     struct hobj *h = scanner_of(r[0]);
     if (!h) { r[0] = 0; return; }
-    if (!stop_in_set == 0) scan_skip(h);
+    if (stop_in_set) scan_skip(h);
     ios_va s = (ios_va)h->u.num.i, n = str_length(s), from = h->pos, i = from;
     while (i < n && (cset_has(r[2], str_char(s, i)) != 0) != (stop_in_set != 0)) i++;
     if (i == from) { r[0] = 0; return; }
     h->pos = i;
-    if (r[3]) ios_wrp(r[3], scan_substring(s, from, i));
+    if (r[3]) ios_wrp(r[3], ios_objc_autorelease(str_slice(cls_string, s, from, i - from)));
     r[0] = 1;
 }
 static void scan_up_to_chars(ios_reg *r) { scan_up_to_set(r, 1); }
@@ -577,12 +1066,18 @@ static void scan_number(ios_reg *r, int width, int is_double)
     scan_skip(h);
     ios_va s = (ios_va)h->u.num.i, n = str_length(s), i = h->pos, k = 0;
     char buf[64];
-    if (i < n && (str_char(s, i) == '-' || str_char(s, i) == '+')) buf[k++] = (char)str_char(s, i++);
-    ios_va digits = 0;
-    while (i < n && k < 60 && ((str_char(s, i) >= '0' && str_char(s, i) <= '9') || (is_double && str_char(s, i) == '.'))) {
-        buf[k++] = (char)str_char(s, i++); digits++;
+    if (i >= n) { r[0] = 0; return; }
+    struct str_view v = str_view_of(s);
+    uint16_t first = str_unit(v, i);
+    if (first == '-' || first == '+') { buf[k++] = (char)first; ++i; }
+    ios_va start = i;
+    while (i < n && k < 60) {
+        uint16_t c = str_unit(v, i);
+        if ((c < '0' || c > '9') && !(is_double && c == '.')) break;
+        buf[k++] = (char)c;
+        ++i;
     }
-    if (!digits) { r[0] = 0; return; }
+    if (i == start) { r[0] = 0; return; }
     buf[k] = 0;
     h->pos = i;
     if (r[2]) {
@@ -622,13 +1117,8 @@ static void scan_at_end(ios_reg *r)
 {
     struct hobj *h = scanner_of(r[0]);
     if (!h) { r[0] = 1; return; }
-    ios_va s = (ios_va)h->u.num.i, n = str_length(s), i = h->pos;
-    while (i < n) {
-        ios_va c = str_char(s, i);
-        if (!(c == ' ' || c == '\t' || (c >= 10 && c <= 13))) break;
-        i++;
-    }
-    r[0] = i >= n;
+    ios_va s = h->u.num.i, n = str_length(s);
+    r[0] = scan_nonspace(s, h->pos, n) >= n;
 }
 static void scan_location(ios_reg *r) { struct hobj *h = scanner_of(r[0]); r[0] = h ? h->pos : 0; }
 static void scan_set_location(ios_reg *r) { struct hobj *h = scanner_of(r[0]); if (h) h->pos = r[2]; }
@@ -675,37 +1165,39 @@ static void crashlytics_shared(ios_reg *r)
 }
 static void s_initWithFormat(ios_reg *r)
 {
-    char *fmt = ns_utf8(r[2]);
-    s_format_into(r[0], fmt, r, 3);
-    free(fmt);
+    s_format_into(r[0], 0, r, false);
 }
 static void s_initWithFormatArgs(ios_reg *r)
 {
-    char *fmt = ns_utf8(r[2]);
-    char *buf = malloc(65536);
-    int n = ios_host_vformat(buf, 65536, fmt, r[3]);
-    str_set_utf8(r[0], buf, n < 65536 ? (size_t)n : 65535);
-    free(buf);
-    free(fmt);
+    s_format_into(r[0], 0, r, true);
 }
 static void s_UTF8String(ios_reg *r)
 {
-    char *u = ns_utf8(r[0]);
-    ios_va g = ios_malloc((ios_va)strlen(u) + 1);
-    memcpy(gp(g), u, strlen(u) + 1);
-    free(u);
-    ios_objc_autorelease_raw(g);
+    size_t n = str_utf8_length(r[0]);
+    ios_va g = ios_malloc(n + 1);
+    if (g) {
+        char *out = gp(g);
+        out[str_encode_utf8(r[0], out, n)] = 0;
+        ios_objc_autorelease_raw(g);
+    }
     r[0] = g;
 }
 static void s_length(ios_reg *r) { r[0] = str_length(r[0]); }
 static void s_characterAtIndex(ios_reg *r) { r[0] = str_char(r[0], r[2]); }
 static void s_isEqualToString(ios_reg *r) { r[0] = str_equal(r[0], r[2]); }
-static const uint16_t *str_utf16(ios_va obj, ios_va len, uint16_t **storage)
+static bool str_is_ascii(struct str_reader s)
 {
-    if (ios_rd32(obj +F1) & STR_UTF16) return gp(ios_rdp(obj +F2));
-    *storage = g_try_new(uint16_t, len ? len : 1);
-    if (*storage)
-        for (ios_va i = 0; i < len; i++) (*storage)[i] = str_char(obj, i);
+    if (s.view.bytes) return luna_ascii_prefix(s.view.bytes, s.length) == s.length;
+    for (size_t i = 0; i < s.length; ++i)
+        if (s.view.units[i] >= 128) return false;
+    return true;
+}
+
+static const uint16_t *str_utf16(struct str_reader s, uint16_t **storage)
+{
+    if (s.view.units) return s.view.units;
+    *storage = g_try_new(uint16_t, s.length ? s.length : 1);
+    if (*storage) str_copy_bytes(*storage, s.view.bytes, s.length);
     return *storage;
 }
 
@@ -725,9 +1217,22 @@ static char *fold_utf16_segment(const uint16_t *s, ios_va len)
 
 static void s_caseInsensitiveCompare(ios_reg *r)
 {
-    ios_va na = str_length(r[0]), nb = str_length(r[2]);
+    struct str_reader lhs = str_reader(r[0]), rhs = str_reader(r[2]);
+    size_t na = lhs.length, nb = rhs.length;
+    /* Check both strings before comparing so invalid UTF-16 still takes
+     * the Unicode error path, even after a mismatched ASCII prefix. */
+    if (str_is_ascii(lhs) && str_is_ascii(rhs)) {
+        for (size_t i = 0; i < na && i < nb; ++i) {
+            unsigned x = str_unit(lhs.view, i), y = str_unit(rhs.view, i);
+            if (x - 'A' < 26) x += 32;
+            if (y - 'A' < 26) y += 32;
+            if (x != y) { r[0] = (ios_va)((x > y) - (x < y)); return; }
+        }
+        r[0] = (ios_va)((na > nb) - (na < nb));
+        return;
+    }
     uint16_t *ta = NULL, *tb = NULL;
-    const uint16_t *a = str_utf16(r[0], na, &ta), *b = str_utf16(r[2], nb, &tb);
+    const uint16_t *a = str_utf16(lhs, &ta), *b = str_utf16(rhs, &tb);
     int cmp = 0;
     int failed = !a || !b;
     /* GLib's string operations stop at NUL, which NSString can store. */
@@ -754,148 +1259,190 @@ static void s_caseInsensitiveCompare(ios_reg *r)
 }
 static void s_hasPrefix(ios_reg *r)
 {
-    char *a = ns_utf8(r[0]), *b = ns_utf8(r[2]);
-    r[0] = !strncmp(a, b, strlen(b));
-    free(a); free(b);
+    if (!r[2]) { r[0] = 0; return; }
+    ios_va len = str_length(r[0]), n = str_length(r[2]);
+    r[0] = n <= len && str_at(r[0], 0, r[2], n);
 }
 static void s_hasSuffix(ios_reg *r)
 {
-    char *a = ns_utf8(r[0]), *b = ns_utf8(r[2]);
-    size_t la = strlen(a), lb = strlen(b);
-    r[0] = lb <= la && !strcmp(a + la - lb, b);
-    free(a); free(b);
+    if (!r[2]) { r[0] = 0; return; }
+    ios_va len = str_length(r[0]), n = str_length(r[2]);
+    r[0] = n <= len && str_at(r[0], len - n, r[2], n);
 }
-static void s_lowercase(ios_reg *r)
+/* Preserve non-ASCII units and embedded NULs when changing ASCII case. */
+static void str_ascii_case(ios_reg *r, uint16_t first)
 {
-    char *a = ns_utf8(r[0]);
-    for (char *p = a; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 32;
-    r[0] = ns_string(a);
-    free(a);
+    ios_va n = str_length(r[0]);
+    ios_va obj = str_slice(cls_string, r[0], 0, n);
+    if (obj && n) {
+        void *out = gp(ios_rdp(obj + F2));
+        if (ios_rd32(obj + F1) & STR_UTF16) {
+            uint16_t *units = out;
+            for (size_t i = 0; i < n; ++i)
+                if ((unsigned)(units[i] - first) < 26) units[i] ^= 0x20;
+        } else {
+            uint8_t *bytes = out;
+            for (size_t i = 0; i < n; ++i)
+                if ((unsigned)(bytes[i] - first) < 26) bytes[i] ^= 0x20;
+        }
+    }
+    r[0] = ios_objc_autorelease(obj);
 }
-static void s_intValue(ios_reg *r) { char *a = ns_utf8(r[0]); r[0] = (ios_va)atoi(a); free(a); }
-static void s_floatValue(ios_reg *r) { char *a = ns_utf8(r[0]); float f = (float)atof(a); free(a); memcpy(&r[0], &f, 4); }
-static void s_doubleValue(ios_reg *r)
+static void s_lowercase(ios_reg *r) { str_ascii_case(r, 'A'); }
+static void s_uppercase(ios_reg *r) { str_ascii_case(r, 'a'); }
+/* libc needs only the first token. Keep its full parsing rules for long
+ * tokens and non-ASCII text, including locale-dependent decimal points. */
+static char *str_number_token(ios_va s, char *local, size_t capacity)
 {
-    char *a = ns_utf8(r[0]);
-    double d = atof(a);
-    free(a);
-    ios_ret_double(r, d);
+    struct str_reader reader = str_reader(s);
+    size_t n = 0;
+    for (size_t i = 0; i < reader.length; ++i) {
+        uint16_t c = str_unit(reader.view, i);
+        if (!c) break;
+        if (c >= 128 || n == capacity - 1) return ns_utf8(s);
+        if (c == ' ' || (c >= '\t' && c <= '\r')) {
+            if (n) break;
+            continue;
+        }
+        local[n++] = (char)c;
+    }
+    local[n] = 0;
+    return local;
 }
-static void s_appendPath(ios_reg *r)
+
+static void s_longLongValue(ios_reg *r)
 {
-    char *a = ns_utf8(r[0]), *b = ns_utf8(r[2]);
-    size_t la = strlen(a);
-    char *out = malloc(la + strlen(b) + 2);
-    sprintf(out, "%s%s%s", a, la && a[la - 1] != '/' ? "/" : "", b);
-    r[0] = ns_string(out);
-    free(a); free(b); free(out);
+    char local[64];
+    char *text = str_number_token(r[0], local, sizeof local);
+    r[0] = text ? (ios_va)strtoll(text, NULL, 10) : 0;
+    if (text != local) free(text);
 }
+
+static void s_intValue(ios_reg *r)
+{
+    s_longLongValue(r);
+    r[0] = (ios_va)(int)r[0];
+}
+
+static double str_double(ios_va s)
+{
+    char local[64];
+    char *text = str_number_token(s, local, sizeof local);
+    double value = text ? atof(text) : 0;
+    if (text != local) free(text);
+    return value;
+}
+
+static void s_floatValue(ios_reg *r) { ios_ret_float(r, (float)str_double(r[0])); }
+static void s_doubleValue(ios_reg *r) { ios_ret_double(r, str_double(r[0])); }
+/* Append a span to a fresh result whose width is known before allocation. */
+static uint8_t *str_emit(uint8_t *out, int wide, struct str_view src, size_t start, size_t n)
+{
+    if (!n) return out;
+    if (wide) str_copy_view((uint16_t *)out, src, start, n);
+    else memcpy(out, src.bytes + start, n);
+    return out + n * (wide ? 2 : 1);
+}
+
+static void str_concat(ios_reg *r, uint8_t separator)
+{
+    struct str_reader a = str_reader(r[0]), b = str_reader(r[2]);
+    size_t n = a.length;
+    if (separator == '/' && (!n || str_unit(a.view, n - 1) == '/')) separator = 0;
+    ios_va total = (ios_va)n + b.length + (separator != 0);
+    int wide = a.view.units || b.view.units;
+    ios_va obj = str_alloc_storage(cls_string, total, wide);
+    if (obj) {
+        uint8_t *out = str_emit(gp(ios_rdp(obj + F2)), wide, a.view, 0, n);
+        if (separator) out = str_emit(out, wide, (struct str_view){.bytes = &separator}, 0, 1);
+        str_emit(out, wide, b.view, 0, b.length);
+    }
+    r[0] = ios_objc_autorelease(obj);
+}
+static void s_appendPath(ios_reg *r) { str_concat(r, '/'); }
+static void s_appendPathExtension(ios_reg *r) { str_concat(r, '.'); }
+static void s_stringByAppendingString(ios_reg *r) { str_concat(r, 0); }
 static void s_with_string(ios_reg *r)
 {
-    ios_va src=r[2], n=str_length(src);
-    ios_va obj=ios_objc_new_object(r[0],0);
-    ios_va buf=ios_malloc(n*2+2);
-    if (!buf) { ios_objc_release(NULL,obj); r[0]=0; return; }
-    uint16_t *out=gp(buf);
-    if (ios_rd32(src+F1)&STR_UTF16) memcpy(out,gp(ios_rdp(src+F2)),n*2);
-    else for (ios_va i=0; i<n; i++) out[i]=str_char(src,i);
-    out[n]=0;
-    ios_wr32(obj+F1,STR_FLAGS|STR_UTF16|0x1000);
-    ios_wrp(obj+F2,buf); ios_wr32(obj+F3,n);
-    r[0]=ios_objc_autorelease(obj);
+    r[0] = ios_objc_autorelease(str_slice(r[0], r[2], 0, str_length(r[2])));
 }
 static void s_init_capacity(ios_reg *r)
 {
-    ios_va capacity=r[2];
-    if (capacity>(UINT32_MAX-2)/2) capacity=0;
-    ios_va buf=ios_malloc(capacity*2+2);
-    if (!buf) { ios_objc_release(NULL,r[0]); r[0]=0; return; }
-    *(uint16_t *)gp(buf)=0;
-    ios_wr32(r[0]+F1,STR_FLAGS|STR_UTF16|0x1000);
-    ios_wrp(r[0]+F2,buf);
-    ios_wr32(r[0]+F3,0);
+    uint16_t *out = str_reserve(r[0], 0, r[2] <= STR_MAX_UNITS ? r[2] : 0);
+    if (!out) { ios_objc_release(NULL, r[0]); r[0] = 0; return; }
+    out[0] = 0;
+    ios_wr32(r[0] + F3, 0);
 }
 static void s_appendString(ios_reg *r)
 {
-    ios_va self=r[0], src=r[2], n=str_length(self), extra=str_length(src);
-    if (!extra || (uint64_t)n+extra>(UINT32_MAX-2)/2) return;
-    ios_va buf=ios_rdp(self+F2), needed=(n+extra+1)*2;
-    ios_va cap=buf ? ios_usable_size(buf) : 0;
-    if (cap<needed) {
-        if (cap<=UINT32_MAX/2 && cap*2>needed) needed=cap*2;
-        buf=buf ? ios_realloc(buf,needed) : ios_malloc(needed);
-        if (!buf) return;
-        ios_wrp(self+F2,buf);
-        ios_wr32(self+F1,STR_FLAGS|STR_UTF16|0x1000);
-    }
-    uint16_t *out=gp(buf);
-    if (ios_rd32(src+F1)&STR_UTF16)
-        memmove(out+n,gp(ios_rdp(src+F2)),extra*2);
-    else for (ios_va i=0; i<extra; i++) out[n+i]=str_char(src,i);
-    out[n+extra]=0;
-    ios_wr32(self+F3,n+extra);
+    ios_va self = r[0], src = r[2], n = str_length(self), extra = str_length(src);
+    if (!extra) return;
+    uint16_t *out = str_reserve(self, n, extra);
+    if (!out) return;
+    str_copy_units(out, src, 0, extra);
+    out[extra] = 0;
+    ios_wr32(self + F3, n + extra);
 }
 static void s_appendFormat(ios_reg *r)
 {
-    char *a = ns_utf8(r[0]), *fmt = ns_utf8(r[2]);
-    char *buf = malloc(65536);
-    int n = ios_host_format(buf, 65536, fmt, r, 3);
-    char *out = malloc(strlen(a) + (size_t)n + 1);
-    sprintf(out, "%s%s", a, buf);
-    str_set_utf8(r[0], out, strlen(out));
-    free(a); free(fmt); free(buf); free(out);
+    s_format_into(r[0], str_length(r[0]), r, false);
 }
 static void s_replace(ios_reg *r)  /* stringByReplacingOccurrencesOfString:withString: */
 {
-    char *a = ns_utf8(r[0]), *from = ns_utf8(r[2]), *to = ns_utf8(r[3]);
-    size_t lf = strlen(from), lt = strlen(to);
-    char *out = malloc(strlen(a) * (lt > lf && lf ? lt / lf + 1 : 1) + 1), *w = out;
-    for (const char *p = a; *p;) {
-        if (lf && !strncmp(p, from, lf)) { memcpy(w, to, lt); w += lt; p += lf; }
-        else *w++ = *p++;
+    ios_va s = r[0], from = r[2], to = r[3];
+    if (!from || !to) { r[0] = 0; return; }
+    struct str_reader src = str_reader(s), key = str_reader(from), replacement = str_reader(to);
+    size_t len = src.length, n = key.length, m = replacement.length;
+    size_t first = str_next(&src, 0, &key);
+    if (first == len) {
+        r[0] = ios_objc_autorelease(str_slice(cls_string, s, 0, len));
+        return;
     }
-    *w = 0;
-    r[0] = ns_string(out);
-    free(a); free(from); free(to); free(out);
+    ios_va total = len;
+    if (n != m) {
+        for (size_t pos = first; pos < len; pos = str_next(&src, pos + n, &key)) {
+            total = total - n + m;
+            if (total > STR_MAX_UNITS) { r[0] = 0; return; }
+        }
+    }
+    int wide = src.view.units || replacement.view.units;
+    ios_va obj = str_alloc_storage(cls_string, total, wide);
+    if (!obj) { r[0] = 0; return; }
+    uint8_t *out = gp(ios_rdp(obj + F2));
+    size_t start = 0;
+    for (size_t pos = first; pos < len; pos = str_next(&src, start, &key)) {
+        out = str_emit(out, wide, src.view, start, pos - start);
+        out = str_emit(out, wide, replacement.view, 0, m);
+        start = pos + n;
+    }
+    str_emit(out, wide, src.view, start, len - start);
+    r[0] = ios_objc_autorelease(obj);
 }
 static void s_components(ios_reg *r)  /* componentsSeparatedByString: */
 {
-    char *a = ns_utf8(r[0]), *sep = ns_utf8(r[2]);
+    ios_va s = r[0], sep = r[2];
+    if (!sep) { r[0] = 0; return; }
+    struct str_reader src = str_reader(s), key = str_reader(sep);
+    size_t len = src.length, n = key.length;
     ios_va arr = arr_new(cls_array);
-    size_t ls = strlen(sep);
-    const char *p = a;
-    for (;;) {
-        const char *q = ls ? strstr(p, sep) : NULL;
-        size_t n = q ? (size_t)(q - p) : strlen(p);
-        ios_va piece = str_new(p, n, cls_string);
-        arr_add(H(arr), piece);
+    struct hobj *h = H(arr);
+    if (!h) { r[0] = 0; return; }
+    for (ios_va start = 0;;) {
+        ios_va end = str_next(&src, start, &key);
+        ios_va piece = str_slice(cls_string, s, start, end - start);
+        if (!piece) { ios_objc_release(NULL, arr); r[0] = 0; return; }
+        arr_add(h, piece);
         ios_objc_release(NULL, piece);
-        if (!q) break;
-        p = q + ls;
+        if (end == len) break;
+        start = end + n;
     }
-    free(a); free(sep);
     r[0] = ios_objc_autorelease(arr);
 }
-static ios_va string_find(ios_va haystack,ios_va needle)
+static ios_va string_find(ios_va haystack, ios_va needle)
 {
-    ios_va haylen=str_length(haystack), n=str_length(needle);
-    if (!n || n>haylen) return INT32_MAX;
-    uint16_t *a = NULL, *b = NULL;
-    const uint16_t *hay = str_utf16(haystack, haylen, &a), *sub = str_utf16(needle, n, &b);
-    ios_va pos = INT32_MAX;
-    if (hay && sub) {
-        for (ios_va i = 0; i <= haylen - n; i++) {
-            if (memcmp(hay + i, sub, n * sizeof *sub)) continue;
-            /* A match cannot begin or end inside a surrogate pair. */
-            if (i && (hay[i] & 0xfc00) == 0xdc00 && (hay[i-1] & 0xfc00) == 0xd800) continue;
-            ios_va end = i + n;
-            if (end < haylen && (hay[end] & 0xfc00) == 0xdc00 && (hay[end-1] & 0xfc00) == 0xd800) continue;
-            pos = i;
-            break;
-        }
-    }
-    g_free(a); g_free(b);
-    return pos;
+    struct str_reader src = str_reader(haystack), key = str_reader(needle);
+    size_t pos = str_next(&src, 0, &key);
+    return pos == src.length ? INT32_MAX : pos;
 }
 static void s_contains(ios_reg *r) { r[0]=string_find(r[0],r[2])!=INT32_MAX; }
 static void s_rangeOfString(ios_reg *r)
@@ -909,32 +1456,42 @@ static void s_rangeOfString(ios_reg *r)
     ios_wr32(r[12],pos);
     ios_wr32(r[12]+4,pos==INT32_MAX ? 0 : str_length(r[2]));
 }
-static void s_dataUsingEncoding(ios_reg *r)
+static ios_va str_utf8_data(ios_va string, int stop_at_nul)
 {
-    char *a = ns_utf8(r[0]);
+    size_t n = str_utf8_length(string);
     ios_va d = hobj_new(K_DATA, cls_data);
-    data_set(H(d), a, (ios_va)strlen(a));
-    free(a);
-    r[0] = ios_objc_autorelease(d);
+    struct hobj *h = H(d);
+    if (!data_reserve(h, n)) {
+        ios_objc_release(NULL, d);
+        return 0;
+    }
+    if (n) {
+        uint8_t *bytes = h->u.data.p;
+        size_t used = str_encode_utf8(string, (char *)bytes, n);
+        uint8_t *nul = stop_at_nul ? memchr(bytes, 0, used) : NULL;
+        h->u.data.n = nul ? (size_t)(nul - bytes) : used;
+    }
+    return ios_objc_autorelease(d);
 }
+static void s_dataUsingEncoding(ios_reg *r) { r[0] = str_utf8_data(r[0], 0); }
+/* UTF-8 byte order follows code point order. Keep strcmp's NUL boundary. */
 static void s_compare(ios_reg *r)
 {
-    char *a = ns_utf8(r[0]), *b = ns_utf8(r[2]);
-    int c = strcmp(a, b);
-    free(a); free(b);
-    r[0] = (ios_va)(c < 0 ? -1 : c > 0);
+    struct str_reader a = str_reader(r[0]), b = str_reader(r[2]);
+    uint32_t x, y;
+    do {
+        x = str_read_codepoint(&a);
+        y = str_read_codepoint(&b);
+    } while (x && x == y);
+    r[0] = (ios_va)((x > y) - (x < y));
 }
 static void s_copy(ios_reg *r)
 {
-    char *a = ns_utf8(r[0]);
-    r[0] = str_new(a, strlen(a), cls_string);
-    free(a);
+    r[0] = str_slice(cls_string, r[0], 0, str_length(r[0]));
 }
 static void s_mutableCopy(ios_reg *r)
 {
-    char *a = ns_utf8(r[0]);
-    r[0] = str_new(a, strlen(a), cls_mstring);
-    free(a);
+    r[0] = str_slice(cls_mstring, r[0], 0, str_length(r[0]));
 }
 static void s_initWithData(ios_reg *r)  /* initWithData:encoding: */
 {
@@ -958,7 +1515,7 @@ static void n_uint(ios_reg *r) { r[0] = num_new(0, (uint32_t)r[2], 0); }
 static void n_long(ios_reg *r) { r[0] = num_new(0, arg_word(r), 0); }
 static void n_ulong(ios_reg *r) { r[0] = num_new(0, ios_guest64 ? (int64_t)r[2] : (int64_t)(uint32_t)r[2], 0); }
 static void n_ll(ios_reg *r) { r[0] = num_new(0, arg_ll(r), 0); }
-static void n_double(ios_reg *r) { r[0] = num_new(1, 0, arg_double(r)); }
+static void n_double(ios_reg *r) { r[0] = ns_number_double(arg_double(r)); }
 static void n_float(ios_reg *r) { r[0] = num_new(1, 0, arg_float(r)); }
 /* -initWith…: the receiver was allocated; give it the value and return it. */
 static void n_fill(ios_reg *r, int is_float, int64_t i, double d)
@@ -1012,27 +1569,30 @@ static void n_stringValue(ios_reg *r)
 /* ---- NSArray ---------------------------------------------------------------------------------- */
 
 static void a_array(ios_reg *r) { r[0] = ios_objc_autorelease(arr_new(r[0])); }
-static void a_init(ios_reg *r) { (void)r; }
 static void a_arrayWithObject(ios_reg *r)
 {
     ios_va a = arr_new(r[0]);
     arr_add(H(a), r[2]);
     r[0] = ios_objc_autorelease(a);
 }
-static void a_arrayWithObjects(ios_reg *r)  /* nil-terminated */
+static void arr_arguments(struct hobj *h, const ios_reg *r)
+{
+    for (unsigned i = 2; h; ++i) {
+        ios_va v = ios_arg(r, i);
+        if (!v || !arr_add(h, v)) break;
+    }
+}
+static void a_initWithObjects(ios_reg *r) { arr_arguments(arr_of(r[0]), r); }
+static void a_arrayWithObjects(ios_reg *r)
 {
     ios_va a = arr_new(r[0]);
-    for (ios_va i = 2;; i++) {
-        ios_va v = ios_arg(r, i);
-        if (!v) break;
-        arr_add(H(a), v);
-    }
+    arr_arguments(H(a), r);
     r[0] = ios_objc_autorelease(a);
 }
 static void a_arrayWithObjectsCount(ios_reg *r)
 {
     ios_va a = arr_new(r[0]);
-    for (ios_va i = 0; i < r[3]; i++) arr_add(H(a), ios_rdp(r[2] + W * i));
+    arr_guest_items(H(a), r[2], r[3]);
     r[0] = ios_objc_autorelease(a);
 }
 static void a_count(ios_reg *r) { struct hobj *h = arr_of(r[0]); r[0] = h ? h->u.arr.n : 0; }
@@ -1044,25 +1604,34 @@ static void a_objectAtIndex(ios_reg *r)
 static void a_lastObject(ios_reg *r) { struct hobj *h = arr_of(r[0]); r[0] = h && h->u.arr.n ? h->u.arr.item[h->u.arr.n - 1] : 0; }
 static void a_firstObject(ios_reg *r) { struct hobj *h = arr_of(r[0]); r[0] = h && h->u.arr.n ? h->u.arr.item[0] : 0; }
 static void a_addObject(ios_reg *r) { arr_add(arr_of(r[0]), r[2]); }
-static void a_contains(ios_reg *r)
+static void a_contains(ios_reg *r) { r[0] = arr_find(arr_of(r[0]), r[2]) != UINT64_MAX; }
+
+static int arr_after(ios_va a, ios_va b, ios_va sel)
 {
-    struct hobj *h = arr_of(r[0]);
-    r[0] = 0;
-    for (ios_va i = 0; h && i < h->u.arr.n; i++)
-        if (obj_equal(h->u.arr.item[i], r[2])) r[0] = 1;
+    ios_va order = ios_objc_send_sel(a, sel, b, 0);
+    return (ios_guest64 ? (int64_t)order : (int32_t)order) > 0;
 }
-/* A stable insertion sort driven by the element's own comparison selector (NSComparisonResult). */
+
 static void arr_sort_by_selector(struct hobj *h, ios_va sel)
 {
-    for (ios_va i = 1; h && i < h->u.arr.n; i++) {
-        ios_va item = h->u.arr.item[i], j = i;
-        while (j > 0) {
-            ios_va order = ios_objc_send_sel(h->u.arr.item[j - 1], sel, item, 0);
-            if ((ios_guest64 ? (int64_t)order : (int32_t)order) <= 0) break;
-            h->u.arr.item[j] = h->u.arr.item[j - 1];
-            j--;
+    if (!h) return;
+    ios_va n = h->u.arr.n;
+    for (ios_va i = 1; i < n; ++i) {
+        ios_va item = h->u.arr.item[i];
+        int move = arr_after(h->u.arr.item[i - 1], item, sel);
+        if (h->u.arr.n != n) return; /* Guest comparisons may mutate the array. */
+        if (!move) continue;
+        /* Insert after equal elements to preserve their original order. */
+        ios_va lo = 0, hi = i - 1;
+        while (lo < hi) {
+            ios_va mid = lo + (hi - lo) / 2;
+            if (arr_after(h->u.arr.item[mid], item, sel)) hi = mid;
+            else lo = mid + 1;
+            if (h->u.arr.n != n) return;
         }
-        h->u.arr.item[j] = item;
+        ios_va *items = h->u.arr.item;
+        memmove(items + lo + 1, items + lo, (i - lo) * sizeof *items);
+        items[lo] = item;
     }
 }
 static void a_sortUsingSelector(ios_reg *r) { arr_sort_by_selector(arr_of(r[0]), r[2]); }
@@ -1070,7 +1639,7 @@ static void a_sortedUsingSelector(ios_reg *r)
 {
     struct hobj *h = arr_of(r[0]);
     ios_va copy = ns_array();
-    for (ios_va i = 0; h && i < h->u.arr.n; i++) ns_array_add(copy, h->u.arr.item[i]);
+    arr_extend(arr_of(copy), h, 0, UINT64_MAX);
     arr_sort_by_selector(arr_of(copy), r[2]);
     r[0] = copy;
 }
@@ -1090,17 +1659,12 @@ static void a_replace(ios_reg *r)
     ios_objc_release(NULL, h->u.arr.item[r[2]]);
     h->u.arr.item[r[2]] = r[3];
 }
-static void a_removeAll(ios_reg *r)
-{
-    struct hobj *h = arr_of(r[0]);
-    for (ios_va i = 0; h && i < h->u.arr.n; i++) ios_objc_release(NULL, h->u.arr.item[i]);
-    if (h) h->u.arr.n = 0;
-}
+static void a_removeAll(ios_reg *r) { arr_clear(arr_of(r[0]), 0); }
 static void a_insert(ios_reg *r)
 {
     struct hobj *h = arr_of(r[0]);
     if (!h || r[3] > h->u.arr.n) return;
-    arr_add(h, r[2]);
+    if (!arr_add(h, r[2])) return;
     memmove(h->u.arr.item + r[3] + 1, h->u.arr.item + r[3], (h->u.arr.n - 1 - r[3]) * sizeof(ios_va));
     h->u.arr.item[r[3]] = r[2];
 }
@@ -1108,7 +1672,7 @@ static void a_copy(ios_reg *r)
 {
     struct hobj *h = arr_of(r[0]);
     ios_va a = arr_new(cls_array);
-    for (ios_va i = 0; h && i < h->u.arr.n; i++) arr_add(H(a), h->u.arr.item[i]);
+    arr_extend(H(a), h, 0, UINT64_MAX);
     r[0] = a;
 }
 static void a_mutableCopy(ios_reg *r) { a_copy(r); ios_wrp(r[0], cls_marray); }
@@ -1136,15 +1700,19 @@ static void collection_enumerate(ios_reg *r)
 /* ---- NSDictionary --------------------------------------------------------------------------------- */
 
 static void d_dictionary(ios_reg *r) { r[0] = ios_objc_autorelease(hobj_new(K_DICT, r[0])); }
-static void d_withObjectsAndKeys(ios_reg *r)  /* obj, key, obj, key, ... nil */
+static void dict_pairs(struct hobj *h, const ios_reg *r)
+{
+    for (ios_va i = 2; h; i += 2) {
+        ios_va v = ios_arg(r, i);
+        if (!v) break;
+        dict_set(h, ios_arg(r, i + 1), v);
+    }
+}
+static void d_initWithObjectsAndKeys(ios_reg *r) { dict_pairs(dict_of(r[0]), r); }
+static void d_withObjectsAndKeys(ios_reg *r)
 {
     ios_va d = hobj_new(K_DICT, r[0]);
-    for (ios_va i = 2;; i += 2) {
-        ios_va v = ios_arg(r, i);
-        ios_va k = ios_arg(r, i + 1);
-        if (!v) break;
-        dict_set(H(d), k, v);
-    }
+    dict_pairs(H(d), r);
     r[0] = ios_objc_autorelease(d);
 }
 static void d_withObjectForKey(ios_reg *r)
@@ -1156,9 +1724,12 @@ static void d_withObjectForKey(ios_reg *r)
 static void d_withObjectsForKeysCount(ios_reg *r)
 {
     ios_va d = hobj_new(K_DICT, r[0]);
-    ios_va count = ios_arg(r, 4);                          /* dictionaryWithObjects:forKeys:count: */
-    for (ios_va i = 0; i < count; i++)
-        dict_set(H(d), ios_rdp(r[3] + W * i), ios_rdp(r[2] + W * i));
+    struct hobj *h = H(d);
+    ios_va count = ios_arg(r, 4);
+    if (h && count <= INT32_MAX && dict_reserve(h, count)) {
+        for (ios_va i = 0; i < count; ++i)
+            dict_set(h, ios_rdp(r[3] + W * i), ios_rdp(r[2] + W * i));
+    }
     r[0] = ios_objc_autorelease(d);
 }
 static void d_objectForKey(ios_reg *r)
@@ -1191,6 +1762,8 @@ static void d_removeObjectForKey(ios_reg *r)
     h->u.dict.n--;
     h->u.dict.key[i] = h->u.dict.key[h->u.dict.n];
     h->u.dict.val[i] = h->u.dict.val[h->u.dict.n];
+    uint8_t *tags = dict_tags(h);
+    if (tags) tags[i] = tags[h->u.dict.n];
 }
 static void d_set_value(ios_reg *r)
 {
@@ -1200,24 +1773,37 @@ static void d_set_value(ios_reg *r)
         d_removeObjectForKey(args);
     }
 }
-static void d_allKeys(ios_reg *r)
+static ios_va dict_items(struct hobj *h, ios_va cls, int values)
 {
-    struct hobj *h = dict_of(r[0]);
-    ios_va a = arr_new(cls_array);
-    for (ios_va i = 0; h && i < h->u.dict.n; i++) arr_add(H(a), h->u.dict.key[i]);
-    r[0] = ios_objc_autorelease(a);
+    ios_va a = arr_new(cls);
+    struct hobj *dst = H(a);
+    if (h && arr_reserve(dst, h->u.dict.n)) {
+        const ios_va *items = values ? h->u.dict.val : h->u.dict.key;
+        for (ios_va i = 0; i < h->u.dict.n; ++i)
+            dst->u.arr.item[dst->u.arr.n++] = ios_objc_retain(items[i]);
+    }
+    return ios_objc_autorelease(a);
 }
-static void d_allValues(ios_reg *r)
-{
-    struct hobj *h = dict_of(r[0]);
-    ios_va a = arr_new(cls_array);
-    for (ios_va i = 0; h && i < h->u.dict.n; i++) arr_add(H(a), h->u.dict.val[i]);
-    r[0] = ios_objc_autorelease(a);
-}
+static void d_allKeys(ios_reg *r) { r[0] = dict_items(dict_of(r[0]), cls_array, 0); }
+static void d_allValues(ios_reg *r) { r[0] = dict_items(dict_of(r[0]), cls_array, 1); }
 static void d_addEntries(ios_reg *r)
 {
-    struct hobj *h = dict_of(r[0]), *o = dict_of(r[2]);
-    for (ios_va i = 0; h && o && i < o->u.dict.n; i++) dict_set(h, o->u.dict.key[i], o->u.dict.val[i]);
+    struct hobj *dst = dict_of(r[0]), *src = dict_of(r[2]);
+    if (!dst || !src || dst == src) return;
+    size_t n = src->u.dict.n;
+    if (dst->u.dict.n) {
+        for (size_t i = 0; i < n; ++i) dict_set(dst, src->u.dict.key[i], src->u.dict.val[i]);
+        return;
+    }
+    /* Source keys are already unique. Preserve their enumeration order. */
+    if (!dict_reserve(dst, n)) return;
+    uint8_t *tags = dict_tags(dst), *source_tags = dict_tags(src);
+    for (size_t i = 0; i < n; ++i) {
+        dst->u.dict.key[i] = ios_objc_retain(src->u.dict.key[i]);
+        dst->u.dict.val[i] = ios_objc_retain(src->u.dict.val[i]);
+        if (tags) tags[i] = source_tags ? source_tags[i] : dict_tag(src->u.dict.key[i]);
+    }
+    dst->u.dict.n = n;
 }
 struct sort_keys_context { struct hobj *dict; ios_va selector; };
 static gint dict_compare_values(gconstpointer a, gconstpointer b, gpointer context)
@@ -1228,17 +1814,24 @@ static gint dict_compare_values(gconstpointer a, gconstpointer b, gpointer conte
 }
 static void d_sorted_keys(ios_reg *r)
 {
-    struct sort_keys_context c={dict_of(r[0]), r[2]};
-    ios_va result=arr_new(cls_array);
-    if (c.dict && c.dict->u.dict.n) {
-        ios_va n=c.dict->u.dict.n;
-        GArray *indices=g_array_sized_new(FALSE,FALSE,sizeof(ios_va),n);
-        for (ios_va i=0; i<n; i++) g_array_append_val(indices,i);
-        g_array_sort_with_data(indices,dict_compare_values,&c);
-        for (ios_va i=0; i<n; i++) arr_add(H(result),c.dict->u.dict.key[g_array_index(indices,ios_va,i)]);
-        g_array_free(indices,TRUE);
+    struct sort_keys_context c = {dict_of(r[0]), r[2]};
+    ios_va result = arr_new(cls_array);
+    struct hobj *dst = H(result);
+    uint32_t n = c.dict ? c.dict->u.dict.n : 0;
+    if (n && arr_reserve(dst, n)) {
+        /* Sort indices in the result storage before publishing any keys. */
+        ios_va *items = dst->u.arr.item;
+        for (uint32_t i = 0; i < n; ++i) items[i] = i;
+#if GLIB_CHECK_VERSION(2, 82, 0)
+        g_sort_array(items, n, sizeof *items, dict_compare_values, &c);
+#else
+        g_qsort_with_data(items, n, sizeof *items, dict_compare_values, &c);
+#endif
+        for (uint32_t i = 0; i < n; ++i)
+            items[i] = ios_objc_retain(c.dict->u.dict.key[items[i]]);
+        dst->u.arr.n = n;
     }
-    r[0]=ios_objc_autorelease(result);
+    r[0] = ios_objc_autorelease(result);
 }
 static void n_compare(ios_reg *r)
 {
@@ -1247,13 +1840,7 @@ static void n_compare(ios_reg *r)
     long double y=b->u.num.is_float ? (long double)b->u.num.d : (long double)b->u.num.i;
     r[0]=(x>y)-(x<y);
 }
-static void d_keyEnumerator(ios_reg *r)
-{
-    struct hobj *h = dict_of(r[0]);
-    ios_va e = arr_new(cls_enum);
-    for (ios_va i = 0; h && i < h->u.dict.n; i++) arr_add(H(e), h->u.dict.key[i]);
-    r[0] = ios_objc_autorelease(e);
-}
+static void d_keyEnumerator(ios_reg *r) { r[0] = dict_items(dict_of(r[0]), cls_enum, 0); }
 static void e_nextObject(ios_reg *r)
 {
     struct hobj *h = arr_of(r[0]);
@@ -1263,7 +1850,7 @@ static void e_allObjects(ios_reg *r)
 {
     struct hobj *h = arr_of(r[0]);
     ios_va a = arr_new(cls_array);
-    for (ios_va i = h ? h->pos : 0; h && i < h->u.arr.n; i++) arr_add(H(a), h->u.arr.item[i]);
+    if (h) arr_extend(H(a), h, h->pos, UINT64_MAX);
     r[0] = ios_objc_autorelease(a);
 }
 
@@ -1280,44 +1867,78 @@ static void dt_withLength(ios_reg *r)
 {
     ios_va d = hobj_new(K_DATA, r[0]);
     struct hobj *h = H(d);
-    data_set(h, NULL, r[2]);
-    memset(h->u.data.p, 0, r[2]);
+    data_resize(h, r[2]);
     r[0] = ios_objc_autorelease(d);
 }
 static void dt_base64_encode(ios_reg *r)
 {
     struct hobj *h = H(r[0]);
-    char *text = h ? g_base64_encode(h->u.data.p, h->u.data.n) : NULL;
-    r[0] = text ? ios_objc_autorelease(ns_string(text)) : 0;
-    g_free(text);
+    r[0] = 0;
+    if (!h || h->kind != K_DATA || h->u.data.n > (STR_MAX_UNITS / 4) * 3) return;
+    size_t n = h->u.data.n, len = ((n + 2) / 3) * 4;
+    ios_va obj = str_alloc_ascii(len);
+    if (!obj) return;
+    if (n) {
+        char *text = gp(ios_rdp(obj + F2));
+        int state = 0, save = 0;
+        size_t used = g_base64_encode_step(h->u.data.p, n, FALSE, text, &state, &save);
+        g_base64_encode_close(FALSE, text + used, &state, &save);
+    }
+    r[0] = ios_objc_autorelease(obj);
 }
 static void dt_base64_decode(ios_reg *r)
 {
     if (!is_string(r[2])) { r[0] = 0; return; }
-    gsize n;
-    guchar *bytes = g_base64_decode(ns_utf8(r[2]), &n);
+    ios_va len = str_length(r[2]);
     ios_va d = hobj_new(K_DATA, r[0]);
-    data_set(H(d), bytes, n);
-    g_free(bytes);
+    struct hobj *h = H(d);
+    if (!data_reserve(h, (len / 4 + 1) * 3)) {
+        ios_objc_release(NULL, d);
+        r[0] = 0;
+        return;
+    }
+    /* Base64 is ASCII. Decode straight into the data object and narrow
+     * UTF-16 in small blocks without allocating an entire UTF-8 copy. */
+    if (len) {
+        struct str_view src = str_view_of(r[2]);
+        gint state = 0;
+        guint save = 0;
+        if (src.bytes) {
+            h->u.data.n = g_base64_decode_step((const char *)src.bytes, len,
+                                               h->u.data.p, &state, &save);
+        } else {
+            char block[1024];
+            for (ios_va i = 0; i < len;) {
+                size_t n = len - i < sizeof block ? len - i : sizeof block;
+                for (size_t j = 0; j < n; ++j, ++i)
+                    block[j] = src.units[i] < 128 ? (char)src.units[i] : ' ';
+                h->u.data.n += g_base64_decode_step(block, n, h->u.data.p + h->u.data.n,
+                                                     &state, &save);
+            }
+        }
+    }
     r[0] = ios_objc_autorelease(d);
 }
 static void dt_length(ios_reg *r) { struct hobj *h = H(r[0]); r[0] = h ? h->u.data.n : 0; }
 static void dt_bytes(ios_reg *r)
 {
     struct hobj *h = H(r[0]);
-    ios_va g = h ? ios_malloc(h->u.data.n + 1) : 0;
-    if (g) memcpy(gp(g), h->u.data.p, h->u.data.n);
-    ios_objc_autorelease_raw(g);
-    r[0] = g;
+    r[0] = 0;
+    if (!h || h->kind != K_DATA) return;
+    if (!h->u.data.guest) {
+        ios_va g = ios_malloc(h->u.data.n ? h->u.data.n : 1);
+        if (!g) return;
+        if (h->u.data.n) memcpy(gp(g), h->u.data.p, h->u.data.n);
+        free(h->u.data.p);
+        h->u.data.guest = g;
+        h->u.data.p = gp(g);
+        h->u.data.cap = ios_usable_size(g);
+    }
+    r[0] = h->u.data.guest;
 }
 static void dt_appendBytes(ios_reg *r)
 {
-    struct hobj *h = H(r[0]);
-    ios_va old = h->u.data.n;
-    h->u.data.p = realloc(h->u.data.p, old + r[3] + 1);
-    memcpy(h->u.data.p + old, gp(r[2]), r[3]);
-    h->u.data.n = old + r[3];
-    h->u.data.cap = h->u.data.n;
+    if (r[2] && r[3]) data_append(H(r[0]), gp(r[2]), r[3]);
 }
 
 /* ---- NSDate -------------------------------------------------------------------------------------------- */
@@ -1352,15 +1973,15 @@ static void nu_null(ios_reg *r)
 
 /* ---- NSLog -------------------------------------------------------------------------------------------------------- */
 
-static void f_NSLog(ios_reg *r)
+static void log_format(ios_reg *r, bool list)
 {
-    char *fmt = ns_utf8(r[0]);
-    char *buf = malloc(65536);
-    ios_host_format(buf, 65536, fmt, r, 1);
-    fprintf(stderr, "[NSLog] %s\n", buf);
-    free(buf);
-    free(fmt);
+    struct formatted_text out;
+    if (!foundation_format(&out, r, 0, list)) return;
+    fprintf(stderr, "[NSLog] %s\n", out.text);
+    format_release(&out);
 }
+static void f_NSLog(ios_reg *r) { log_format(r, false); }
+static void f_NSLogv(ios_reg *r) { log_format(r, true); }
 static void f_NSStringFromClass(ios_reg *r) { r[0] = ns_string(ios_objc_class_name(r[0])); }
 /* The handler is kept, and called by nothing: an exception that reaches it ends the run (see -raise). */
 static ios_va exception_handler;
@@ -1386,14 +2007,13 @@ static void cf_identity(ios_reg *r) { (void)r; }
 static void cf_dict_create_mutable(ios_reg *r) { r[0] = hobj_new(K_DICT, cls_mdict); }
 static void cf_dict_set(ios_reg *r) { struct hobj *h = dict_of(r[0]); if (h) dict_set(h, r[1], r[2]); }
 static void cf_dict_get(ios_reg *r) { ios_reg a[4] = { r[0], 0, r[1] }; d_objectForKey(a); r[0] = a[0]; }
-static void cf_dict_count(ios_reg *r) { struct hobj *h = dict_of(r[0]); r[0] = h ? h->u.dict.n : 0; }
 static void cf_dict_remove(ios_reg *r) { ios_reg a[4] = { r[0], 0, r[1] }; d_removeObjectForKey(a); }
 static void cf_dict_contains_value(ios_reg *r)
 {
     struct hobj *h = dict_of(r[0]);
     r[0] = 0;
     for (ios_va i = 0; h && i < h->u.dict.n; i++)
-        if (obj_equal(h->u.dict.val[i], r[1])) r[0] = 1;
+        if (obj_equal(h->u.dict.val[i], r[1])) { r[0] = 1; break; }
 }
 static void cf_dict_keys_values(ios_reg *r)   /* (dict, keys*, values*) */
 {
@@ -1449,50 +2069,31 @@ static void cf_data_create(ios_reg *r)        /* CFDataCreate(alloc, bytes, leng
     r[0] = d;
 }
 static void cf_data_create_mutable(ios_reg *r) { r[0] = hobj_new(K_DATA, cls_mdata); }
-static void cf_data_bytes(ios_reg *r)         /* CFDataGetMutableBytePtr: stable guest copy not possible; mirror */
-{
-    struct hobj *h = H(r[0]);
-    ios_va g = h ? ios_malloc(h->u.data.n + 1) : 0;
-    if (g) memcpy(gp(g), h->u.data.p, h->u.data.n);
-    ios_objc_autorelease_raw(g);
-    r[0] = g;
-}
-static void cf_data_set_length(ios_reg *r)
-{
-    struct hobj *h = H(r[0]);
-    if (!h) return;
-    h->u.data.p = realloc(h->u.data.p, r[1] + 1);
-    if (r[1] > h->u.data.n) memset(h->u.data.p + h->u.data.n, 0, r[1] - h->u.data.n);
-    h->u.data.n = r[1];
-    h->u.data.cap = r[1];
-}
+static void cf_data_set_length(ios_reg *r) { data_resize(H(r[0]), r[1]); }
 static void cf_string_create_bytes(ios_reg *r)  /* (alloc, bytes, len, encoding, isExternal) */
 {
     r[0] = str_new(gp(r[1]), r[2], cls_string);
 }
 static void cf_string_create_chars(ios_reg *r)  /* (alloc, UniChar*, count) */
 {
-    ios_va s = ios_objc_new_object(cls_string, 0);
-    ios_va buf = ios_malloc(r[2] * 2 + 2);
-    memcpy(gp(buf), gp(r[1]), r[2] * 2);
-    ios_wr32(s +F1, STR_FLAGS | STR_UTF16 | 0x1000);
-    ios_wrp(s +F2, buf);
-    ios_wr32(s +F3, r[2]);
+    ios_va s = str_alloc_units(cls_string, r[2]);
+    if (s && r[2]) memcpy(gp(ios_rdp(s + F2)), gp(r[1]), r[2] * 2);
     r[0] = s;
 }
 static void cf_string_length(ios_reg *r) { r[0] = str_length(r[0]); }
 static void cf_string_append_chars(ios_reg *r)  /* (mutable, chars, count) */
 {
-    char *a = ns_utf8(r[0]);
-    ios_va tmp = ios_objc_new_object(cls_string, 0);
-    ios_reg args[3] = { 0, r[1], r[2] };
-    cf_string_create_chars(args);
-    (void)tmp;
-    char *b = ns_utf8(args[0]);
-    char *out = malloc(strlen(a) + strlen(b) + 1);
-    sprintf(out, "%s%s", a, b);
-    str_set_utf8(r[0], out, strlen(out));
-    free(a); free(b); free(out);
+    ios_va self = r[0], src = r[1], extra = r[2], n = str_length(self);
+    if (!extra || extra > STR_MAX_UNITS || !src) return;
+    ios_va old = ios_rdp(self + F2);
+    /* CFStringGetCharactersPtr may point into the allocation we grow. */
+    int alias = (ios_rd32(self + F1) & STR_UTF16) && src >= old && src - old < n * 2;
+    uint16_t *out = str_reserve(self, n, extra);
+    if (!out) return;
+    if (alias) src = ios_rdp(self + F2) + (src - old);
+    memmove(out, gp(src), extra * 2);
+    out[extra] = 0;
+    ios_wr32(self + F3, n + extra);
 }
 static int string_to_buffer(ios_va obj,ios_va dst,ios_va capacity,const char *encoding)
 {
@@ -1538,20 +2139,58 @@ static void cf_string_get_bytes(ios_reg *r)     /* (string, CFRange{loc,len}, en
 }
 static void cf_string_max_size(ios_reg *r) { r[0] = r[0] * 4 + 1; }
 static void cf_runloop_current(ios_reg *r) { r[0] = 0x1000; }
-static void cf_url_escape(ios_reg *r)           /* (alloc, original, charsToLeaveUnescaped, charsToEscape, encoding) */
+/* Escaped URLs are ASCII. Write directly into the final NSString storage. */
+static ios_va url_from_bytes(const char *bytes, size_t size, const char *reserved)
 {
-    char *a = ns_utf8(r[1]);
-    char *out = malloc(strlen(a) * 3 + 1), *w = out;
-    for (const char *p = a; *p; p++) {
-        unsigned char c = (unsigned char)*p;
-        if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || strchr("-._~/:?=&%", c))
-            *w++ = (char)c;
-        else w += sprintf(w, "%%%02X", c);
+    static const char hex[] = "0123456789ABCDEF";
+    const uint8_t *src = (const uint8_t *)bytes;
+    uint8_t safe[256] = {0};
+    memset(safe + '0', 1, 10);
+    memset(safe + 'A', 1, 26);
+    memset(safe + 'a', 1, 26);
+    for (; *reserved; ++reserved) safe[(uint8_t)*reserved] = 1;
+    if (size > STR_MAX_UNITS) return 0;
+    uint64_t length = size;
+    for (size_t i = 0; i < size; ++i) length += 2 * !safe[src[i]];
+    ios_va result = str_alloc_ascii(length);
+    if (!result) return 0;
+    uint8_t *out = gp(ios_rdp(result + F2));
+    for (size_t i = 0; i < size; ++i) {
+        uint8_t c = src[i];
+        if (safe[c]) *out++ = c;
+        else {
+            *out++ = '%';
+            *out++ = hex[c >> 4];
+            *out++ = hex[c & 15];
+        }
     }
-    *w = 0;
-    r[0] = str_new(out, strlen(out), cls_string);
-    free(a); free(out);
+    return result;
 }
+
+static ios_va url_escape(ios_va string, const char *encoding, const char *reserved)
+{
+    char local[256];
+    char *src = str_utf8_buffer(string, local, sizeof local);
+    if (!src) return 0;
+    gsize size = strlen(src);
+    char *bytes = encoding ? g_convert(src, size, encoding, "UTF-8", NULL, &size, NULL) : src;
+    ios_va result = 0;
+    if (bytes && encoding && memchr(bytes, 0, size)) {
+        /* Preserve GLib's handling of embedded NULs in converted encodings. */
+        char *escaped = g_uri_escape_bytes((const guint8 *)bytes, size, reserved);
+        if (escaped) result = str_new(escaped, strlen(escaped), cls_string);
+        g_free(escaped);
+    } else if (bytes) result = url_from_bytes(bytes, size, reserved);
+    if (bytes != src) g_free(bytes);
+    if (src != local) free(src);
+    return result;
+}
+
+static void cf_url_escape(ios_reg *r)
+{
+    r[0] = url_escape(r[1], NULL, "-._~/:?=&%");
+}
+
 static void s_url_escape(ios_reg *r)
 {
     const char *encoding;
@@ -1564,26 +2203,10 @@ static void s_url_escape(ios_reg *r)
     case 12: encoding = "WINDOWS-1252"; break;
     default: r[0] = 0; return;
     }
-    char *source = ns_utf8(r[0]);
-    gsize size;
-    char *bytes = g_convert(source, -1, encoding, "UTF-8", NULL, &size, NULL);
-    free(source);
-    if (!bytes) { r[0] = 0; return; }
-    char *escaped = g_uri_escape_bytes((const guint8 *)bytes, size, ":/?@&=+$,;!*'()~-._");
-    r[0] = ns_string(escaped);
-    g_free(escaped); g_free(bytes);
+    r[0] = ios_objc_autorelease(url_escape(r[0], encoding, ":/?@&=+$,;!*'()~-._"));
 }
 static void f_NSSelectorFromString(ios_reg *r) { char *n = ns_utf8(r[0]); r[0] = ios_objc_sel(n); free(n); }
 static void f_NSStringFromSelector(ios_reg *r) { r[0] = ns_string(gstr(r[0])); }
-static void f_NSLogv(ios_reg *r)
-{
-    char *fmt = ns_utf8(r[0]);
-    char *buf = malloc(65536);
-    ios_host_vformat(buf, 65536, fmt, r[1]);
-    fprintf(stderr, "[NSLog] %s\n", buf);
-    free(buf);
-    free(fmt);
-}
 static void f_NSTemporaryDirectory(ios_reg *r)
 {
     char path[1024];
@@ -1670,22 +2293,16 @@ static void cf_string_create_cstring(ios_reg *r) { r[0] = str_new(gp(r[1]), strl
 static void cf_string_create_mutable(ios_reg *r) { r[0] = str_new("", 0, cls_mstring); }
 static void cf_string_copy(ios_reg *r)
 {
-    char *a = ns_utf8(r[1]);
-    r[0] = str_new(a, strlen(a), cls_string);
-    free(a);
+    r[0] = str_slice(cls_string, r[1], 0, str_length(r[1]));
 }
 static void cf_string_mutable_copy(ios_reg *r)       /* (alloc, maxLength, string) */
 {
-    char *a = ns_utf8(r[2]);
-    r[0] = str_new(a, strlen(a), cls_mstring);
-    free(a);
+    r[0] = str_slice(cls_mstring, r[2], 0, str_length(r[2]));
 }
 static void cf_string_append_cstring(ios_reg *r)     /* (mutable, cstr, encoding) */
 {
-    ios_va tail = str_new(gp(r[1]), strlen(gp(r[1])), cls_string);
-    ios_reg a[4] = { r[0], 0, tail };
-    s_appendString(a);
-    ios_objc_release(NULL, tail);
+    const char *tail = gstr(r[1]);
+    str_write_utf8(r[0], str_length(r[0]), tail, strlen(tail));
 }
 static void cf_string_has_suffix(ios_reg *r) { ios_reg a[4] = { r[0], 0, r[1] }; s_hasSuffix(a); r[0] = a[0]; }
 static void cf_string_find(ios_reg *r)               /* (string, needle, flags) -> CFRange */
@@ -1698,8 +2315,7 @@ static void cf_string_find(ios_reg *r)               /* (string, needle, flags) 
 static void cf_string_char_at(ios_reg *r) { r[0] = r[1] < str_length(r[0]) ? str_char(r[0], r[1]) : 0; }
 static void cf_string_get_characters(ios_reg *r)     /* (string, CFRange{loc,len}, UniChar *buffer) */
 {
-    uint16_t *out = gp(r[3]);
-    for (ios_va i = 0; i < r[2]; i++) out[i] = (uint16_t)str_char(r[0], r[1] + i);
+    str_copy_units(gp(r[3]), r[0], r[1], r[2]);
 }
 static void cf_string_characters_ptr(ios_reg *r)
 {
@@ -1707,24 +2323,14 @@ static void cf_string_characters_ptr(ios_reg *r)
 }
 static void cf_string_substring(ios_reg *r)          /* (alloc, string, CFRange) */
 {
-    ios_va n = str_length(r[1]);
-    if (r[2] > n || r[3] > n - r[2]) { r[0] = 0; return; }
-    ios_va s = ios_objc_new_object(cls_string, 0);
-    ios_va buf = ios_malloc(r[3] * 2 + 2);
-    uint16_t *out = gp(buf);
-    for (ios_va i = 0; i < r[3]; i++) out[i] = (uint16_t)str_char(r[1], r[2] + i);
-    out[r[3]] = 0;
-    ios_wr32(s + F1, STR_FLAGS | STR_UTF16 | 0x1000);
-    ios_wrp(s + F2, buf);
-    ios_wr32(s + F3, (uint32_t)r[3]);
-    r[0] = s;
+    r[0] = str_slice(cls_string, r[1], r[2], r[3]);
 }
 static void cf_string_with_format(ios_reg *r)        /* (alloc, options, format, ...) */
 {
-    char *fmt = ns_utf8(r[2]), *buf = malloc(65536);
-    int n = ios_host_format(buf, 65536, fmt, r, 3);
-    r[0] = str_new(buf, (size_t)(n < 65535 ? n : 65535), cls_string);
-    free(fmt); free(buf);
+    struct formatted_text out;
+    if (!foundation_format(&out, r, 2, false)) { r[0] = 0; return; }
+    r[0] = str_new(out.text, out.length, cls_string);
+    format_release(&out);
 }
 static void cf_zero(ios_reg *r) { r[0] = 0; }
 static void cf_prop_copy(ios_reg *r) { r[0] = ios_objc_retain(r[1]); }
@@ -1739,7 +2345,7 @@ static void cf_array_append(ios_reg *r) { arr_add(arr_of(r[0]), r[1]); }
 static void cf_array_append_array(ios_reg *r)        /* (array, other, CFRange) */
 {
     struct hobj *o = arr_of(r[1]);
-    for (ios_va i = 0; o && i < r[3] && r[2] + i < o->u.arr.n; i++) arr_add(arr_of(r[0]), o->u.arr.item[r[2] + i]);
+    arr_extend(arr_of(r[0]), o, r[2], r[3]);
 }
 static void cf_dict_add(ios_reg *r)
 {
@@ -1759,15 +2365,6 @@ static void cf_type_array(ios_reg *r) { r[0] = 19; }
 static void cf_type_dict(ios_reg *r) { r[0] = 18; }
 static void cf_type_number(ios_reg *r) { r[0] = 22; }
 static void cf_type_boolean(ios_reg *r) { r[0] = 21; }
-static void cf_data_ptr(ios_reg *r)                  /* CFDataGetBytePtr */
-{
-    struct hobj *h = H(r[0]);
-    ios_va g = h ? ios_malloc(h->u.data.n + 1) : 0;
-    if (g) memcpy(gp(g), h->u.data.p, h->u.data.n);
-    ios_objc_autorelease_raw(g);
-    r[0] = g;
-}
-
 static const char *const cf_names[] = {
     "_CFURLCreateFromFileSystemRepresentation", "_CFStringGetFastestEncoding",
     "_CFUUIDCreate", "_CFUUIDCreateFromUUIDBytes", "_CFUUIDGetUUIDBytes", "_CFUUIDCreateString",
@@ -1795,9 +2392,9 @@ static const ios_host_fn_t cf_fns[] = {
     cf_url_from_fs, cf_string_fastest,
     cf_uuid_create, cf_uuid_from_bytes, cf_uuid_get_bytes, cf_uuid_string,
     cf_retain, cf_release, cf_equal, cf_hash, cf_identity, cf_dict_create_mutable,
-    cf_dict_set, cf_dict_get, cf_dict_count, cf_dict_remove, cf_dict_contains_value, cf_dict_keys_values,
+    cf_dict_set, cf_dict_get, d_count, cf_dict_remove, cf_dict_contains_value, cf_dict_keys_values,
     cf_array_count, cf_array_at, cf_array_values, cf_number_create, cf_number_get, cf_data_create,
-    cf_data_create_mutable, cf_data_create, cf_data_bytes, cf_data_set_length, cf_string_create_bytes,
+    cf_data_create_mutable, cf_data_create, dt_bytes, cf_data_set_length, cf_string_create_bytes,
     cf_string_create_bytes, cf_string_create_chars, cf_string_length, cf_string_append_chars,
     cf_string_get_cstring, cf_noop_ret0, cf_string_get_bytes, cf_string_max_size, cf_runloop_current,
     cf_url_escape,
@@ -1806,7 +2403,7 @@ static const ios_host_fn_t cf_fns[] = {
     cf_string_get_characters, cf_string_characters_ptr, cf_string_substring, cf_string_with_format,
     cf_system_encoding, cf_absolute_time, cf_allocator_default, cf_array_create_mutable,
     cf_array_append, cf_array_append_array, cf_dict_add, cf_type_id, cf_type_string,
-    cf_type_array, cf_type_dict, cf_type_number, cf_type_boolean, cf_data_ptr,
+    cf_type_array, cf_type_dict, cf_type_number, cf_type_boolean, dt_bytes,
     cf_zero, cf_zero, cf_zero, cf_zero,
     cf_zero, cf_zero, cf_zero,
     cf_zero, cf_zero, cf_zero, cf_zero, cf_zero, cf_prop_copy,
@@ -1822,55 +2419,30 @@ static void alloc_data(ios_reg *r) { r[0] = hobj_new(K_DATA, r[0]); }
 static void alloc_number(ios_reg *r) { r[0] = hobj_new(K_NUMBER, r[0]); }
 static void alloc_date(ios_reg *r) { r[0] = hobj_new(K_DATE, r[0]); H(r[0])->u.date = now_seconds(); }
 
-static ios_va va_obj(const ios_reg *r, ios_va i) { return ios_arg(r, i); }
-static void d_initWithObjectsAndKeys(ios_reg *r)
-{
-    struct hobj *h = dict_of(r[0]);
-    for (ios_va i = 2; h; i += 2) {
-        ios_va v = va_obj(r, i), k = va_obj(r, i + 1);
-        if (!v) break;
-        dict_set(h, k, v);
-    }
-}
-static void d_initWithDictionary(ios_reg *r)
-{
-    struct hobj *h = dict_of(r[0]), *o = dict_of(r[2]);
-    for (ios_va i = 0; h && o && i < o->u.dict.n; i++) dict_set(h, o->u.dict.key[i], o->u.dict.val[i]);
-}
 static void d_withDictionary(ios_reg *r)
 {
     ios_va d = hobj_new(K_DICT, r[0]);
     ios_reg a[4] = { d, 0, r[2] };
-    d_initWithDictionary(a);
+    d_addEntries(a);
     r[0] = ios_objc_autorelease(d);
 }
 static void d_copy(ios_reg *r)
 {
     ios_va d = hobj_new(K_DICT, cls_dict);
     ios_reg a[4] = { d, 0, r[0] };
-    d_initWithDictionary(a);
+    d_addEntries(a);
     r[0] = d;
 }
 static void d_mutableCopy(ios_reg *r) { d_copy(r); ios_wrp(r[0], cls_mdict); }
-static void a_initWithObjects(ios_reg *r)
-{
-    struct hobj *h = arr_of(r[0]);
-    for (ios_va i = 2; h; i++) {
-        ios_va v = va_obj(r, i);
-        if (!v) break;
-        arr_add(h, v);
-    }
-}
 static void a_initWithObjectsCount(ios_reg *r)
 {
     struct hobj *h = arr_of(r[0]);
-    for (ios_va i = 0; h && i < r[3]; i++) arr_add(h, ios_rdp(r[2] + W * i));
+    arr_guest_items(h, r[2], r[3]);
 }
 static void a_initWithArray(ios_reg *r)
 {
     struct hobj *h = arr_of(r[0]), *o = arr_of(r[2]);
-    ios_va n=o ? o->u.arr.n : 0;
-    for (ios_va i=0; h && i<n; i++) arr_add(h,o->u.arr.item[i]);
+    arr_extend(h, o, 0, UINT64_MAX);
 }
 static void a_withArray(ios_reg *r)
 {
@@ -1891,88 +2463,155 @@ static void dt_withData(ios_reg *r)
 static void dt_getBytes(ios_reg *r)           /* getBytes:length: */
 {
     struct hobj *h = H(r[0]);
-    if (h) memcpy(gp(r[2]), h->u.data.p, r[3] < h->u.data.n ? r[3] : h->u.data.n);
+    if (h && r[3] && h->u.data.n) memmove(gp(r[2]), h->u.data.p, r[3] < h->u.data.n ? r[3] : h->u.data.n);
 }
 static void dt_getBytesRange(ios_reg *r)      /* getBytes:range: (buffer, NSRange): the range is split r3 / first stack word */
 {
     struct hobj *h = H(r[0]);
-    ios_va loc = ios_guest64 ? r[3] : r[3], len = ios_arg(r, 4);
-    if (h && loc <= h->u.data.n && len <= h->u.data.n - loc) memcpy(gp(r[2]), h->u.data.p + loc, len);
+    ios_va loc = r[3], len = ios_arg(r, 4);
+    if (h && len && loc <= h->u.data.n && len <= h->u.data.n - loc) memmove(gp(r[2]), h->u.data.p + loc, len);
 }
 static void dt_subdata(ios_reg *r)            /* subdataWithRange: (loc, len) */
 {
     struct hobj *h = H(r[0]);
     ios_va d = hobj_new(K_DATA, cls_data);
-    if (h && r[2] <= h->u.data.n && r[3] <= h->u.data.n - r[2]) data_set(H(d), h->u.data.p + r[2], r[3]);
+    if (h && r[3] && r[2] <= h->u.data.n && r[3] <= h->u.data.n - r[2]) data_set(H(d), h->u.data.p + r[2], r[3]);
     r[0] = ios_objc_autorelease(d);
 }
 static void dt_appendData(ios_reg *r)
 {
-    struct hobj *h = H(r[0]), *o = H(r[2]);
-    if (!h || !o) return;
-    ios_va old = h->u.data.n;
-    h->u.data.p = realloc(h->u.data.p, old + o->u.data.n + 1);
-    memcpy(h->u.data.p + old, o->u.data.p, o->u.data.n);
-    h->u.data.n = old + o->u.data.n;
-    h->u.data.cap = h->u.data.n;
+    struct hobj *o = H(r[2]);
+    if (o && o->kind == K_DATA) data_append(H(r[0]), o->u.data.p, o->u.data.n);
 }
-static void dt_setLength(ios_reg *r) { ios_reg a[2] = { r[0], r[2] }; cf_data_set_length(a); }
-static void dt_withContentsOfFile(ios_reg *r)
+static void dt_setLength(ios_reg *r) { data_resize(H(r[0]), r[2]); }
+static int file_remaining(FILE *f, uint64_t *length)
 {
-    char *p = ns_utf8(r[2]), host[2048];
-    FILE *f = fopen(ios_host_path(p, host, sizeof host), "rb");
-    free(p);
-    if (!f) { r[0] = 0; return; }
-    ios_va d = hobj_new(K_DATA, r[0]);
-    struct hobj *h = H(d);
-    fseek(f, 0, SEEK_END);
-    long n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    data_set(h, NULL, (ios_va)n);
-    if (fread(h->u.data.p, 1, (size_t)n, f) != (size_t)n) h->u.data.n = 0;
-    fclose(f);
-    r[0] = ios_objc_autorelease(d);
+    long start = ftell(f);
+    if (start < 0 || fseek(f, 0, SEEK_END)) return 0;
+    long end = ftell(f);
+    if (fseek(f, start, SEEK_SET) || end < 0) return 0;
+    *length = end > start ? (uint64_t)(end - start) : 0;
+    return 1;
 }
+
+/* Fill the final NSData storage directly. Only whole-file loads require
+ * an exact read. NSFileHandle returns the bytes available at EOF. */
+static ios_va data_read(ios_va cls, FILE *f, uint64_t length, int exact)
+{
+    if (!f) length = 0;
+    if (length == UINT64_MAX && !file_remaining(f, &length)) return 0;
+    ios_va d = hobj_new(K_DATA, cls);
+    if (!d) return 0;
+    struct hobj *h = H(d);
+    if (!data_reserve(h, length)) goto fail;
+    if (length) {
+        size_t n = fread(h->u.data.p, 1, length, f);
+        if (exact && n != length) goto fail;
+        if (!n) data_clear(h);
+        else if (n < length / 2) {
+            uint8_t *p = realloc(h->u.data.p, n);
+            if (p) {
+                h->u.data.p = p;
+                h->u.data.cap = n;
+            }
+        }
+        h->u.data.n = n;
+    }
+    return ios_objc_autorelease(d);
+fail:
+    ios_objc_release(NULL, d);
+    return 0;
+}
+
+ios_va ns_data_read(FILE *f, uint64_t length)
+{
+    return data_read(cls_data, f, length, 0);
+}
+
+/* A newly opened file starts at offset zero. Query the open descriptor so
+ * a path replacement cannot change the size used for this read. */
+static FILE *open_contents(ios_va path, size_t *length)
+{
+    char local[256], host[2048];
+    char *name = str_utf8_buffer(path, local, sizeof local);
+    if (!name) return NULL;
+    FILE *f = fopen(ios_host_path(name, host, sizeof host), "rb");
+    if (name != local) free(name);
+    if (!f) return NULL;
+    struct stat st;
+    uint64_t size;
+    if (!fstat(fileno(f), &st) && S_ISREG(st.st_mode)) size = st.st_size;
+    else if (!file_remaining(f, &size)) { fclose(f); return NULL; }
+    if (size > PTRDIFF_MAX) { fclose(f); return NULL; }
+    *length = (size_t)size;
+    return f;
+}
+
+static ios_va file_data(ios_va cls, ios_va path)
+{
+    size_t length;
+    FILE *f = open_contents(path, &length);
+    if (!f) return 0;
+    ios_va result = data_read(cls, f, length, 1);
+    fclose(f);
+    return result;
+}
+
+static void dt_withContentsOfFile(ios_reg *r) { r[0] = file_data(r[0], r[2]); }
+static void dt_withContentsOfFileOptions(ios_reg *r)
+{
+    dt_withContentsOfFile(r);
+    if (!r[0] && r[4]) ios_wrp(r[4], 0);
+}
+static void dt_withContentsOfURL(ios_reg *r)
+{
+    struct hobj *u = H(r[2]);
+    r[0] = u && u->kind == K_FILE_URL ? file_data(r[0], u->u.url.path) : 0;
+}
+static void dt_initWithContentsOfFile(ios_reg *r)
+{
+    ios_va data = file_data(cls_data, r[2]);
+    r[0] = data ? ios_objc_retain(data) : 0;
+}
+
 static void f_objc_copyStruct(ios_reg *r)     /* (dest, src, size, atomic, hasStrong) */
 {
     memmove(gp(r[0]), gp(r[1]), r[2]);
 }
 /* ---- strings and data from files; paths and substrings ------------------------------------------------- */
 
-static char *file_text(ios_va path_string)
+static ios_va file_text(ios_va path, ios_va error_slot)
 {
-    char *p = ns_utf8(path_string), host[2048];
-    FILE *f = fopen(ios_host_path(p, host, sizeof host), "rb");
-    free(p);
-    if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
-    long n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    char *text = malloc((size_t)n + 1);
-    if (text && fread(text, 1, (size_t)n, f) != (size_t)n) { free(text); text = NULL; }
-    if (text) text[n] = 0;
-    fclose(f);
-    return text;
-}
-static void s_contents_result(ios_reg *r, char *text, ios_va error_slot)
-{
-    if (!text) { if (error_slot) ios_wrp(error_slot, 0); r[0] = 0; return; }
-    r[0] = ios_objc_autorelease(str_new(text, strlen(text), cls_string));
-    free(text);
+    size_t length;
+    FILE *f = path ? open_contents(path, &length) : NULL;
+    ios_va result = 0;
+    if (f) {
+        char local[4096];
+        char *text = length <= sizeof local ? local : malloc(length);
+        if (text && fread(text, 1, length, f) == length) {
+            /* Keep the original C-string semantics for embedded NULs. */
+            const char *end = memchr(text, 0, length);
+            result = str_new(text, end ? (size_t)(end - text) : length, cls_string);
+        }
+        if (text != local) free(text);
+        fclose(f);
+    }
+    if (!result && error_slot) ios_wrp(error_slot, 0);
+    return ios_objc_autorelease(result);
 }
 static void s_withContentsOfFile(ios_reg *r)       /* (+stringWithContentsOfFile:encoding:error:) */
 {
-    s_contents_result(r, file_text(r[2]), r[4]);
+    r[0] = file_text(r[2], r[4]);
 }
 static void s_withContentsOfFileUsed(ios_reg *r)   /* (+stringWithContentsOfFile:usedEncoding:error:) */
 {
     if (r[3]) ios_wr32(r[3], 4);
-    s_contents_result(r, file_text(r[2]), r[4]);
+    s_withContentsOfFile(r);
 }
 static void s_withContentsOfURL(ios_reg *r)
 {
     struct hobj *u = H(r[2]);
-    s_contents_result(r, u && u->kind == K_FILE_URL ? file_text(u->u.url.path) : NULL, r[4]);
+    r[0] = file_text(u && u->kind == K_FILE_URL ? u->u.url.path : 0, r[4]);
 }
 static void s_writeToFile(ios_reg *r)              /* (-writeToFile:atomically:encoding:error:) */
 {
@@ -1980,78 +2619,55 @@ static void s_writeToFile(ios_reg *r)              /* (-writeToFile:atomically:e
     r[0] = !ios_write_file(name, text, strlen(text), (uint8_t)r[3] != 0);
     free(name); free(text);
 }
-static void s_deletePathExtension(ios_reg *r)
+enum path_part { PATH_COMPONENT, PATH_EXTENSION, PATH_WITHOUT_EXTENSION };
+
+/* Keep indices in NSString units and stop at the first NUL, as C paths do. */
+static ios_va path_slice(ios_va path, enum path_part part)
 {
-    char *a = ns_utf8(r[0]);
-    char *slash = strrchr(a, '/'), *dot = strrchr(a, '.');
-    if (dot && (!slash || dot > slash + 1)) *dot = 0;
-    r[0] = ns_string(a);
-    free(a);
+    if (!path) return ns_string("");
+    struct str_reader src = str_reader(path);
+    size_t start = 0, dot = SIZE_MAX, end = 0;
+    for (; end < src.length; ++end) {
+        uint16_t c = str_unit(src.view, end);
+        if (!c) break;
+        if (c == '/') {
+            start = end + 1;
+            dot = SIZE_MAX;
+        } else if (c == '.' && (!start || end > start)) dot = end;
+    }
+    if (part == PATH_COMPONENT) {
+        if (start && start == end) --start; /* A trailing slash yields "/". */
+    } else if (part == PATH_EXTENSION) {
+        start = dot == SIZE_MAX ? end : dot + 1;
+    } else {
+        start = 0;
+        if (dot != SIZE_MAX) end = dot;
+    }
+    return ios_objc_autorelease(str_slice(cls_string, path, start, end - start));
 }
-static void s_appendPathExtension(ios_reg *r)
-{
-    char *a = ns_utf8(r[0]), *b = ns_utf8(r[2]), *out = malloc(strlen(a) + strlen(b) + 2);
-    sprintf(out, "%s.%s", a, b);
-    r[0] = ns_string(out);
-    free(a); free(b); free(out);
-}
-static void s_uppercase(ios_reg *r)
-{
-    char *a = ns_utf8(r[0]);
-    for (char *p = a; *p; p++) if (*p >= 'a' && *p <= 'z') *p -= 32;
-    r[0] = ns_string(a);
-    free(a);
-}
+
+static void s_deletePathExtension(ios_reg *r) { r[0] = path_slice(r[0], PATH_WITHOUT_EXTENSION); }
 static void s_substring(ios_reg *r, ios_va from, ios_va length)
 {
-    ios_va n = str_length(r[0]);
-    if (from > n || length > n - from) { r[0] = 0; return; }
-    ios_reg a[4] = { r[0], 0, r[0], 0 };
-    ios_va s = ios_objc_new_object(cls_string, 0);
-    ios_va buf = ios_malloc(length * 2 + 2);
-    uint16_t *out = gp(buf);
-    for (ios_va i = 0; i < length; i++) out[i] = (uint16_t)str_char(a[0], from + i);
-    out[length] = 0;
-    ios_wr32(s + F1, STR_FLAGS | STR_UTF16 | 0x1000);
-    ios_wrp(s + F2, buf);
-    ios_wr32(s + F3, (uint32_t)length);
-    r[0] = ios_objc_autorelease(s);
+    r[0] = ios_objc_autorelease(str_slice(cls_string, r[0], from, length));
 }
 static void s_substringFromIndex(ios_reg *r) { s_substring(r, r[2], str_length(r[0]) >= r[2] ? str_length(r[0]) - r[2] : 0); }
 static void s_substringToIndex(ios_reg *r) { s_substring(r, 0, r[2]); }
 static void s_substringWithRange(ios_reg *r) { s_substring(r, r[2], r[3]); }
-static void s_longLongValue(ios_reg *r) { char *a = ns_utf8(r[0]); r[0] = (ios_va)strtoll(a, NULL, 10); free(a); }
 static void s_boolValue(ios_reg *r)
 {
-    char *a = ns_utf8(r[0]);
-    const char *p = a + strspn(a, " \t\n");
-    r[0] = *p == 'Y' || *p == 'y' || *p == 'T' || *p == 't' || (*p >= '1' && *p <= '9');
-    free(a);
+    struct str_reader reader = str_reader(r[0]);
+    uint32_t c;
+    do {
+        c = str_read_codepoint(&reader);
+    } while (c == ' ' || c == '\t' || c == '\n');
+    r[0] = c == 'Y' || c == 'y' || c == 'T' || c == 't' || (c >= '1' && c <= '9');
 }
 static void s_isEqual(ios_reg *r) { r[0] = obj_equal(r[0], r[2]); }
 static void s_hash(ios_reg *r) { r[0] = str_hash(r[0]); }
 static void s_isAbsolutePath(ios_reg *r) { r[0] = str_length(r[0]) && str_char(r[0], 0) == '/'; }
 static void s_selfReturn(ios_reg *r) { (void)r; }
 static void s_rangeOfStringOptions(ios_reg *r) { s_rangeOfString(r); }
-static void dt_fileData(ios_reg *r, ios_va path)
-{
-    ios_reg a[4] = { r[0], 0, path };
-    dt_withContentsOfFile(a);
-    r[0] = a[0];
-}
-static void dt_withContentsOfFileOptions(ios_reg *r) { dt_fileData(r, r[2]); if (!r[0] && r[4]) ios_wrp(r[4], 0); }
-static void dt_withContentsOfURL(ios_reg *r)
-{
-    struct hobj *u = H(r[2]);
-    if (!u || u->kind != K_FILE_URL) { r[0] = 0; return; }
-    dt_fileData(r, u->u.url.path);
-}
-static void dt_initWithContentsOfFile(ios_reg *r)
-{
-    ios_reg a[4] = { cls_data, 0, r[2] };
-    dt_withContentsOfFile(a);
-    r[0] = a[0] ? ios_objc_retain(a[0]) : 0;
-}
 static void dt_writeToFileOptions(ios_reg *r)      /* -writeToFile:options:error: */
 {
     char *name = ns_utf8(r[2]);
@@ -2179,39 +2795,58 @@ static void a_filterUsingPredicate(ios_reg *r)     /* -[NSMutableArray filterUsi
 }
 static void a_indexOfObject(ios_reg *r)
 {
-    struct hobj *h = arr_of(r[0]);
-    r[0] = ios_guest64 ? (ios_va)INT64_MAX : (ios_va)INT32_MAX;
-    for (ios_va i = 0; h && i < h->u.arr.n; i++)
-        if (obj_equal(h->u.arr.item[i], r[2])) { r[0] = i; return; }
+    ios_va index = arr_find(arr_of(r[0]), r[2]);
+    r[0] = index != UINT64_MAX ? index : (ios_guest64 ? INT64_MAX : INT32_MAX);
 }
 static void a_subarray(ios_reg *r)                 /* -subarrayWithRange: */
 {
     struct hobj *h = arr_of(r[0]);
     ios_va out = arr_new(cls_array);
-    for (ios_va i = r[2]; h && i < r[2] + r[3] && i < h->u.arr.n; i++) arr_add(H(out), h->u.arr.item[i]);
+    arr_extend(H(out), h, r[2], r[3]);
     r[0] = ios_objc_autorelease(out);
 }
 static void a_arrayByAddingObject(ios_reg *r)
 {
     struct hobj *h = arr_of(r[0]);
     ios_va out = arr_new(cls_array);
-    for (ios_va i = 0; h && i < h->u.arr.n; i++) arr_add(H(out), h->u.arr.item[i]);
-    arr_add(H(out), r[2]);
+    struct hobj *dst = H(out);
+    if (!arr_reserve(dst, h ? h->u.arr.n + 1 : 1)) {
+        ios_objc_release(NULL, out);
+        r[0] = 0;
+        return;
+    }
+    arr_extend(dst, h, 0, UINT64_MAX);
+    arr_add(dst, r[2]);
     r[0] = ios_objc_autorelease(out);
 }
 static void a_joined(ios_reg *r)                   /* -componentsJoinedByString: */
 {
     struct hobj *h = arr_of(r[0]);
-    char *sep = ns_utf8(r[2]), *out = strdup("");
-    for (ios_va i = 0; h && i < h->u.arr.n; i++) {
-        char *piece = ns_utf8(h->u.arr.item[i]);
-        out = realloc(out, strlen(out) + strlen(sep) + strlen(piece) + 1);
-        if (i) strcat(out, sep);
-        strcat(out, piece);
-        free(piece);
+    ios_va count = h ? h->u.arr.n : 0, sep = r[2];
+    /* Preserve ns_utf8(NULL) for a missing separator or array entry. */
+    ios_va null_text = 0;
+    if (count > 1 && !sep) sep = null_text = ns_string("(null)");
+    ios_va gap = count > 1 ? str_length(sep) : 0, total = 0;
+    for (ios_va i = 0; i < count; ++i) {
+        ios_va piece = h->u.arr.item[i];
+        if (!piece && !null_text) null_text = ns_string("(null)");
+        total += str_length(piece ? piece : null_text) + (i ? gap : 0);
+        if (total > STR_MAX_UNITS) { r[0] = 0; return; }
     }
-    r[0] = ns_string(out);
-    free(sep); free(out);
+    ios_va obj = str_alloc_units(cls_string, total);
+    if (!obj) { r[0] = 0; return; }
+    uint16_t *out = gp(ios_rdp(obj + F2));
+    for (ios_va i = 0; i < count; ++i) {
+        if (i && gap) {
+            str_copy_units(out, sep, 0, gap);
+            out += gap;
+        }
+        ios_va piece = h->u.arr.item[i] ? h->u.arr.item[i] : null_text;
+        ios_va n = str_length(piece);
+        str_copy_units(out, piece, 0, n);
+        out += n;
+    }
+    r[0] = ios_objc_autorelease(obj);
 }
 static void a_isEqualToArray(ios_reg *r)
 {
@@ -2235,12 +2870,16 @@ static void a_enumerate(ios_reg *r)                /* -enumerateObjectsUsingBloc
 static void ma_removeObject(ios_reg *r)
 {
     struct hobj *h = arr_of(r[0]);
-    ios_va kept = 0;
-    for (ios_va i = 0; h && i < h->u.arr.n; i++) {
-        if (!obj_equal(h->u.arr.item[i], r[2])) h->u.arr.item[kept++] = h->u.arr.item[i];
-        else ios_objc_release(NULL, h->u.arr.item[i]);
+    ios_va kept = arr_find(h, r[2]);
+    if (kept == UINT64_MAX) return;
+    ios_va first = h->u.arr.item[kept];
+    for (ios_va i = kept + 1; i < h->u.arr.n; ++i) {
+        ios_va item = h->u.arr.item[i];
+        if (obj_equal(item, first)) ios_objc_release(NULL, item);
+        else h->u.arr.item[kept++] = item;
     }
-    if (h) h->u.arr.n = kept;
+    h->u.arr.n = kept;
+    ios_objc_release(NULL, first);
 }
 static void ma_removeLastObject(ios_reg *r)
 {
@@ -2251,9 +2890,8 @@ static void ma_setArray(ios_reg *r)
 {
     struct hobj *h = arr_of(r[0]), *o = arr_of(r[2]);
     if (!h || h == o) return;
-    for (ios_va i = 0; i < h->u.arr.n; i++) ios_objc_release(NULL, h->u.arr.item[i]);
-    h->u.arr.n = 0;
-    for (ios_va i = 0; o && i < o->u.arr.n; i++) arr_add(h, o->u.arr.item[i]);
+    arr_clear(h, o && o->u.arr.n > 2);
+    arr_extend(h, o, 0, UINT64_MAX);
 }
 static void dd_since_now(ios_reg *r)               /* -timeIntervalSinceNow */
 {
@@ -2277,13 +2915,6 @@ static void dd_compare(ios_reg *r)
     double x = a ? a->u.date : 0, y = b ? b->u.date : 0;
     r[0] = x < y ? (ios_va)-1 : x > y;
 }
-static void set_remove(ios_reg *r)
-{
-    struct hobj *h = H(r[0]);
-    ios_reg a[4] = { r[0], 0, r[2] };
-    if (h && h->kind == K_ARRAY) ma_removeObject(a);
-}
-
 /* NSValue holding a pointer or an unretained object. */
 static void v_with_pointer(ios_reg *r)
 {
@@ -2301,9 +2932,7 @@ static ios_va v_make_struct(ios_va cls, const void *bytes, size_t size, ios_va e
     ios_va v = hobj_new(K_DATA, cls);
     struct hobj *h = H(v);
     if (!h) return 0;
-    h->u.data.p = malloc(size ? size : 1);
-    if (h->u.data.p && bytes) memcpy(h->u.data.p, bytes, size);
-    h->u.data.n = h->u.data.cap = size;
+    if (!data_set(h, bytes, size)) { ios_objc_release(NULL, v); return 0; }
     h->pos = encoding ? ios_strdup(gstr(encoding)) : 0;
     return v;
 }
@@ -2347,7 +2976,7 @@ static void s_setCharacters(ios_va s, ios_va chars, ios_va n)
     ios_va buf = ios_malloc(n * 2 + 2);
     memcpy(gp(buf), gp(chars), n * 2);
     ((uint16_t *)gp(buf))[n] = 0;
-    ios_wr32(s + F1, STR_FLAGS | STR_UTF16 | 0x1000);
+    ios_wr32(s + F1, STR_FLAGS | STR_UTF16 | STR_OWNED);
     ios_wrp(s + F2, buf);
     ios_wr32(s + F3, (uint32_t)n);
 }
@@ -2368,22 +2997,14 @@ static void s_withCharacters(ios_reg *r)
 }
 static void s_getCharactersRange(ios_reg *r)        /* -getCharacters:range: (buffer, NSRange) */
 {
-    uint16_t *out = gp(r[2]);
-    for (ios_va i = 0; i < r[4] && r[3] + i < str_length(r[0]); i++) out[i] = (uint16_t)str_char(r[0], r[3] + i);
+    ios_va len = str_length(r[0]), start = r[3];
+    if (start >= len || !r[4]) return;
+    ios_va n = len - start;
+    str_copy_units(gp(r[2]), r[0], start, n < r[4] ? n : r[4]);
 }
 static void s_getCharacters(ios_reg *r)
 {
-    uint16_t *out = gp(r[2]);
-    for (ios_va i = 0; i < str_length(r[0]); i++) out[i] = (uint16_t)str_char(r[0], i);
-}
-
-static void s_stringByAppendingString(ios_reg *r)
-{
-    char *a = ns_utf8(r[0]), *b = ns_utf8(r[2]);
-    char *out = malloc(strlen(a) + strlen(b) + 1);
-    sprintf(out, "%s%s", a, b);
-    r[0] = ns_string(out);
-    free(a); free(b); free(out);
+    str_copy_units(gp(r[2]), r[0], 0, str_length(r[0]));
 }
 static void s_initWithCString(ios_reg *r) { const char *u = gstr(r[2]); str_set_utf8(r[0], u, strlen(u)); }
 static void s_initWithBytesNoCopy(ios_reg *r) { str_set_utf8(r[0], gp(r[2]), r[3]); }
@@ -2405,7 +3026,7 @@ static void s_getCString(ios_reg *r)
     r[0]=string_to_buffer(obj,dst,capacity,encoding);
 }
 static void s_cStringUsingEncoding(ios_reg *r) { s_UTF8String(r); }
-static void s_lengthOfBytes(ios_reg *r) { char *u = ns_utf8(r[0]); r[0] = (ios_va)strlen(u); free(u); }
+static void s_lengthOfBytes(ios_reg *r) { r[0] = str_utf8_length(r[0]); }
 static void s_stringWithCString(ios_reg *r)
 {
     const char *u = gstr(r[2]);
@@ -2413,16 +3034,32 @@ static void s_stringWithCString(ios_reg *r)
 }
 static void s_pad(ios_reg *r)                 /* stringByPaddingToLength:withString:startingAtIndex: */
 {
-    char *a = ns_utf8(r[0]), *pad = ns_utf8(r[3]);
-    ios_va n = r[2], start = ios_arg(r, 4);
-    size_t la = strlen(a), lp = strlen(pad);
-    char *out = malloc(n + 1);
-    for (ios_va i = 0; i < n; i++) out[i] = i < la ? a[i] : lp ? pad[(start + i - la) % lp] : ' ';
-    out[n] = 0;
-    r[0] = ns_string(out);
-    free(a); free(pad); free(out);
+    ios_va n = r[2];
+    ios_va obj = str_alloc_units(cls_string, n);
+    if (!obj) { r[0] = 0; return; }
+    uint16_t *out = gp(ios_rdp(obj + F2));
+    struct str_reader src = str_reader(r[0]);
+    size_t prefix = MIN(src.length, n);
+    str_copy_view(out, src.view, 0, prefix);
+    if (prefix < n) {
+        struct str_reader pad = str_reader(r[3]);
+        if (!pad.length) pad = (struct str_reader){.view.bytes = (const uint8_t *)" ", .length = 1};
+        size_t start = ios_arg(r, 4) % pad.length;
+        size_t remaining = n - prefix;
+        size_t filled = MIN(pad.length, remaining);
+        size_t tail = MIN(pad.length - start, filled);
+        out += prefix;
+        str_copy_view(out, pad.view, start, tail);
+        str_copy_view(out + tail, pad.view, 0, filled - tail);
+        /* Repeat the rotated pattern by doubling the initialized region. */
+        while (filled < remaining) {
+            size_t count = MIN(remaining - filled, filled);
+            memcpy(out + filled, out, count * sizeof *out);
+            filled += count;
+        }
+    }
+    r[0] = ios_objc_autorelease(obj);
 }
-
 
 /* A block's invoke pointer is at +12; its arguments follow the block itself. */
 static ios_va block_call(ios_va block, ios_va a, ios_va b, ios_va c)
@@ -2463,9 +3100,7 @@ static void loc_identifier(ios_reg *r) { r[0] = ns_string("en_US"); }
 static void set_add(ios_reg *r)
 {
     struct hobj *h = arr_of(r[0]);
-    if (!h) return;
-    for (ios_va i = 0; i < h->u.arr.n; i++) if (obj_equal(h->u.arr.item[i], r[2])) return;
-    arr_add(h, r[2]);
+    if (h && arr_find(h, r[2]) == UINT64_MAX) arr_add(h, r[2]);
 }
 static void set_anyObject(ios_reg *r) { a_firstObject(r); }
 static void set_allObjects(ios_reg *r) { a_copy(r); ios_wrp(r[0], cls_array); ios_objc_autorelease(r[0]); }
@@ -2481,14 +3116,17 @@ static void collection_objectEnumerator(ios_reg *r)
 {
     struct hobj *h = arr_of(r[0]);
     ios_va e = arr_new(cls_enum);
-    for (ios_va i = 0; h && i < h->u.arr.n; i++) arr_add(H(e), h->u.arr.item[i]);
+    arr_extend(H(e), h, 0, UINT64_MAX);
     r[0] = ios_objc_autorelease(e);
 }
 static void collection_reverseEnumerator(ios_reg *r)
 {
     struct hobj *h = arr_of(r[0]);
     ios_va e = arr_new(cls_enum);
-    for (ios_va i = h ? h->u.arr.n : 0; i; i--) arr_add(H(e), h->u.arr.item[i - 1]);
+    struct hobj *dst = H(e);
+    if (h && arr_reserve(dst, h->u.arr.n))
+        for (ios_va i = h->u.arr.n; i; --i)
+            dst->u.arr.item[dst->u.arr.n++] = ios_objc_retain(h->u.arr.item[i - 1]);
     r[0] = ios_objc_autorelease(e);
 }
 ios_va ns_set(void) { return ios_objc_autorelease(arr_new(ios_objc_class("NSMutableSet"))); }
@@ -2509,7 +3147,7 @@ static void cookie_create(ios_reg *r)
     }
     ios_va cookie = hobj_new(K_DICT, ios_objc_class("NSHTTPCookie"));
     ios_reg args[] = {cookie,0,props};
-    d_initWithDictionary(args);
+    d_addEntries(args);
     r[0] = ios_objc_autorelease(cookie);
 }
 static void cookie_prop(ios_reg *r)
@@ -2735,7 +3373,7 @@ static ios_va unarchive_ref(struct keyed_reader *a, plist_t ref)
     case PLIST_STRING: obj = ns_string(plist_get_string_ptr(node, NULL)); break;
     case PLIST_INT: { uint64_t v; plist_get_uint_val(node, &v); obj = ns_number_int(v); break; }
     case PLIST_BOOLEAN: { uint8_t v; plist_get_bool_val(node, &v); obj = ns_number_int(v); break; }
-    case PLIST_REAL: { double v; plist_get_real_val(node, &v); obj = num_new(1, 0, v); break; }
+    case PLIST_REAL: { double v; plist_get_real_val(node, &v); obj = ns_number_double(v); break; }
     case PLIST_DATA: {
         uint64_t len;
         const char *bytes = plist_get_data_ptr(node, &len);
@@ -2908,9 +3546,10 @@ static ios_va file_url(ios_va cls, const char *name, int directory)
     if (ios_host_absolute(name, path)) return 0;
     char *escaped=g_filename_to_uri(path,NULL,NULL);
     if (!escaped) return 0;
-    char *str=directory && path[1] ? g_strconcat(escaped,"/",NULL) : g_strdup(escaped);
-    ios_va url=url_parse(cls,str);
-    g_free(str); g_free(escaped);
+    char *dir = directory && path[1] ? g_strconcat(escaped, "/", NULL) : NULL;
+    ios_va url = url_parse(cls, dir ? dir : escaped);
+    g_free(dir);
+    g_free(escaped);
     return url;
 }
 ios_va ns_file_url(const char *path, int directory) { return ios_objc_autorelease(file_url(ios_objc_class("NSURL"), path, directory)); }
@@ -2926,18 +3565,14 @@ static void url_scoped_release(ios_reg *r) { (void)r; }
 static void url_bookmark(ios_reg *r)
 {
     ios_va path = ios_objc_send(r[0], "path", 0, 0, 0);
-    char *utf8 = path ? ns_utf8(path) : NULL;
-    if (!utf8) { r[0] = 0; return; }
-    ios_va d = hobj_new(K_DATA, ios_objc_class("NSData"));
-    data_set(H(d), utf8, strlen(utf8));
-    r[0] = ios_objc_autorelease(d);
+    r[0] = path ? str_utf8_data(path, 1) : 0;
 }
 static void url_resolve_bookmark(ios_reg *r)
 {
     struct hobj *h = r[2] ? H(r[2]) : NULL;
     if (r[5]) ios_wr32(r[5], 0);                                            /* never stale */
     if (!h || h->kind != K_DATA) { r[0] = 0; return; }
-    char *path = g_strndup(h->u.data.p, h->u.data.n);
+    char *path = g_strndup((const char *)h->u.data.p, h->u.data.n);
     r[0] = ios_objc_autorelease(file_url(ios_objc_class("NSURL"), path, 0));
     g_free(path);
 }
@@ -2981,27 +3616,19 @@ static void url_self(ios_reg *r) { (void)r; }
 static void url_is_file(ios_reg *r)
 {
     struct hobj *h = H(r[0]);
-    char *scheme = h && h->kind == K_FILE_URL && h->u.url.scheme ? ns_utf8(h->u.url.scheme) : NULL;
-    r[0] = scheme && luna_streq(scheme, "file");
-    free(scheme);
+    ios_va scheme = h && h->kind == K_FILE_URL ? h->u.url.scheme : 0;
+    struct str_view file = {.bytes = (const uint8_t *)"file"};
+    r[0] = scheme && str_length(scheme) == 4 && str_matches(str_view_of(scheme), 0, file, 4);
 }
 static void url_last_component(ios_reg *r)
 {
-    struct hobj *h = H(r[0]);
-    if (!h || h->kind != K_FILE_URL || !h->u.url.path) { r[0] = ns_string(""); return; }
-    char *path = ns_utf8(h->u.url.path);
-    const char *slash = strrchr(path, '/');
-    r[0] = ns_string(slash && slash[1] ? slash + 1 : slash ? "/" : path);
-    free(path);
+    url_path(r);
+    r[0] = path_slice(r[0], PATH_COMPONENT);
 }
 static void url_path_extension(ios_reg *r)
 {
-    struct hobj *h = H(r[0]);
-    if (!h || h->kind != K_FILE_URL || !h->u.url.path) { r[0] = ns_string(""); return; }
-    char *path = ns_utf8(h->u.url.path);
-    const char *slash = strrchr(path, '/'), *dot = strrchr(path, '.');
-    r[0] = ns_string(dot && (!slash || dot > slash + 1) ? dot + 1 : "");
-    free(path);
+    url_path(r);
+    r[0] = path_slice(r[0], PATH_EXTENSION);
 }
 static void url_delete_last(ios_reg *r)
 {
@@ -3274,7 +3901,7 @@ static const struct ios_method methods[] = {
     { "NSData", "+alloc", alloc_data }, { "NSNumber", "+alloc", alloc_number }, { "NSDate", "+alloc", alloc_date },
     { "NSEnumerator", "+alloc", alloc_array },
     { "NSDictionary", "-initWithObjectsAndKeys:", d_initWithObjectsAndKeys },
-    { "NSDictionary", "-initWithDictionary:", d_initWithDictionary },
+    { "NSDictionary", "-initWithDictionary:", d_addEntries },
     { "NSDictionary", "+dictionaryWithDictionary:", d_withDictionary },
     { "NSDictionary", "-copy", d_copy },
     { "NSDictionary", "-mutableCopy", d_mutableCopy },
@@ -3475,7 +4102,6 @@ ios_va ns_dict_get(ios_va d, ios_va k)
     return i >= 0 ? h->u.dict.val[i] : 0;
 }
 ios_va ns_number_int(int64_t v) { return num_new(0, v, 0); }
-int ns_is_string(ios_va o) { return is_string(o); }
 
 ios_va ns_data(const void *p, uint32_t n)
 {

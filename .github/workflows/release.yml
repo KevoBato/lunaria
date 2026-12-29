@@ -43,7 +43,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential nasm cmake clang libclang-dev lld \
-            pkg-config libssl-dev libglfw3-dev libgles2-mesa-dev libegl1-mesa-dev \
+            pkg-config libglfw3-dev libgles2-mesa-dev libegl1-mesa-dev \
             libasound2-dev libbsd-dev libunwind-dev zlib1g-dev libboost-dev libvulkan-dev \
             libplist-dev libglib2.0-dev \
             libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev
@@ -53,6 +53,10 @@ jobs:
 
       - name: Build dynarmic
         run: make dynarmic-build
+
+      # HEVC, H.264, VP9 and MPEG-4 decoders for games' videos.
+      - name: Build the video decoder
+        run: make -j"$(nproc)" fetch-video
 
       - name: Build
         run: make -j"$(nproc)" lunaria

@@ -20,6 +20,10 @@
 #include <libgen.h>
 #ifndef _WIN32
 #include <dlfcn.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#include <sys/sendfile.h>
+#endif
 #endif
 #include <elf.h>
 #ifndef _WIN32
@@ -33,7 +37,6 @@
 #include <time.h>
 #include "lunaria_os.h"
 #ifdef _WIN32
-#include "lunaria_vpn.h"
 #include <pthread.h>
 #endif
 /* The bionic-compatible dlfcn entry points (src/linker/dlfcn.c). */
@@ -44,9 +47,9 @@ void *bionic_dlsym(void *handle, const char *symbol);
 int bionic_dlclose(void *handle);
 #include "linker/linker.h"
 #include "jvm/jvm.h"
+#include "luna_vm.h"
 #include "arm_exec.h"
 #include "luna_boot.h"
-#include "luna_google.h"
 #include "dvm/dvm.h"
 
 #ifdef _WIN32
@@ -79,8 +82,8 @@ static void err(int status, const char *format, ...) {
 }
 #endif
 
-/* Android library leaves are bounded independently of the host filesystem. */
-#define LUNA_GUEST_NAME_MAX 255
+#define LUNA_ELF_NEEDED
+#include "linker64.h"
 
 static lunaria_touch_event
 touch_to_lunaria(const ArmExecTouchEvent *te)
@@ -98,118 +101,42 @@ extern void arm64_exec_svc_ring_dump(void);
  * dependency such as libunity.so -> libmain.so was silently left unresolved.
  * Android system libraries are provided by Lunaria's SVC/runtime bridge and
  * therefore deliberately have no guest ELF beside the APK libraries. */
-static int elf_dep_seen(const char *name, char seen[][LUNA_GUEST_NAME_MAX + 1], size_t n)
+struct elf_deps {
+  const char *dir, *root;
+  bool elf64;
+  size_t count;
+  char *seen[128];
+};
+
+static void elf_deps_clear(struct elf_deps *deps)
 {
-  for (size_t i = 0; i < n; ++i)
-    if (!strcmp(name, seen[i])) return 1;
-  return 0;
+  while (deps->count) free(deps->seen[--deps->count]);
 }
 
-static int elf_vaddr_to_offset(const Elf64_Phdr *ph, size_t n,
-                               Elf64_Addr va, Elf64_Off *off)
+static bool elf_dep_seen(const struct elf_deps *deps, const char *name)
 {
-  for (size_t i = 0; i < n; ++i) {
-    if (ph[i].p_type != PT_LOAD) continue;
-    if (va >= ph[i].p_vaddr && va < ph[i].p_vaddr + ph[i].p_filesz) {
-      *off = ph[i].p_offset + (va - ph[i].p_vaddr);
-      return 1;
-    }
-  }
-  return 0;
+  if (deps->root && !strcmp(name, deps->root)) return true;
+  for (size_t i = 0; i < deps->count; ++i)
+    if (!strcmp(name, deps->seen[i])) return true;
+  return false;
 }
 
-static size_t elf_read_needed(const char *path,
-                              char names[][LUNA_GUEST_NAME_MAX + 1], size_t cap)
+/* Check the ABI and keep the stream for the dependency walk. */
+static FILE *elf_open(const char *path, bool elf64)
 {
   FILE *f = fopen(path, "rb");
-  Elf64_Ehdr eh = {0};
-  Elf64_Phdr *ph = NULL;
-  size_t count = 0;
-  unsigned char ident[EI_NIDENT];
-  if (!f || fread(ident, sizeof ident, 1, f) != 1 ||
-      memcmp(ident, ELFMAG, SELFMAG) || ident[EI_DATA] != ELFDATA2LSB)
-    goto out;
-  const bool elf32 = ident[EI_CLASS] == ELFCLASS32;
-  if (ident[EI_CLASS] != ELFCLASS32 && ident[EI_CLASS] != ELFCLASS64) goto out;
-  rewind(f);
-  if (elf32) {
-    Elf32_Ehdr h;
-    if (fread(&h, sizeof h, 1, f) != 1 || h.e_machine != EM_ARM ||
-        h.e_phentsize != sizeof(Elf32_Phdr)) goto out;
-    eh.e_phnum = h.e_phnum;
-    eh.e_phoff = h.e_phoff;
-  } else {
-    if (fread(&eh, sizeof eh, 1, f) != 1 || eh.e_machine != EM_AARCH64 ||
-        eh.e_phentsize != sizeof(Elf64_Phdr)) goto out;
+  if (!f) return NULL;
+  /* Both ELF classes share the prefix through e_machine. */
+  Elf32_Ehdr h;
+  if (fread(&h, offsetof(Elf32_Ehdr, e_version), 1, f) == 1 &&
+      !memcmp(h.e_ident, ELFMAG, SELFMAG) && h.e_ident[EI_DATA] == ELFDATA2LSB &&
+      h.e_ident[EI_CLASS] == (elf64 ? ELFCLASS64 : ELFCLASS32) &&
+      h.e_machine == (elf64 ? EM_AARCH64 : EM_ARM)) {
+    rewind(f);
+    return f;
   }
-  if (!eh.e_phnum) goto out;
-  ph = calloc(eh.e_phnum, sizeof *ph);
-  if (!ph || fseeko(f, (off_t)eh.e_phoff, SEEK_SET)) goto out;
-  for (size_t i = 0; i < eh.e_phnum; ++i) {
-    if (elf32) {
-      Elf32_Phdr h;
-      if (fread(&h, sizeof h, 1, f) != 1) goto out;
-      ph[i] = (Elf64_Phdr) {
-        .p_type=h.p_type, .p_flags=h.p_flags,
-                          .p_offset=h.p_offset, .p_vaddr=h.p_vaddr, .p_paddr=h.p_paddr,
-                                                                    .p_filesz=h.p_filesz, .p_memsz=h.p_memsz, .p_align=h.p_align
-      };
-    } else if (fread(&ph[i], sizeof ph[i], 1, f) != 1) goto out;
-  }
-
-  const Elf64_Phdr *dynamic = NULL;
-  for (size_t i = 0; i < eh.e_phnum; ++i)
-    if (ph[i].p_type == PT_DYNAMIC) {
-      dynamic = &ph[i];
-      break;
-    }
-  if (!dynamic || !dynamic->p_filesz) goto out;
-
-  const size_t dyn_size = elf32 ? sizeof(Elf32_Dyn) : sizeof(Elf64_Dyn);
-  size_t ndyn = dynamic->p_filesz / dyn_size;
-  Elf64_Dyn *dyn = calloc(ndyn, sizeof *dyn);
-  if (!dyn || fseeko(f, (off_t)dynamic->p_offset, SEEK_SET)) {
-    free(dyn);
-    goto out;
-  }
-  for (size_t i = 0; i < ndyn; ++i) {
-    if (elf32) {
-      Elf32_Dyn d;
-      if (fread(&d, sizeof d, 1, f) != 1) {
-        free(dyn);
-        goto out;
-      }
-      dyn[i].d_tag = d.d_tag;
-      dyn[i].d_un.d_val = d.d_un.d_val;
-    } else if (fread(&dyn[i], sizeof dyn[i], 1, f) != 1) {
-      free(dyn);
-      goto out;
-    }
-  }
-  Elf64_Addr strtab_va = 0;
-  for (size_t i = 0; i < ndyn && dyn[i].d_tag != DT_NULL; ++i)
-    if (dyn[i].d_tag == DT_STRTAB) strtab_va = dyn[i].d_un.d_ptr;
-  Elf64_Off strtab_off;
-  if (!strtab_va || !elf_vaddr_to_offset(ph, eh.e_phnum,
-                                         strtab_va, &strtab_off)) {
-    free(dyn);
-    goto out;
-  }
-  for (size_t i = 0; i < ndyn && dyn[i].d_tag != DT_NULL && count < cap; ++i) {
-    if (dyn[i].d_tag != DT_NEEDED) continue;
-    if (fseeko(f, (off_t)(strtab_off + dyn[i].d_un.d_val), SEEK_SET)) continue;
-    size_t len = 0;
-    int ch;
-    while (len < LUNA_GUEST_NAME_MAX && (ch = fgetc(f)) != EOF && ch != '\0')
-      names[count][len++] = (char)ch;
-    names[count][len] = '\0';
-    if (len && (ch == '\0' || len == LUNA_GUEST_NAME_MAX)) ++count;
-  }
-  free(dyn);
-out:
-  free(ph);
-  if (f) fclose(f);
-  return count;
+  fclose(f);
+  return NULL;
 }
 
 /* A directory of real AArch64 Android platform libraries.
@@ -261,10 +188,11 @@ static bool a64_platform_image_path(char *path, size_t size, const char *sys,
  * imported a bionic data symbol (optarg, for Crashlytics) failed with
  * "cannot locate symbol" even though syslib-arm64 held the real image.
  * A device does not have two linkers — preload once, for every entry. */
-static void a64_preload_platform_libs(void)
+static void a64_preload_platform_libs(bool preloaded)
 {
   if (arm64_exec_map_interpreter() < 0)
     warnx("failed to map the Android ELF interpreter");
+  if (preloaded) return;
   const char *sys = a64_syslib_dir();
   char libpath[PATH_MAX];
   struct stat stbuf;
@@ -344,92 +272,130 @@ static void a64_preload_platform_libs(void)
   }
 }
 
-static bool elf_matches(const char *path, bool elf64)
+static bool elf_preload_needed(FILE *file, struct elf_deps *deps)
 {
-  unsigned char ident[EI_NIDENT];
-  uint16_t type, machine;
-  FILE *f = fopen(path, "rb");
-  if (!f) return false;
-  bool ok = fread(ident, sizeof ident, 1, f) == 1 &&
-            fread(&type, sizeof type, 1, f) == 1 && fread(&machine, sizeof machine, 1, f) == 1 &&
-            !memcmp(ident, ELFMAG, SELFMAG) && ident[EI_DATA] == ELFDATA2LSB &&
-            ident[EI_CLASS] == (elf64 ? ELFCLASS64 : ELFCLASS32) &&
-            machine == (elf64 ? EM_AARCH64 : EM_ARM);
-  fclose(f);
-  return ok;
-}
-
-static bool elf_preload_needed(const char *path, const char *dir,
-                               char seen[][LUNA_GUEST_NAME_MAX + 1], size_t *seen_n, bool elf64)
-{
-  char needed[64][LUNA_GUEST_NAME_MAX + 1];
-  size_t n = elf_read_needed(path, needed, 64);
-  for (size_t i = 0; i < n; ++i) {
+  const bool elf64 = deps->elf64;
+  const char *dir = deps->dir;
+  if (!file) return true;
+  char *needed[LUNA_NEEDED_MAX];
+  int n = elf_read_needed(file, !elf64, needed);
+  if (n < 0) return false;
+  bool ok = false;
+  const size_t dir_len = strlen(dir);
+  for (int i = 0; i < n; ++i) {
+    const char *name = needed[i];
     /* A64 libc is already in the process namespace. Its native ABI goes
      * through the runtime and its stateless exports use the preloaded image. */
-    if (elf64 && luna_streq(needed[i], "libc.so")) continue;
+    if (elf64 && luna_streq(name, "libc.so")) continue;
     char dep_path[PATH_MAX];
-    struct stat st;
-    if (elf_dep_seen(needed[i], seen, *seen_n)) continue;
-    if (*seen_n < 128) {
-      memcpy(seen[*seen_n], needed[i], LUNA_GUEST_NAME_MAX + 1);
-      seen[*seen_n][LUNA_GUEST_NAME_MAX] = '\0';
-      ++*seen_n;
+    if (elf_dep_seen(deps, name)) continue;
+    size_t name_len = strlen(name);
+    if (deps->count < sizeof deps->seen / sizeof deps->seen[0]) {
+      deps->seen[deps->count++] = needed[i];
+      needed[i] = NULL;
     }
-    size_t dir_len = strlen(dir), name_len = strnlen(needed[i], LUNA_GUEST_NAME_MAX + 1);
     if (dir_len + name_len + 1 > sizeof dep_path) {
-      warnx("AArch64 dependency path too long: %s", needed[i]);
+      warnx("AArch64 dependency path too long: %s", name);
       continue;
     }
     memcpy(dep_path, dir, dir_len);
-    memcpy(dep_path + dir_len, needed[i], name_len + 1);
-    if (stat(dep_path, &st) != 0 || !elf_matches(dep_path, elf64)) {
+    memcpy(dep_path + dir_len, name, name_len + 1);
+    FILE *child = elf_open(dep_path, elf64);
+    if (!child) {
       /* Not beside the APK's libraries.  Before handing it to the SVC
        * bridge, look for the real thing among the platform libraries. */
       const char *sys = elf64 ? a64_syslib_dir() : NULL;
-      if (sys) {
-        char cand[PATH_MAX];
-        if (a64_platform_image_path(cand, sizeof cand, sys, needed[i])) {
-          if (arm_exec_link_library(cand) < 0)
-            warnx("failed to load platform library %s", cand);
-        }
-      }
+      if (sys && a64_platform_image_path(dep_path, sizeof dep_path, sys, name) &&
+          arm_exec_link_library(dep_path) < 0)
+        warnx("failed to load platform library %s", dep_path);
       continue;
     }
-    if (!elf_preload_needed(dep_path, dir, seen, seen_n, elf64)) return false;
+    if (!elf_preload_needed(child, deps)) goto done;
     if (arm_exec_link_library(dep_path) < 0) {
       warnx("failed to load ELF dependency %s", dep_path);
-      return false;
+      goto done;
     }
   }
-  return true;
+  ok = true;
+done:
+  for (int i = 0; i < n; ++i) free(needed[i]);
+  return ok;
+}
+
+static size_t elf_directory(char dir[PATH_MAX], const char *path)
+{
+  const char *slash = strrchr(path, '/');
+  size_t n = slash ? (size_t)(slash - path) + 1 : 0;
+  if (n >= PATH_MAX) return PATH_MAX;
+  memcpy(dir, path, n);
+  dir[n] = 0;
+  return n;
 }
 
 bool arm_loader_load_needed(const char *path, bool elf64)
 {
   char dir[PATH_MAX];
-  char seen[128][LUNA_GUEST_NAME_MAX + 1];
-  size_t seen_n = 0;
-  const char *slash = path ? strrchr(path, '/') : NULL;
-  size_t n = slash ? (size_t)(slash - path) + 1u : 0u;
-  if (!path || n >= sizeof dir) return false;
-  memcpy(dir, path, n);
-  dir[n] = '\0';
+  if (!path) return false;
+  size_t prefix = elf_directory(dir, path);
+  if (prefix == PATH_MAX) return false;
   /* Do not revisit the root through a dependency cycle. */
-  const char *leaf = slash ? slash + 1 : path;
-  snprintf(seen[seen_n++], sizeof seen[0], "%s", leaf);
-  return elf_preload_needed(path, dir, seen, &seen_n, elf64);
+  struct elf_deps deps = {.dir=dir, .root=path + prefix, .elf64=elf64};
+  bool ok = elf_preload_needed(elf_open(path, elf64), &deps);
+  elf_deps_clear(&deps);
+  return ok;
 }
 
-void arm64_loader_load_needed(const char *path)
+/* Mono must precede Unity on ARM32. Both ABIs bind libc++ before IL2CPP
+ * and Swappy, then load their respective Unreal companion libraries. */
+static void preload_companions(const char *path, bool elf64)
 {
-  (void)arm_loader_load_needed(path, true);
-}
+  static const char *const names64[] = {
+    "libc++_shared.so", "libil2cpp.so", "libswappywrapper.so",
+    "libpsoservice.so", "libhwcpipe.so", NULL
+  };
+  static const char *const names32[] = {
+    "libc++_shared.so", "libil2cpp.so", "libswappywrapper.so",
+    "libplaycore.so", "libhwcpipe.so", "libtry-alloc-lib.so",
+    "libOVRPlugin.so", "libvrapi.so", NULL
+  };
+  char dir[PATH_MAX], libpath[PATH_MAX];
+  size_t prefix = elf_directory(dir, path);
+  if (prefix == PATH_MAX) return;
+  memcpy(libpath, dir, prefix);
 
-static void a64_preload_needed(const char *path, const char *dir,
-                               char seen[][LUNA_GUEST_NAME_MAX + 1], size_t *seen_n)
-{
-  (void)elf_preload_needed(path, dir, seen, seen_n, true);
+  if (elf64) {
+    a64_preload_platform_libs(false);
+  } else {
+    const char *mono[] = {"libmono.so", "libmonobdwgc-2.0.so", NULL};
+    for (int i = 0; mono[i]; ++i) {
+      if (prefix + strlen(mono[i]) >= sizeof libpath) continue;
+      strcpy(libpath + prefix, mono[i]);
+      if (!arm_elf_is_arm32(libpath)) continue;
+      printf("preloading mono: %s at base 0x20000000\n", libpath);
+      arm_exec_load_library(libpath, 0x20000000u);
+      break;
+    }
+  }
+
+  struct elf_deps deps = {.dir=dir, .elf64=elf64};
+  const char *const *libs = elf64 ? names64 : names32;
+  for (int i = 0; libs[i]; ++i) {
+    size_t len = strlen(libs[i]);
+    if (prefix + len >= sizeof libpath) continue;
+    memcpy(libpath + prefix, libs[i], len + 1);
+    /* Avoid guest path resolution for absent optional libraries. */
+    struct stat st;
+    if (elf64 ? (stat(libpath, &st) || !arm64_elf_is_arm64(libpath))
+              : !arm_elf_is_arm32(libpath)) continue;
+    /* Resolve libc++ imports against platform libc before binding pthreads. */
+    if (elf64 && i == 0)
+      elf_preload_needed(elf_open(libpath, true), &deps);
+    printf("preloading %s dep: %s\n", elf64 ? "arm64" : "arm32", libpath);
+    if (elf64) arm64_exec_load_library(libpath, 0);
+    else arm_exec_load_library(libpath, 0);
+  }
+  if (elf64) elf_preload_needed(elf_open(path, true), &deps);
+  elf_deps_clear(&deps);
 }
 
 /* LUNARIA_TOUCH_FIFO — taps arriving while the emulator is already running.
@@ -501,7 +467,8 @@ static int touch_parse_coord(const char *s, int extent, float *out,
 static int touch_parse_xy(const char *s, float *x, float *y, const char **end)
 {
   const char *p = NULL;
-  const int w = arm_exec_fb_width(), h = arm_exec_fb_height();
+  int w, h;
+  arm_exec_view_size(&w, &h);
   if (!touch_parse_coord(s, w, x, &p)) return 0;
   while (*p == ' ' || *p == '\t') ++p;
   if (*p != ',') return 0;
@@ -567,8 +534,9 @@ static void touch_fifo_line(const char *line, int frame_count)
     return;
   }
   /* "text <chars>" types into the on-screen field the way the host keyboard does
-   * (GLFW's char callback -> luna_ime_char); "enter" is the Return key.  Both
-   * are ignored while no field has the keyboard, as a physical key would be. */
+   * (GLFW's char callback -> overlay/WebView input, else luna_ime_char); "enter"
+   * is the Return key.  Both are ignored while no field has the keyboard, as a
+   * physical key would be. */
   if (!strncmp(line, "text ", 5)) {
     const unsigned char *u = (const unsigned char *)line + 5;
     while (*u && *u != '\n') {
@@ -577,14 +545,30 @@ static void touch_fifo_line(const char *line, int frame_count)
       if (extra) cp &= 0x3f >> extra;
       ++u;
       for (; extra && (*u & 0xc0) == 0x80; --extra, ++u) cp = (cp << 6) | (*u & 0x3f);
+      if (luna_overlay_host_char(cp)) continue;
+      if (luna_overlay_web_char(cp)) continue;
       luna_ime_char(cp);
     }
     fprintf(stderr, "[loader] TOUCH_FIFO text frame %d\n", frame_count);
     return;
   }
+  /* "fullscreen": on and off. "turn portrait|landscape|any": what an app's
+   * orientation request does there. */
+  if (!strncmp(line, "fullscreen", 10)) {
+    arm_exec_toggle_fullscreen();
+    return;
+  }
+  if (!strncmp(line, "turn ", 5)) {
+    arm_exec_fullscreen_orientation(line[5] == 'l', line[5] == 'a');
+    return;
+  }
   if (!strncmp(line, "enter", 5)) {
-    luna_ime_key(257 /* GLFW_KEY_ENTER */, 0, 1, 0);
-    luna_ime_key(257, 0, 0, 0);
+    if (luna_overlay_web_key(257 /* GLFW_KEY_ENTER */, 1, 0)) {
+      (void)luna_overlay_web_key(257, 0, 0);
+    } else {
+      luna_ime_key(257, 0, 1, 0);
+      luna_ime_key(257, 0, 0, 0);
+    }
     fprintf(stderr, "[loader] TOUCH_FIFO enter frame %d\n", frame_count);
     return;
   }
@@ -758,7 +742,6 @@ void luna_touch_test_tick(int frame_count) { touch_test_tick(frame_count); }
 
 /* Set by the AArch64 run paths so the stall dump reports the A64 JIT state
  * instead of the (idle) A32 one. */
-static int g_dump_arm64;
 
 static uint64_t frame_now_ns(void)
 {
@@ -894,7 +877,7 @@ static void thread_dump_request_tick(void)
 
 static void svc_dump_handler(int sig) {
   (void)sig;
-  if (g_dump_arm64)
+  if (luna_vm.dump_arm64)
     arm64_exec_svc_ring_dump();
   else
     arm_exec_svc_ring_dump();
@@ -1164,7 +1147,7 @@ pump_now_us(void)
  * waited for the guest to call Java before the input method saw it. */
 /* ActivityManager-side transport. Each remote process gets its own exec VM;
  * creation is accepted before Android delivers the component lifecycle. */
-static struct luna_process_pool *g_component_pool;
+static void startup_mark(const char *stage);
 static int component_submit(void *user,const char *process,const void *bytes,size_t size)
 {
   const unsigned char *message=bytes;
@@ -1187,6 +1170,7 @@ static struct {
   char process[512];
   struct luna_process_pool *pool;
 } g_package_pools[PACKAGE_POOL_MAX];
+
 static struct luna_process_pool *package_pool(const char *package)
 {
   if(g_service_channel)return NULL;   /* only the owner of the pools starts hosts */
@@ -1334,22 +1318,12 @@ struct activity_command {
   struct activity_command *next;
   char *package;
   char process[512];
-  unsigned char *message;
   size_t size;
   uint32_t source,seq,destination,previous,serial;
   int phase,status;
   uint64_t deadline;
+  unsigned char message[];  /* Followed by the package name. */
 };
-static pthread_mutex_t activity_lock=PTHREAD_MUTEX_INITIALIZER;
-static struct activity_command *activity_head,*activity_tail,*activity_current;
-static unsigned activity_queued;
-static uint32_t activity_serial,activity_stack[32];
-static int activity_depth;
-static atomic_uint activity_focused;
-static uint32_t activity_closed[32];
-static unsigned activity_nclosed;
-static uint32_t activity_visible[32];
-static unsigned activity_nvisible;
 static void activity_put(unsigned char *p,uint32_t v)
 {
   for(unsigned i=0;i<4;++i)p[i]=(unsigned char)(v>>(8*i));
@@ -1362,11 +1336,11 @@ static int activity_send_host(uint32_t pid,const void *bytes,size_t size)
     int rc=luna_process_pool_send_to_host(g_package_pools[i].pool,pid,bytes,size);
     if(rc!=-ESRCH)return rc;
   }
-  return g_component_pool ? luna_process_pool_send_to_host(g_component_pool,pid,bytes,size) : -ESRCH;
+  return luna_vm.component_pool ? luna_process_pool_send_to_host(luna_vm.component_pool,pid,bytes,size) : -ESRCH;
 }
 static bool activity_forward_key(int key)
 {
-  uint32_t focused=atomic_load(&activity_focused);
+  uint32_t focused=atomic_load(&luna_vm.activity_focused);
   if(!focused || focused==(uint32_t)getpid())return false;
   unsigned char message[20]={'L','A','K','1'};
   activity_put(message+8,(uint32_t)key);
@@ -1378,7 +1352,7 @@ static bool activity_forward_key(int key)
 }
 static bool activity_forward_touch(const ArmExecTouchEvent *touch)
 {
-  uint32_t focused=atomic_load(&activity_focused);
+  uint32_t focused=atomic_load(&luna_vm.activity_focused);
   if(!focused || focused==(uint32_t)getpid())return false;
   if(touch->pointer_count<0 || touch->pointer_count>LUNA_TOUCH_MAX)return true;
   unsigned char message[36+12*LUNA_TOUCH_MAX]={'L','A','T','1'};
@@ -1416,15 +1390,16 @@ static int activity_route(const char *package,const unsigned char *message,size_
   char component[512]; memcpy(component,body+16,cn); component[cn]=0;
   struct lunaria_android_package record;
   if(!lunaria_android_package_find(package,&record))return -ENOENT;
-  const char *self=getenv("ANDROID_PACKAGE_NAME"),*table=NULL;
-  char host[4096],*rows=NULL,*filters=NULL;
-  if(self && !strcmp(self,package))table=getenv("ANDROID_ACTIVITIES");
-  else {
+  const char *self=getenv("ANDROID_PACKAGE_NAME");
+  char *copy=NULL;
+  if(self && !strcmp(self,package)) {
+    const char *table=getenv("ANDROID_ACTIVITIES");
+    copy=strdup(table ? table : "");
+  } else {
+    char host[4096];
     const char *path=record.source_dir ? arm_exec_map_guest_path(record.source_dir,host,sizeof host) : NULL;
-    if(!path || luna_apk_activity_manifest(path,package,&rows,&filters))return -ENOENT;
-    table=rows;
+    if(!path || luna_apk_activity_manifest(path,package,&copy,NULL))return -ENOENT;
   }
-  char *copy=strdup(table ? table : "");
   int rc=copy ? -ENOENT : -ENOMEM;
   for(char *p=copy,*row;p && (row=luna_strsep(&p,"\n"));) {
     char *name=luna_strsep(&row,"|"),*target=luna_strsep(&row,"|");
@@ -1436,158 +1411,171 @@ static int activity_route(const char *package,const unsigned char *message,size_
     rc=n<0 || (size_t)n>=cap ? -ENAMETOOLONG : 0;
     break;
   }
-  free(copy);free(rows);free(filters);
+  free(copy);
   return rc;
 }
 static int activity_enqueue(const char *package,const void *bytes,size_t size)
 {
   if(!package || size<24 || size>LUNA_PROCESS_MESSAGE_MAX)return -EINVAL;
-  struct activity_command *command=calloc(1,sizeof *command);
+  size_t len=strlen(package)+1;
+  if(len>SIZE_MAX-size-sizeof(struct activity_command))return -ENOMEM;
+  struct activity_command *command=malloc(sizeof *command+size+len);
   if(!command)return -ENOMEM;
+  uint32_t source=binder_route_u32((const unsigned char *)bytes+4);
+  uint32_t seq=binder_route_u32((const unsigned char *)bytes+8);
+  *command=(struct activity_command){.size=size,.source=source,.seq=seq};
   int rc=activity_route(package,bytes,size,command->process,sizeof command->process);
   if(rc) { free(command);return rc; }
-  command->package=strdup(package);command->message=malloc(size);command->size=size;
-  if(!command->package || !command->message) { free(command->package);free(command->message);free(command);return -ENOMEM; }
+  command->package=(char *)command->message+size;
+  memcpy(command->package,package,len);
   memcpy(command->message,bytes,size);
-  command->source=binder_route_u32((const unsigned char *)bytes+4);
-  command->seq=binder_route_u32((const unsigned char *)bytes+8);
-  pthread_mutex_lock(&activity_lock);
-  if(activity_queued>=32) {
-    pthread_mutex_unlock(&activity_lock);
-    free(command->package);free(command->message);free(command);return -EAGAIN;
+  pthread_mutex_lock(&luna_vm.activity_lock);
+  if(luna_vm.activity_queued>=32) {
+    pthread_mutex_unlock(&luna_vm.activity_lock);
+    free(command);return -EAGAIN;
   }
-  if(activity_tail)activity_tail->next=command;else activity_head=command;
-  activity_tail=command;++activity_queued;
-  pthread_mutex_unlock(&activity_lock);
+  if(luna_vm.activity_tail)luna_vm.activity_tail->next=command;else luna_vm.activity_head=command;
+  luna_vm.activity_tail=command;++luna_vm.activity_queued;
+  pthread_mutex_unlock(&luna_vm.activity_lock);
   /* The queued command may be taken by another main-loop turn immediately. */
-  activity_reply(binder_route_u32((const unsigned char *)bytes+4),binder_route_u32((const unsigned char *)bytes+8),0);
+  activity_reply(source,seq,0);
   return 0;
 }
 static void activity_process_closed(uint32_t host)
 {
   if(!host)return;
-  pthread_mutex_lock(&activity_lock);
-  if(activity_nclosed<32)activity_closed[activity_nclosed++]=host;
-  if(activity_current) {
-    if(activity_current->phase==-1 && activity_current->previous==host)activity_current->phase=1;
-    if(activity_current->phase==2 && activity_current->destination==host) {
-      activity_current->status=-EPIPE;activity_current->phase=3;
+  pthread_mutex_lock(&luna_vm.activity_lock);
+  if(luna_vm.activity_nclosed<32)luna_vm.activity_closed[luna_vm.activity_nclosed++]=host;
+  if(luna_vm.activity_current) {
+    if(luna_vm.activity_current->phase==-1 && luna_vm.activity_current->previous==host)luna_vm.activity_current->phase=1;
+    if(luna_vm.activity_current->phase==2 && luna_vm.activity_current->destination==host) {
+      luna_vm.activity_current->status=-EPIPE;luna_vm.activity_current->phase=3;
     }
   }
-  pthread_mutex_unlock(&activity_lock);
+  pthread_mutex_unlock(&luna_vm.activity_lock);
 }
 static void activity_observe_reply(const unsigned char *message,size_t size,uint32_t target)
 {
   if(size<24 || memcmp(message,"LBR1",4))return;
   const unsigned char *body=NULL;size_t length=0;
   if(binder_route_body(message,size,&body,&length) || length<12)return;
-  pthread_mutex_lock(&activity_lock);
-  struct activity_command *c=activity_current;
+  pthread_mutex_lock(&luna_vm.activity_lock);
+  struct activity_command *c=luna_vm.activity_current;
   if(c && c->phase==2 && c->source==target && c->seq==binder_route_u32(message+8) &&
       (!c->destination || c->destination==binder_route_u32(message+4))) {
     c->status=(int32_t)binder_route_u32(body);c->phase=3;
   }
-  pthread_mutex_unlock(&activity_lock);
+  pthread_mutex_unlock(&luna_vm.activity_lock);
 }
+static bool process_exit_status(int *status)
+{
+  if (dvm_jni_process_exited(status)) return true;
+  if (!arm_exec_guest_exit_count()) return false;
+  if (status) *status=arm_exec_guest_exit_status();
+  return true;
+}
+
 /* mode: 0=stop/hidden, 1=restart/resume, 2=pause before the new window. */
 static void activity_set_foreground(uint32_t pid,int mode,uint32_t serial)
 {
   if(pid==(uint32_t)getpid()) {
-    if(mode==2)dvm_activity_pause(dvm_jni_vm());
-    else { dvm_activity_foreground(dvm_jni_vm(),mode==1);arm_exec_host_window_visible(mode==1); }
+    if(!process_exit_status(NULL)) {
+      if(mode==2)dvm_activity_pause(dvm_jni_vm());
+      else { dvm_activity_foreground(dvm_jni_vm(),mode==1);arm_exec_host_window_visible(mode==1); }
+    }
     if(mode==2) {
-      pthread_mutex_lock(&activity_lock);
-      if(activity_current && activity_current->serial==serial)activity_current->phase=1;
-      pthread_mutex_unlock(&activity_lock);
+      pthread_mutex_lock(&luna_vm.activity_lock);
+      if(luna_vm.activity_current && luna_vm.activity_current->serial==serial)luna_vm.activity_current->phase=1;
+      pthread_mutex_unlock(&luna_vm.activity_lock);
     }
   } else {
     unsigned char message[12]={'L','A','F','1'};
     activity_put(message+4,serial);activity_put(message+8,(uint32_t)mode);
     if(activity_send_host(pid,message,sizeof message)<0 && mode==2) {
-      pthread_mutex_lock(&activity_lock);
-      if(activity_current && activity_current->serial==serial)activity_current->phase=1;
-      pthread_mutex_unlock(&activity_lock);
+      pthread_mutex_lock(&luna_vm.activity_lock);
+      if(luna_vm.activity_current && luna_vm.activity_current->serial==serial)luna_vm.activity_current->phase=1;
+      pthread_mutex_unlock(&luna_vm.activity_lock);
     }
   }
 }
 static void activity_broker_tick(void)
 {
   if(!dvm_on_main_thread())return;
-  if(!activity_depth) { activity_stack[activity_depth++]=(uint32_t)getpid();atomic_store(&activity_focused,(uint32_t)getpid()); }
+  if(!luna_vm.activity_depth) { luna_vm.activity_stack[luna_vm.activity_depth++]=(uint32_t)getpid();atomic_store(&luna_vm.activity_focused,(uint32_t)getpid()); }
   /* Death / last-window notifications can arrive on a Binder pumping thread. */
-  pthread_mutex_lock(&activity_lock);
-  uint32_t closed[32];unsigned count=activity_current ? 0 : activity_nclosed;
-  memcpy(closed,activity_closed,count*sizeof *closed);
-  if(count)activity_nclosed=0;
-  pthread_mutex_unlock(&activity_lock);
+  pthread_mutex_lock(&luna_vm.activity_lock);
+  uint32_t closed[32];unsigned count=luna_vm.activity_current ? 0 : luna_vm.activity_nclosed;
+  memcpy(closed,luna_vm.activity_closed,count*sizeof *closed);
+  if(count)luna_vm.activity_nclosed=0;
+  pthread_mutex_unlock(&luna_vm.activity_lock);
   for(unsigned k=0;k<count;++k) {
-    uint32_t previous=activity_stack[activity_depth-1];
-    for(int i=activity_depth;i-->1;)if(activity_stack[i]==closed[k]) {
-      memmove(activity_stack+i,activity_stack+i+1,(size_t)(--activity_depth-i)*sizeof *activity_stack);
+    uint32_t previous=luna_vm.activity_stack[luna_vm.activity_depth-1];
+    for(int i=luna_vm.activity_depth;i-->1;)if(luna_vm.activity_stack[i]==closed[k]) {
+      memmove(luna_vm.activity_stack+i,luna_vm.activity_stack+i+1,(size_t)(--luna_vm.activity_depth-i)*sizeof *luna_vm.activity_stack);
     }
-    pthread_mutex_lock(&activity_lock);
-    bool successor=activity_head!=NULL;
-    pthread_mutex_unlock(&activity_lock);
-    if(previous!=activity_stack[activity_depth-1] && !successor) {
-      atomic_store(&activity_focused,activity_stack[activity_depth-1]);
-      activity_set_foreground(activity_stack[activity_depth-1],true,0);
+    pthread_mutex_lock(&luna_vm.activity_lock);
+    bool successor=luna_vm.activity_head!=NULL;
+    pthread_mutex_unlock(&luna_vm.activity_lock);
+    if(previous!=luna_vm.activity_stack[luna_vm.activity_depth-1] && !successor) {
+      atomic_store(&luna_vm.activity_focused,luna_vm.activity_stack[luna_vm.activity_depth-1]);
+      activity_set_foreground(luna_vm.activity_stack[luna_vm.activity_depth-1],true,0);
     }
   }
-  pthread_mutex_lock(&activity_lock);
-  if(!activity_current && activity_head) {
-    activity_current=activity_head;activity_head=activity_head->next;
-    if(!activity_head)activity_tail=NULL;
-    --activity_queued;
-    activity_current->previous=activity_stack[activity_depth-1];
-    activity_current->serial=++activity_serial;
-    activity_current->phase=-1;
-    activity_current->deadline=pump_now_us()+15000000u;
+  pthread_mutex_lock(&luna_vm.activity_lock);
+  if(!luna_vm.activity_current && luna_vm.activity_head) {
+    luna_vm.activity_current=luna_vm.activity_head;luna_vm.activity_head=luna_vm.activity_head->next;
+    if(!luna_vm.activity_head)luna_vm.activity_tail=NULL;
+    --luna_vm.activity_queued;
+    luna_vm.activity_current->previous=luna_vm.activity_stack[luna_vm.activity_depth-1];
+    luna_vm.activity_current->serial=++luna_vm.activity_serial;
+    luna_vm.activity_current->phase=-1;
+    luna_vm.activity_current->deadline=pump_now_us()+15000000u;
   }
-  if(activity_current && activity_current->phase!=3 && pump_now_us()>activity_current->deadline) {
-    activity_current->status=-ETIMEDOUT;activity_current->phase=3;
+  if(luna_vm.activity_current && luna_vm.activity_current->phase!=3 && pump_now_us()>luna_vm.activity_current->deadline) {
+    luna_vm.activity_current->status=-ETIMEDOUT;luna_vm.activity_current->phase=3;
   }
-  struct activity_command *c=activity_current;
+  struct activity_command *c=luna_vm.activity_current;
   int phase=c ? c->phase : -2;
-  pthread_mutex_unlock(&activity_lock);
+  pthread_mutex_unlock(&luna_vm.activity_lock);
   if(!c) {
     uint32_t visible[32];unsigned n=0;
-    pthread_mutex_lock(&activity_lock);
-    n=activity_nvisible;memcpy(visible,activity_visible,n*sizeof *visible);activity_nvisible=0;
-    pthread_mutex_unlock(&activity_lock);
-    for(unsigned k=0;k<n;++k)if(activity_depth>1 && visible[k]==activity_stack[activity_depth-1])
-      activity_set_foreground(activity_stack[activity_depth-2],0,0);
+    pthread_mutex_lock(&luna_vm.activity_lock);
+    n=luna_vm.activity_nvisible;memcpy(visible,luna_vm.activity_visible,n*sizeof *visible);luna_vm.activity_nvisible=0;
+    pthread_mutex_unlock(&luna_vm.activity_lock);
+    for(unsigned k=0;k<n;++k)if(luna_vm.activity_depth>1 && visible[k]==luna_vm.activity_stack[luna_vm.activity_depth-1])
+      activity_set_foreground(luna_vm.activity_stack[luna_vm.activity_depth-2],0,0);
     return;
   }
   if(phase==-1) { activity_set_foreground(c->previous,2,c->serial);return; }
   if(phase==1) {
     const char *self=getenv("ANDROID_PACKAGE_NAME");
     bool own=self && !strcmp(self,c->package);
-    struct luna_process_pool *pool=own ? g_component_pool : package_pool(c->package);
+    struct luna_process_pool *pool=own ? luna_vm.component_pool : package_pool(c->package);
     uint32_t guest=0;
-    pthread_mutex_lock(&activity_lock);c->phase=2;pthread_mutex_unlock(&activity_lock);
+    pthread_mutex_lock(&luna_vm.activity_lock);c->phase=2;pthread_mutex_unlock(&luna_vm.activity_lock);
     int rc=pool ? luna_process_pool_send(pool,c->process,c->message,c->size,&guest) : -ENOENT;
-    pthread_mutex_lock(&activity_lock);
+    pthread_mutex_lock(&luna_vm.activity_lock);
     c->destination=rc ? 0 : luna_process_pool_host_pid(pool,c->process);
     if(rc) {c->status=rc;c->phase=3;}
-    pthread_mutex_unlock(&activity_lock);
+    pthread_mutex_unlock(&luna_vm.activity_lock);
     return;
   }
   if(phase==3) {
     if(!c->status && c->destination) {
-      if(activity_depth==32) {
+      if(luna_vm.activity_depth==32) {
         /* Keep the foreground entry and root when the bounded history fills. */
-        memmove(activity_stack+1,activity_stack+2,30*sizeof *activity_stack);--activity_depth;
+        memmove(luna_vm.activity_stack+1,luna_vm.activity_stack+2,30*sizeof *luna_vm.activity_stack);--luna_vm.activity_depth;
       }
-      if(activity_stack[activity_depth-1]!=c->destination)activity_stack[activity_depth++]=c->destination;
-      atomic_store(&activity_focused,c->destination);
+      if(luna_vm.activity_stack[luna_vm.activity_depth-1]!=c->destination)luna_vm.activity_stack[luna_vm.activity_depth++]=c->destination;
+      atomic_store(&luna_vm.activity_focused,c->destination);
       luna_overlay_google_activity(c->package,true);
     } else {
       activity_set_foreground(c->previous,true,0);
       luna_overlay_google_activity(c->package,false);
       fprintf(stderr,"[activity-broker] destination rejected launch: %s\n",strerror(-c->status));
     }
-    pthread_mutex_lock(&activity_lock);activity_current=NULL;pthread_mutex_unlock(&activity_lock);
-    free(c->package);free(c->message);free(c);
+    pthread_mutex_lock(&luna_vm.activity_lock);luna_vm.activity_current=NULL;pthread_mutex_unlock(&luna_vm.activity_lock);
+    free(c);
   }
 }
 
@@ -1602,15 +1590,11 @@ static int binder_transport_send_fds(void *user,const char *peer,const void *byt
   if(g_service_channel) {
     if(!peer)return luna_process_channel_send_fds(g_service_channel,bytes,size,fds,nfds);
     const size_t n=strlen(peer);
-    unsigned char *wrapped=n<=NAME_MAX_WRAPPED ? malloc(8+n+size) : NULL;
-    if(!wrapped)return -ENOMEM;
-    memcpy(wrapped,"LBF1",4);
-    for(unsigned i=0; i<4; ++i)wrapped[4+i]=(unsigned char)((uint32_t)n>>(i*8));
-    memcpy(wrapped+8,peer,n);
-    memcpy(wrapped+8+n,bytes,size);
-    int rc=luna_process_channel_send_fds(g_service_channel,wrapped,8+n+size,fds,nfds);
-    free(wrapped);
-    return rc;
+    if(n>NAME_MAX_WRAPPED)return -ENOMEM;
+    unsigned char header[8+NAME_MAX_WRAPPED]={'L','B','F','1'};
+    activity_put(header+4,(uint32_t)n);
+    memcpy(header+8,peer,n);
+    return luna_process_channel_send_prefixed(g_service_channel,header,8+n,bytes,size,fds,nfds);
   }
   const unsigned char *direct=bytes;
   if(size>=24 && !memcmp(bytes,"LBA1",4)) {
@@ -1629,7 +1613,7 @@ static int binder_transport_send_fds(void *user,const char *peer,const void *byt
       int rc=luna_process_pool_send_to_host_fds(g_package_pools[i].pool,target,direct+8,size-8,fds,nfds);
       if(rc!=-ESRCH)return rc;
     }
-    return g_component_pool ? luna_process_pool_send_to_host_fds(g_component_pool,target,direct+8,size-8,fds,nfds) : -ESRCH;
+    return luna_vm.component_pool ? luna_process_pool_send_to_host_fds(luna_vm.component_pool,target,direct+8,size-8,fds,nfds) : -ESRCH;
   }
   if(!peer)return -ENOTCONN;
   /* Dynamic receivers live in already-running VMs. The broker fans out the
@@ -1644,8 +1628,8 @@ static int binder_transport_send_fds(void *user,const char *peer,const void *byt
       int rc=luna_process_pool_publish_fds(g_package_pools[i].pool,sender,bytes,size,fds,nfds);
       if(rc<0 && !error)error=rc;
     }
-    if(g_component_pool) {
-      int rc=luna_process_pool_publish_fds(g_component_pool,sender,bytes,size,fds,nfds);
+    if(luna_vm.component_pool) {
+      int rc=luna_process_pool_publish_fds(luna_vm.component_pool,sender,bytes,size,fds,nfds);
       if(rc<0 && !error)error=rc;
     }
     return error;
@@ -1663,7 +1647,7 @@ static int binder_transport_send_fds(void *user,const char *peer,const void *byt
     if(current && !strcmp(current,process))
       return dvm_binder_receive_fds(dvm_jni_vm(),peer,bytes,size,fds,nfds) ? 0 : -EPROTO;
     uint32_t pid=0;
-    return g_component_pool ? luna_process_pool_send_fds(g_component_pool,process,bytes,size,&pid,fds,nfds) : -ENOTCONN;
+    return luna_vm.component_pool ? luna_process_pool_send_fds(luna_vm.component_pool,process,bytes,size,&pid,fds,nfds) : -ENOTCONN;
   }
   struct luna_process_pool *pool=package_pool(peer);
   if(!pool)return -ENOENT;
@@ -1700,18 +1684,18 @@ static void component_reply(void *user,const char *name,uint32_t pid,const void 
   const unsigned char *p=bytes;
   uint32_t host=luna_process_message_host_pid();
   if(size==12 && !memcmp(p,"LAF2",4)) {
-    pthread_mutex_lock(&activity_lock);
-    if(activity_current && activity_current->phase==-1 && activity_current->previous==host && activity_current->serial==binder_route_u32(p+4))activity_current->phase=1;
-    pthread_mutex_unlock(&activity_lock);
+    pthread_mutex_lock(&luna_vm.activity_lock);
+    if(luna_vm.activity_current && luna_vm.activity_current->phase==-1 && luna_vm.activity_current->previous==host && luna_vm.activity_current->serial==binder_route_u32(p+4))luna_vm.activity_current->phase=1;
+    pthread_mutex_unlock(&luna_vm.activity_lock);
     return;
   }
   if(size==8 && !memcmp(p,"LAV1",4)) {
     unsigned state=binder_route_u32(p+4);
     if(!(state&1u) || (state&8u))activity_process_closed(host);
     if(state&2u) {
-      pthread_mutex_lock(&activity_lock);
-      if(activity_nvisible<32)activity_visible[activity_nvisible++]=host;
-      pthread_mutex_unlock(&activity_lock);
+      pthread_mutex_lock(&luna_vm.activity_lock);
+      if(luna_vm.activity_nvisible<32)luna_vm.activity_visible[luna_vm.activity_nvisible++]=host;
+      pthread_mutex_unlock(&luna_vm.activity_lock);
     }
     return;
   }
@@ -1771,13 +1755,13 @@ static void component_pool_tick(void)
     }
   }
   if(!g_service_channel)activity_broker_tick();
-  if(!g_component_pool)return;
-  int rc=luna_process_pool_tick(g_component_pool,component_reply,g_component_pool);
+  if(!luna_vm.component_pool)return;
+  int rc=luna_process_pool_tick(luna_vm.component_pool,component_reply,luna_vm.component_pool);
   if(rc<0 && rc!=-EPIPE)fprintf(stderr,"[service-broker] IPC error: %s\n",strerror(-rc));
   char name[512];
   uint32_t pid,host;
   int status;
-  while(luna_process_pool_next_exit_host(g_component_pool,name,sizeof name,&pid,&host,&status)>0) {
+  while(luna_process_pool_next_exit_host(luna_vm.component_pool,name,sizeof name,&pid,&host,&status)>0) {
     activity_process_closed(host);
     fprintf(stderr,"[service-broker] %s pid=%u exited status=%d\n",name,pid,status);
   }
@@ -1789,8 +1773,25 @@ static void component_pool_wait(unsigned ms)
   struct luna_process_pool *pools[PACKAGE_POOL_MAX+1];
   size_t n=0;
   for(int i=0; i<PACKAGE_POOL_MAX; ++i)if(g_package_pools[i].pool)pools[n++]=g_package_pools[i].pool;
-  if(g_component_pool)pools[n++]=g_component_pool;
+  if(luna_vm.component_pool)pools[n++]=luna_vm.component_pool;
   (void)luna_process_wait(pools,n,NULL,0,(int)ms);
+}
+/* The launcher also hosts the Activity broker. An app exiting after it
+ * starts another task must not tear down the destination's process. */
+static void run_remaining_activities(void)
+{
+  for(int frame=0;;++frame) {
+    pthread_mutex_lock(&luna_vm.activity_lock);
+    bool pending=luna_vm.activity_head || luna_vm.activity_current;
+    pthread_mutex_unlock(&luna_vm.activity_lock);
+    if(!pending && luna_vm.activity_depth<=1) break;
+    if(!frame) arm_exec_host_window_visible(0);
+    component_pool_tick();
+    touch_fifo_tick(frame);
+    ArmExecTouchEvent touch;
+    for(int n=0;n<64 && arm_exec_touch_next(&touch);++n) activity_forward_touch(&touch);
+    component_pool_wait(16);
+  }
 }
 static void component_pool_install(struct dvm *vm,int is_a64)
 {
@@ -1799,23 +1800,15 @@ static void component_pool_install(struct dvm *vm,int is_a64)
   if(luna_os_executable_path(executable,sizeof executable)<0)return;
   /* The Android parent is zygote, independent of the host spawn parent.
    * Reserve ranges above the application's 1000..5095 namespace. */
-  g_component_pool=luna_process_pool_open(executable,is_a64 ? "--service-process-arm64" : "--service-process-arm32",811,5096);
-  if(!g_component_pool) {
+  luna_vm.component_pool=luna_process_pool_open(executable,is_a64 ? "--service-process-arm64" : "--service-process-arm32",811,5096);
+  if(!luna_vm.component_pool) {
     fprintf(stderr,"[service-broker] unavailable: %s\n",strerror(errno));
     return;
   }
-  dvm_service_set_submit(vm,component_submit,g_component_pool);
+  dvm_service_set_submit(vm,component_submit,luna_vm.component_pool);
   dvm_binder_set_transport(binder_transport_send,NULL);
   dvm_binder_set_fd_transport(binder_transport_send_fds,NULL);
   dvm_binder_set_pump(component_pool_tick,component_pool_wait);
-}
-
-static bool process_exit_status(int *status)
-{
-  if (dvm_jni_process_exited(status)) return true;
-  if (!arm_exec_guest_exit_count()) return false;
-  if (status) *status=arm_exec_guest_exit_status();
-  return true;
 }
 
 static void
@@ -1929,10 +1922,14 @@ pump_run_frame(void (*run_threads)(void))
    * media player's own threads need: a video then falls behind its clock and
    * drops frames.  Leave the lock alone for the rest of the period. */
   static const uint64_t period_us = 16000;
-  const uint64_t used = pump_now_us() - (deadline - guest_us);
-  if (used < period_us) {
-    if (profile) acc_wait += period_us - used;
-    (void)dvm_pump_wait_us((unsigned)(period_us - used));
+  const uint64_t period_end = deadline - guest_us + period_us;
+  if (profile && pump_now_us() < period_end) acc_wait += period_end - pump_now_us();
+  for (uint64_t now = pump_now_us(); now < period_end; now = pump_now_us()) {
+    /* Woken early: input, or a render thread became runnable (only this
+     * thread may run it).  Run the guest and keep the rest of the period. */
+    if (!dvm_pump_wait_us((unsigned)(period_end - now))) break;
+    run_threads();
+    if (process_exit_status(NULL) || arm_exec_guest_abort_count()) return;
   }
 }
 
@@ -2311,6 +2308,7 @@ run_dex_activity(struct jvm *jvm, int is_a64)
   const char *trace_frame_value = getenv("LUNARIA_TRACE_PUMP");
   const bool trace_frame = trace_frame_value && luna_streq(trace_frame_value, "1");
   dvm_media_start_event_thread(dvm_jni_vm());
+  luna_os_trim_allocator_after_loads();
   int frame = 0, exit_status = 0;
   for (; max_frames <= 0 || frame < max_frames; ++frame) {
     if (arm_exec_guest_abort_count() > 0) {
@@ -2336,7 +2334,7 @@ run_dex_activity(struct jvm *jvm, int is_a64)
       if(!activity_forward_touch(&touch))(void)dvm_ui_dispatch_touch(input_vm,&touch);
     int key_action,key_code,key_meta,key_repeat;
     for (int n=0; input_vm && n<16 && arm_exec_java_key_next(&key_action,&key_code,&key_meta,&key_repeat); ++n) {
-      uint32_t focused=atomic_load(&activity_focused);
+      uint32_t focused=atomic_load(&luna_vm.activity_focused);
       if(focused && focused!=(uint32_t)getpid()) {
         unsigned char message[20]={'L','A','K','1'};
         activity_put(message+4,(uint32_t)key_action);activity_put(message+8,(uint32_t)key_code);
@@ -2348,7 +2346,7 @@ run_dex_activity(struct jvm *jvm, int is_a64)
      * nothing yet: the host message carries keyboard keys only. */
     luna_pad_event pad;
     for (int n=0; input_vm && n<32 && arm_exec_pad_next(&pad); ++n) {
-      uint32_t focused=atomic_load(&activity_focused);
+      uint32_t focused=atomic_load(&luna_vm.activity_focused);
       if(!focused || focused==(uint32_t)getpid()) (void)dvm_ui_dispatch_pad(input_vm,&pad);
     }
     stall_watch_tick();
@@ -2560,9 +2558,15 @@ static int run_service_process(struct jvm *jvm,int is_a64,int control_fd)
     fprintf(stderr,"[service-process] Application initialization failed\n");
     goto done;
   }
+  startup_mark("service ready");
+  luna_os_trim_allocator_after_loads();
   fprintf(stderr,"[service-process] ready: %s pid=%d\n",
           getenv("ANDROID_PROCESS_NAME") ? getenv("ANDROID_PROCESS_NAME") : "?",arm_exec_guest_pid());
+  /* Application.onCreate may already have started Java workers. Receiver
+   * allocation and handler enqueue both mutate the shared VM heap. */
+  dvm_gil_acquire(process.vm);
   dvm_deliver_boot_completed(process.vm);
+  dvm_gil_release(process.vm);
   void (*run_threads)(void)=is_a64 ? arm64_exec_run_pending_threads : arm_exec_run_pending_threads;
   result=EXIT_SUCCESS;
   while(!process.fatal) {
@@ -2802,6 +2806,7 @@ run_jni_game_arm(struct jvm *jvm)
   arm_exec_run_pending_threads();
   fprintf(stderr, "[loader] entering render loop\n");
   schedule_unsafe_alarm_dump();
+  luna_os_trim_allocator_after_loads();
 
   /* 注意: nativeDone() はここでは呼ばない。Unity 5+ では nativeDone() は
    * UnityPlayer.destroy() からの終了処理であり、レンダーループ前に呼ぶと
@@ -2841,6 +2846,8 @@ run_jni_game_arm(struct jvm *jvm)
                 frame_count);
       }
     }
+    /* Advance timed input even when the guest polls GLFW only on swap. */
+    arm_exec_glfw_poll();
     touch_test_tick(frame_count);
     /* GLFW mouse -> one MotionEvent per queued sample.  Each object carries
      * its own immutable payload (JVM_OBJECT_MOTION); Unity keeps the jobject
@@ -2996,6 +3003,38 @@ void luna_archive_show_failure(void);
 int luna_apk_prepare(int *argc, const char ***argv);
 
 #ifndef _WIN32
+#ifdef __linux__
+/* A tracer can itself be terminated with the foreground process group.
+ * Use only async-signal-safe calls and preserve normal SIGTERM termination. */
+static void host_term_report(int sig, siginfo_t *info, void *context)
+{
+  (void)context;
+  char path[48] = "/proc/", line[96] = "[host-term] sender=";
+  size_t n = sizeof "[host-term] sender=" - 1;
+  unsigned pid = (unsigned)info->si_pid;
+  char digits[16];
+  size_t used = 0;
+  do {
+    digits[used++] = (char)('0' + pid % 10);
+    pid /= 10;
+  } while (pid);
+  size_t pos = sizeof "/proc/" - 1;
+  while (used) path[pos++] = line[n++] = digits[--used];
+  memcpy(path + pos, "/comm", sizeof "/comm");
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd >= 0) {
+    line[n++] = ' ';
+    ssize_t len = read(fd, line + n, sizeof line - n - 1);
+    close(fd);
+    if (len > 0) n += (size_t)len;
+  }
+  if (line[n - 1] != '\n') line[n++] = '\n';
+  ssize_t written = write(STDERR_FILENO, line, n);
+  (void)written;
+  raise(sig);
+}
+#endif
+
 /* A heap check that fails inside libc ("realloc(): invalid next size") aborts with
  * one line of text and nothing about who was running.  The thread that detects the
  * corruption is rarely the one that caused it, but its stack still names the
@@ -3032,13 +3071,259 @@ static void quit_signal(int sig)
 }
 #endif
 
-#ifdef _WIN32
+
+static void shutdown_elf_vm(void)
+{
+  luna_comp_stop();
+  arm_exec_begin_shutdown();
+  dvm_jni_shutdown();
+  arm_exec_shutdown_engines();
+  jvm_release(&luna_vm.launch_jvm);
+}
+
+#ifndef _WIN32
+extern char **environ;
+static bool g_zygote_child;                       /* forked from a zygote: see zygote_serve() */
+static char **g_zygote_argv, **g_zygote_envp;     /* the request as received, for the re-exec fallback */
+static void zygote_reexec(void)
+{
+  execve(g_zygote_argv[0], g_zygote_argv, g_zygote_envp);
+  fprintf(stderr, "[zygote] re-exec %s: %s\n", g_zygote_argv[0], strerror(errno));
+  _exit(127);
+}
+#endif
+
+/* LUNARIA_TIMING=1: milliseconds since the process started, per startup stage. */
+static void startup_mark(const char *stage)
+{
+  static struct timespec t0;
+  static int on = -1;
+  struct timespec now;
+  if (on < 0) { const char *e = getenv("LUNARIA_TIMING"); on = e && *e && *e != '0'; clock_gettime(CLOCK_MONOTONIC, &t0); }
+  if (!on) return;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  fprintf(stderr, "[timing] %7.1f ms  %s\n", (now.tv_sec - t0.tv_sec) * 1e3 + (now.tv_nsec - t0.tv_nsec) / 1e6, stage);
+}
+
+static int run_android_vm(int is_a64, int control_fd)
+{
+  const bool service_process = control_fd >= 0;
+  const char *libdir = getenv("ANDROID_NATIVE_LIB_DIR");
+  if (!libdir || !*libdir) {
+    fprintf(stderr, "[loader] missing ANDROID_NATIVE_LIB_DIR\n");
+    if (service_process) close(control_fd);
+    return EXIT_FAILURE;
+  }
+
+  startup_mark("run_android_vm begin");
+#ifndef _WIN32
+  /* Forked from a zygote, which only knows how to be arm64. */
+  if (g_zygote_child && !is_a64) zygote_reexec();
+  const bool forked = g_zygote_child;
+#else
+  const bool forked = false;
+#endif
+  int init_ok;
+  if (forked) {
+    init_ok = arm64_exec_zygote_specialize();
+  } else {
+    jvm_init_zeroed(&luna_vm.launch_jvm);
+    init_ok = is_a64 ? arm64_exec_context_init(&luna_vm.launch_jvm)
+                     : arm_exec_context_init(&luna_vm.launch_jvm);
+  }
+  if (init_ok < 0) {
+    fprintf(stderr, "[loader] %s context init failed\n", is_a64 ? "arm64" : "arm32");
+    if (service_process) close(control_fd);
+    return EXIT_FAILURE;
+  }
+  startup_mark("context_init done");
+  const char *data_root=getenv("LUNARIA_DATA_ROOT");
+  const char *gms_profile=getenv("LUNARIA_GMS_PROFILE");
+  char state_root[4096],state_dir[4096];
+  if (data_root && luna_google_accounts_directory(data_root,
+      gms_profile && *gms_profile ? gms_profile : "default",
+      state_root,sizeof state_root)==0 &&
+      snprintf(state_dir,sizeof state_dir,"%s/processes",state_root)<(int)sizeof state_dir) {
+    int state_error=luna_process_state_open(state_dir);
+    if (state_error) fprintf(stderr,"[loader] process registry: %s\n",strerror(-state_error));
+  }
+  arm_exec_set_main_lib_dir(libdir);
+  if (!service_process && !arm_exec_host_egl_init())
+    fprintf(stderr, "[loader] early APK-process host EGL init failed\n");
+  /* Same platform images a device maps before zygote forks the app. */
+  startup_mark("pre-preload");
+  if (is_a64) a64_preload_platform_libs(forked);
+  startup_mark("preload done");
+
+  if(!service_process)component_pool_install(dvm_jni_vm(),is_a64);
+  int ret = service_process ? run_service_process(&luna_vm.launch_jvm,is_a64,control_fd) : run_dex_activity(&luna_vm.launch_jvm, is_a64);
+  if(luna_vm.component_pool)dvm_service_set_submit(dvm_jni_vm(),NULL,NULL);
+  if(process_exit_status(&ret) && !service_process) run_remaining_activities();
+  luna_comp_stop();
+  arm_exec_begin_shutdown();
+  dvm_jni_shutdown();
+  /* Close and reap every owned process before the host display goes away.
+   * Stopping the VM first prevents workers from entering a closing pool. */
+  for(int i=0;i<PACKAGE_POOL_MAX;++i) {
+    if(g_package_pools[i].pool)luna_process_pool_close(g_package_pools[i].pool);
+    free(g_package_pools[i].package);free(g_package_pools[i].services);free(g_package_pools[i].providers);
+    memset(&g_package_pools[i],0,sizeof g_package_pools[i]);
+  }
+  if(luna_vm.component_pool) {luna_process_pool_close(luna_vm.component_pool);luna_vm.component_pool=NULL;}
+  arm_exec_shutdown_engines();
+  jvm_release(&luna_vm.launch_jvm);
+  printf("exiting\n");
+  return ret;
+}
+
+
+#ifndef _WIN32
+/* ── zygote ───────────────────────────────────────────────────────────────────────────────────────────────
+ * `lunaria --zygote-arm64 <socket>` builds the package-independent part of an arm64 guest process once (the
+ * emulator context and the platform libraries, see arm64_exec_zygote_init) and forks one copy per component
+ * host the parent asks for.  The pool (luna_process_ipc.c) is the client.  The socket is a byte stream
+ * (macOS has no AF_UNIX SOCK_SEQPACKET), so requests carry their length:
+ *   client -> zygote  [u32 length][u32 argc][u32 envc] then argc+envc NUL-terminated strings; SCM_RIGHTS: the child's control fd
+ *   zygote -> client  struct zygote_reply: 'R' ready | 'P' pid (or -errno) | 'X' pid, wait status
+ * A child that turns out not to be arm64 (decided by luna_apk_prepare from the APK) re-executes itself the
+ * long way round, so a zygote never changes what runs, only how quickly it starts. */
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0   /* macOS: SIGPIPE is ignored instead; it has no AF_UNIX SOCK_SEQPACKET either, so the zygote stays off there */
+#endif
+struct zygote_reply { char type; int32_t a, b; };
+static void zygote_send(int sock, char type, int32_t a, int32_t b)
+{
+  struct zygote_reply r = {type, a, b};
+  while (send(sock, &r, sizeof r, MSG_NOSIGNAL) < 0 && errno == EINTR) {}
+}
+static void zygote_chld(int sig) { (void)sig; }
+static int lunaria_main(int argc, const char *argv[]);
+static int zygote_serve(int sock)
+{
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_handler = zygote_chld;
+  sigemptyset(&sa.sa_mask);
+  sigaction(SIGCHLD, &sa, NULL);
+  signal(SIGPIPE, SIG_IGN);
+#ifdef __linux__
+  prctl(PR_SET_PDEATHSIG, SIGTERM);
+#endif
+  startup_mark("zygote begin");
+  jvm_init_zeroed(&luna_vm.launch_jvm);
+  if (arm64_exec_zygote_init(&luna_vm.launch_jvm) < 0) return EXIT_FAILURE;
+  a64_preload_platform_libs(false);
+  startup_mark("zygote ready");
+  fflush(NULL);   /* a buffered line would otherwise be printed once per child */
+  zygote_send(sock, 'R', 0, 0);
+  for (;;) {
+    int status;
+    pid_t done;
+    while ((done = waitpid(-1, &status, WNOHANG)) > 0) zygote_send(sock, 'X', (int32_t)done, status);
+    struct pollfd pfd = {sock, POLLIN, 0};
+    int ready = poll(&pfd, 1, 100);   /* also the SIGCHLD cadence */
+    if (ready <= 0) continue;
+    static char buffer[1 << 18];
+    char control[CMSG_SPACE(sizeof(int))];
+    uint32_t length = 0;
+    struct iovec iov = {&length, sizeof length};
+    struct msghdr msg = {0};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof control;
+    ssize_t n = recvmsg(sock, &msg, 0);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) break;                    /* the client went away */
+    int ctrl = -1;
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c))
+      if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) memcpy(&ctrl, CMSG_DATA(c), sizeof ctrl);
+    if (ctrl >= 0) fcntl(ctrl, F_SETFD, FD_CLOEXEC);
+    size_t got = (size_t)n;
+    while (got < sizeof length) {         /* a short first read: the length itself is incomplete */
+      ssize_t more = recv(sock, (char *)&length + got, sizeof length - got, 0);
+      if (more < 0 && errno == EINTR) continue;
+      if (more <= 0) return EXIT_SUCCESS;
+      got += (size_t)more;
+    }
+    n = 0;
+    if (length >= 8 && length < sizeof buffer) {
+      while ((size_t)n < length) {
+        ssize_t more = recv(sock, buffer + n, length - (size_t)n, 0);
+        if (more < 0 && errno == EINTR) continue;
+        if (more <= 0) return EXIT_SUCCESS;
+        n += more;
+      }
+    } else length = 0;
+    buffer[n] = 0;
+    if (!length) n = 0;
+    uint32_t argc = 0, envc = 0;
+    char **vector = NULL;
+    if (ctrl >= 0 && n >= 8) {
+      memcpy(&argc, buffer, 4);
+      memcpy(&envc, buffer + 4, 4);
+      if (argc && argc < 64 && envc < 4096) vector = calloc((size_t)argc + envc + 2, sizeof *vector);
+    }
+    if (vector) {
+      const char *at = buffer + 8, *end = buffer + n;
+      uint32_t i = 0;
+      for (; i < argc + envc && at < end; ++i) { vector[i + (i >= argc)] = (char *)at; at += strlen(at) + 1; }
+      if (i != argc + envc) { free(vector); vector = NULL; }
+    }
+    if (!vector) {
+      if (ctrl >= 0) close(ctrl);
+      zygote_send(sock, 'P', -EPROTO, 0);
+      continue;
+    }
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid < 0) {
+      int e = errno;
+      close(ctrl);
+      free(vector);
+      zygote_send(sock, 'P', -e, 0);
+      continue;
+    }
+    if (pid > 0) {
+      close(ctrl);
+      free(vector);
+      zygote_send(sock, 'P', (int32_t)pid, 0);
+      continue;
+    }
+    /* The child: become the process the client described. */
+    close(sock);
+    if (ctrl != 3) { dup2(ctrl, 3); close(ctrl); }
+    fcntl(3, F_SETFD, 0);
+    sa.sa_handler = SIG_DFL;
+    sigaction(SIGCHLD, &sa, NULL);
+    sigset_t none;
+    sigemptyset(&none);
+    sigprocmask(SIG_SETMASK, &none, NULL);
+    /* fork gives this child its own static request buffer. Keep the original
+     * pointer lists for re-exec, since argv and environ can be reordered. */
+    size_t bytes = ((size_t)argc + envc + 2) * sizeof *vector;
+    char **args = malloc(bytes);
+    if (!args) _exit(EXIT_FAILURE);
+    memcpy(args, vector, bytes);
+    g_zygote_argv = vector;
+    g_zygote_envp = vector + argc + 1;
+    environ = args + argc + 1;
+    g_zygote_child = true;
+    startup_mark("zygote child");
+    exit(lunaria_main((int)argc, (const char **)args));
+  }
+  return EXIT_SUCCESS;
+}
+#endif
+
 static int
 lunaria_main(int argc, const char *argv[])
-#else
-int
-main(int argc, const char *argv[])
-#endif
 {
   /* Keep loader milestones in chronological order when stdout and stderr are
    * redirected to one startup log.  Fully buffered stdout otherwise leaves
@@ -3060,6 +3345,15 @@ main(int argc, const char *argv[])
       luna_os_setenv("LUNARIA_UI_TAP_TRIGGER", trigger, 0);
   }
 #ifndef _WIN32
+#ifdef __linux__
+  if (getenv("LUNARIA_TRACE_SIGTERM") && !strcmp(getenv("LUNARIA_TRACE_SIGTERM"), "1")) {
+    struct sigaction action = {0};
+    action.sa_sigaction = host_term_report;
+    action.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGTERM, &action, NULL)) perror("SIGTERM diagnostic handler");
+  }
+#endif
   signal(SIGABRT, host_abort_report);
   /* Register before selecting a launch path, including DEX/NativeActivity. */
   struct sigaction dump_action;
@@ -3128,7 +3422,9 @@ main(int argc, const char *argv[])
     return luna_ios_launch_service(argv[2], argc == 4);
   }
 #endif
+  startup_mark("main: before apk_prepare");
   int launch = luna_apk_prepare(&argc, &argv);
+  startup_mark("main: after apk_prepare");
   if (launch < 0 && argc == 2 && argv[1][0] != '-') luna_archive_show_failure();
   if (launch) return launch < 0 ? EXIT_FAILURE : EXIT_SUCCESS;
 
@@ -3188,259 +3484,47 @@ main(int argc, const char *argv[])
     const int is_a64 = luna_streq(argv[1], "--apk-process-arm64") || luna_streq(argv[1], "--service-process-arm64");
     if(service_process && (argc!=3 || strcmp(argv[2],"3")))
       errx(EXIT_FAILURE,"component process requires control descriptor 3");
-    const char *libdir = getenv("ANDROID_NATIVE_LIB_DIR");
-    if (!libdir || !*libdir)
-      errx(EXIT_FAILURE, "ANDROID_NATIVE_LIB_DIR is required for APK process startup");
-
-    static struct jvm jvm;
-    jvm_init(&jvm);
-    int init_ok = is_a64 ? arm64_exec_context_init(&jvm)
-                  : arm_exec_context_init(&jvm);
-    if (init_ok < 0)
-      errx(EXIT_FAILURE, "%s context init failed",
-           is_a64 ? "arm64" : "arm32");
-    const char *data_root=getenv("LUNARIA_DATA_ROOT");
-    const char *gms_profile=getenv("LUNARIA_GMS_PROFILE");
-    char state_root[4096],state_dir[4096];
-    if (data_root && luna_google_accounts_directory(data_root,
-        gms_profile && *gms_profile ? gms_profile : "default",
-        state_root,sizeof state_root)==0 &&
-        snprintf(state_dir,sizeof state_dir,"%s/processes",state_root)<(int)sizeof state_dir) {
-      int state_error=luna_process_state_open(state_dir);
-      if (state_error) fprintf(stderr,"[loader] process registry: %s\n",strerror(-state_error));
-    }
-    arm_exec_set_main_lib_dir(libdir);
-    if (!service_process && !arm_exec_host_egl_init())
-      fprintf(stderr, "[loader] early APK-process host EGL init failed\n");
-    /* Same platform images a device maps before zygote forks the app. */
-    if (is_a64)
-      a64_preload_platform_libs();
-
-    if(!service_process)component_pool_install(dvm_jni_vm(),is_a64);
-    int ret = service_process ? run_service_process(&jvm,is_a64,3) : run_dex_activity(&jvm, is_a64);
-    if(g_component_pool)dvm_service_set_submit(dvm_jni_vm(),NULL,NULL);
-    (void)process_exit_status(&ret);
-    luna_comp_stop();
-    arm_exec_begin_shutdown();
-    dvm_jni_shutdown();
-    /* Close and reap every owned process before the host display goes away.
-     * Stopping the VM first prevents workers from entering a closing pool. */
-    for(int i=0;i<PACKAGE_POOL_MAX;++i) {
-      if(g_package_pools[i].pool)luna_process_pool_close(g_package_pools[i].pool);
-      free(g_package_pools[i].package);free(g_package_pools[i].services);free(g_package_pools[i].providers);
-      memset(&g_package_pools[i],0,sizeof g_package_pools[i]);
-    }
-    if(g_component_pool) {luna_process_pool_close(g_component_pool);g_component_pool=NULL;}
-    arm_exec_shutdown_engines();
-    jvm_release(&jvm);
-    printf("exiting\n");
-    return ret;
+    return run_android_vm(is_a64, service_process ? 3 : -1);
   }
 
-  /* ARM64 ELF: use A64 dynarmic emulation path */
-  if (arm64_elf_is_arm64(argv[1])) {
-    printf("detected ARM64 ELF — using A64 dynarmic emulation\n");
-    luna_os_setenv("GC_DONT_GC", "1", 0);
-    luna_os_setenv("GC_MAXIMUM_HEAP_SIZE", "268435456", 0);
-    luna_os_setenv("GC_INITIAL_HEAP_SIZE", "67108864",  0);
-    static struct jvm jvm;
-    jvm_init(&jvm);
-
-    if (arm64_exec_context_init(&jvm) < 0)
-      errx(EXIT_FAILURE, "arm64_exec_context_init failed");
-
-    /* Pre-load companion libraries from the same directory */
-    {
-      char dir[4096], libpath[4096];
-      char dep_seen[128][LUNA_GUEST_NAME_MAX + 1] = {{0}};
-      size_t dep_seen_n = 0;
-      struct stat stbuf;
-      snprintf(dir, sizeof(dir), "%s", argv[1]);
-      char *slash = strrchr(dir, '/');
-      if (slash) *(slash + 1) = '\0';
-      else dir[0] = '\0';
-
-      /* Map Android libc's code image only as a pure-code provider.  A
-       * process libc is not an ordinary dlopen dependency: bionic's linker
-       * bootstraps its main-thread TLS, auxv, allocator and libc globals as
-       * one operation before running application constructors.  Running
-       * libc.so's constructors here without that bootstrap produced a
-       * half-initialised libc (Cross Worlds reached a NULL JavaVM call in
-       * UE's fourth constructor).  arm_exec therefore exposes only the
-       * audited stateless routines from this image until that process
-       * bootstrap exists.  Shared with the APK-process entry. */
-      a64_preload_platform_libs();
-
-      /* Relocate dependencies before their consumer, as the Android
-       * dynamic linker does.  Loading libc++ directly used to bind its
-       * pthread imports to emulator SVC thunks because the platform libc
-       * had not entered the ELF global scope yet.  Later DSOs then bound
-       * the same names to bionic, producing two incompatible pthread
-       * implementations in one process. */
-      snprintf(libpath, sizeof(libpath), "%s%s", dir, "libc++_shared.so");
-      if (stat(libpath, &stbuf) == 0 && arm64_elf_is_arm64(libpath)) {
-        a64_preload_needed(libpath, dir, dep_seen, &dep_seen_n);
-        printf("preloading arm64 libc++_shared after dependencies: %s\n",
-               libpath);
-        arm64_exec_load_library(libpath, 0);
-      }
-      /* Unity IL2CPP + Frame Pacing (must precede libunity PLT bind) */
-      static const char *unity_deps[] = {
-        "libil2cpp.so", "libswappywrapper.so", NULL
-      };
-      for (int k = 0; unity_deps[k]; k++) {
-        snprintf(libpath, sizeof(libpath), "%s%s", dir, unity_deps[k]);
-        if (stat(libpath, &stbuf) == 0 && arm64_elf_is_arm64(libpath)) {
-          printf("preloading arm64 dep: %s\n", libpath);
-          arm64_exec_load_library(libpath, 0);
-        }
-      }
-      /* libpsoservice.so and other UE companion libs */
-      static const char *ue_deps[] = {
-        "libpsoservice.so", "libhwcpipe.so", NULL
-      };
-      for (int k = 0; ue_deps[k]; k++) {
-        snprintf(libpath, sizeof(libpath), "%s%s", dir, ue_deps[k]);
-        if (stat(libpath, &stbuf) == 0 && arm64_elf_is_arm64(libpath)) {
-          printf("preloading arm64 dep: %s\n", libpath);
-          arm64_exec_load_library(libpath, 0);
-        }
-      }
-
-      /* Finally follow the main ELF's actual dependency graph.  This
-       * catches APK-private libraries without title-specific name lists. */
-      a64_preload_needed(argv[1], dir, dep_seen, &dep_seen_n);
-    }
-
-    if (!arm64_exec_host_egl_init())
-      fprintf(stderr, "[loader] early arm64 host EGL init failed\n");
-
-    int jni_ver = arm64_exec_jni_onload(argv[1], &jvm);
-    int ret=0;
-    if (!process_exit_status(&ret)) {
-      if (jni_ver < 0) warnx("arm64_exec_jni_onload failed");
-      ret=jni_ver < 0 ? EXIT_FAILURE : run_jni_game_arm64(&jvm);
-      (void)process_exit_status(&ret);
-    }
-    luna_comp_stop();
-    arm_exec_begin_shutdown();
-    dvm_jni_shutdown();
-    arm_exec_shutdown_engines();
-    jvm_release(&jvm);
-    printf("exiting\n");
-    return ret;
-  }
-
-  /* ARM 32-bit ELF: use dynarmic emulation path */
-  if (arm_elf_is_arm32(argv[1])) {
-    printf("detected ARM32 ELF — using dynarmic emulation\n");
-    /* Boehm GC の stop-the-world はシグナルでスレッドを止めるが、協調
-     * スレッドモデルではシグナル配送がなく suspend ack を永遠に待って
-     * ハングする。bdwgc が GC_init で参照する GC_DONT_GC で抑止する
-     * (環境変数で明示指定されていれば尊重する)。
-     * LUNARIA_GC_ENABLE=1 のときは回収を有効化する（リーク抑止の実験/本対応）。
-     * 注意: bdwgc は GC_DONT_GC の「存在」で判定するため、有効化時は
-     * setenv せず unsetenv しておく。 */
-    if (getenv("LUNARIA_GC_ENABLE"))
+  const bool arm64 = arm64_elf_is_arm64(argv[1]);
+  if (arm64 || arm_elf_is_arm32(argv[1])) {
+    const char *abi = arm64 ? "arm64" : "arm";
+    printf("detected ARM%d ELF — using %s emulation\n",
+           arm64 ? 64 : 32, arm64 ? "A64 dynarmic" : "dynarmic");
+    /* Boehm's stop-the-world can hang on cooperative threads. Only
+     * ARM32 supports opting back in. Cap its address-space-based heap. */
+    if (!arm64 && getenv("LUNARIA_GC_ENABLE"))
       luna_os_unsetenv("GC_DONT_GC");
     else
       luna_os_setenv("GC_DONT_GC", "1", 0);
-    /* Boehm GC computes max_heap_size from the 32-bit address space (~4 GB),
-     * producing requests of ~3.7 GB which our mmap bump allocator must reject.
-     * With zero heap the GC calls GC_scratch_alloc(0) -> ABORT("Bad GET_MEM arg").
-     * Cap the heap to 256 MB so the GC gets usable memory without flooding. */
-    luna_os_setenv("GC_MAXIMUM_HEAP_SIZE", "268435456", 0); /* 256 MB */
-    luna_os_setenv("GC_INITIAL_HEAP_SIZE", "67108864",  0); /* 64 MB */
-    static struct jvm jvm;
-    jvm_init(&jvm);
+    luna_os_setenv("GC_MAXIMUM_HEAP_SIZE", "268435456", 0);
+    luna_os_setenv("GC_INITIAL_HEAP_SIZE", "67108864", 0);
 
-    /* ARM context を先に初期化して依存ライブラリをプリロードする。
-     * libmono.so のエクスポートシンボルを libunity.so のパッチより先に収集する。 */
-    if (arm_exec_context_init(&jvm) < 0)
-      errx(EXIT_FAILURE, "arm_exec_context_init failed");
+    jvm_init_zeroed(&luna_vm.launch_jvm);
+    int init = arm64 ? arm64_exec_context_init(&luna_vm.launch_jvm)
+                     : arm_exec_context_init(&luna_vm.launch_jvm);
+    if (init < 0)
+      errx(EXIT_FAILURE, "%s_exec_context_init failed", abi);
 
-    /* 依存ライブラリを引数より同一ディレクトリから探してロードする */
-    {
-      char dir[4096], libpath[4096];
-      struct stat stbuf;
-      snprintf(dir, sizeof(dir), "%s", argv[1]);
-      /* dirname相当 (末尾スラッシュまで) */
-      char *slash = strrchr(dir, '/');
-      if (slash) *(slash + 1) = '\0';
-      else dir[0] = '\0';
+    /* Resolve companion exports and provide EGL before guest constructors. */
+    preload_companions(argv[1], arm64);
+    if (!(arm64 ? arm64_exec_host_egl_init() : arm_exec_host_egl_init()))
+      fprintf(stderr, "[loader] early %s host EGL init failed\n", abi);
 
-      /* libmono.so または libmonobdwgc-2.0.so を探してロード */
-      static const char *mono_candidates[] = {
-        "libmono.so", "libmonobdwgc-2.0.so", NULL
-      };
-      for (int k = 0; mono_candidates[k]; k++) {
-        snprintf(libpath, sizeof(libpath), "%s%s", dir, mono_candidates[k]);
-        if (stat(libpath, &stbuf) == 0 && arm_elf_is_arm32(libpath)) {
-          printf("preloading mono: %s at base 0x20000000\n", libpath);
-          arm_exec_load_library(libpath, 0x20000000u);
-          break;
-        }
-      }
-      /* libmain.so はロードしない: 中身は Java の NativeLoader 経由で
-       * libunity.so を dlopen するだけのスタブで、エミュレーション環境では
-       * NativeLoader 待ちでハングする */
-
-      /* libc++_shared.so -> libil2cpp.so の順 (IL2CPP ゲーム対応) */
-      snprintf(libpath, sizeof(libpath), "%s%s", dir, "libc++_shared.so");
-      if (stat(libpath, &stbuf) == 0 && arm_elf_is_arm32(libpath)) {
-        printf("preloading libc++_shared: %s\n", libpath);
-        arm_exec_load_library(libpath, 0);
-      }
-
-      /* libil2cpp.so: libunity.so より先にシンボルテーブルへ登録 */
-      snprintf(libpath, sizeof(libpath), "%s%s", dir, "libil2cpp.so");
-      if (stat(libpath, &stbuf) == 0 && arm_elf_is_arm32(libpath)) {
-        printf("preloading il2cpp: %s\n", libpath);
-        arm_exec_load_library(libpath, 0);
-      }
-
-      /* libswappywrapper.so (Android Frame Pacing): libunity.so が SwappyGL_* を
-       * 呼ぶため、先にロードして PLT を解決しておかないと NULL 呼び出しになる */
-      snprintf(libpath, sizeof(libpath), "%s%s", dir, "libswappywrapper.so");
-      if (stat(libpath, &stbuf) == 0 && arm_elf_is_arm32(libpath)) {
-        printf("preloading swappywrapper: %s\n", libpath);
-        arm_exec_load_library(libpath, 0);
-      }
-
-      /* UE4 companion libs (DT_NEEDED of libUE4.so / optional plugins) */
-      static const char *ue4_deps[] = {
-        "libplaycore.so", "libhwcpipe.so", "libtry-alloc-lib.so",
-        "libOVRPlugin.so", "libvrapi.so", NULL
-      };
-      for (int k = 0; ue4_deps[k]; k++) {
-        snprintf(libpath, sizeof(libpath), "%s%s", dir, ue4_deps[k]);
-        if (stat(libpath, &stbuf) == 0 && arm_elf_is_arm32(libpath)) {
-          printf("preloading UE4 dep: %s\n", libpath);
-          arm_exec_load_library(libpath, 0);
-        }
-      }
-    }
-
-    /* ホスト側 EGL/GLES2 コンテキストを libunity.so の INIT_ARRAY / JNI_OnLoad よりも
-     * 前に作成する。Unity の INIT_ARRAY コンストラクタが eglGetCurrentContext() を
-     * チェックして EGL 準備済みなら eglGetProcAddress() で GL 関数ポインタを取得する
-     * ため、ここで初期化しておく必要がある。 */
-    if (!arm_exec_host_egl_init())
-      fprintf(stderr, "[loader] early host EGL init failed\n");
-
-    /* メインライブラリ (libunity.so) をロード & JNI_OnLoad 実行 */
-    int jni_ver = arm_exec_jni_onload(argv[1], &jvm);
-    int ret=0;
+    int jni_ver = arm64 ? arm64_exec_jni_onload(argv[1], &luna_vm.launch_jvm)
+                        : arm_exec_jni_onload(argv[1], &luna_vm.launch_jvm);
+    int ret = 0;
     if (!process_exit_status(&ret)) {
-      if (jni_ver < 0) warnx("arm_exec_jni_onload failed");
-      ret=jni_ver < 0 ? EXIT_FAILURE : run_jni_game_arm(&jvm);
+      if (jni_ver < 0) {
+        warnx("%s_exec_jni_onload failed", abi);
+        ret = EXIT_FAILURE;
+      } else {
+        ret = arm64 ? run_jni_game_arm64(&luna_vm.launch_jvm) : run_jni_game_arm(&luna_vm.launch_jvm);
+      }
       (void)process_exit_status(&ret);
     }
-    luna_comp_stop();
-    arm_exec_begin_shutdown();
-    dvm_jni_shutdown();
-    arm_exec_shutdown_engines();
-    jvm_release(&jvm);
+    shutdown_elf_vm();
     printf("exiting\n");
     return ret;
   }
@@ -3494,15 +3578,10 @@ main(int argc, const char *argv[])
     printf("jumping to %p\n", entry.start.ptr);
     raw_start(entry.start.ptr, argc - 1, &argv[1]);
   } else if ((entry.JNI_OnLoad.ptr = bionic_dlsym(handle, "JNI_OnLoad"))) {
-    static struct jvm jvm;
-    jvm_init(&jvm);
-    entry.JNI_OnLoad.fun(&jvm.vm, NULL);
-    ret = run_jni_game(&jvm);
-    luna_comp_stop();
-    arm_exec_begin_shutdown();
-    dvm_jni_shutdown();
-    arm_exec_shutdown_engines();
-    jvm_release(&jvm);
+    jvm_init_zeroed(&luna_vm.launch_jvm);
+    entry.JNI_OnLoad.fun(&luna_vm.launch_jvm.vm, NULL);
+    ret = run_jni_game(&luna_vm.launch_jvm);
+    shutdown_elf_vm();
   } else {
     warnx("no entrypoint found in %s", argv[1]);
   }
@@ -3547,5 +3626,14 @@ done:
   for (int i = 0; i < argc; i++) free(argv[i]);
   free(argv);
   return result;
+}
+#endif
+
+#ifndef _WIN32
+int
+main(int argc, const char *argv[])
+{
+  if (argc == 3 && luna_streq(argv[1], "--zygote-arm64")) return zygote_serve(atoi(argv[2]));
+  return lunaria_main(argc, argv);
 }
 #endif

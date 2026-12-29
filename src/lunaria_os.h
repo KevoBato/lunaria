@@ -167,7 +167,8 @@ extern "C" {
 #endif
 /* Host readiness callback executes without the monitor lock. */
 int luna_fd_monitor_start(void (*ready)(void));
-int luna_fd_monitor_update(const struct pollfd *fds, size_t count, int64_t deadline_ms);
+/* The monitor may sort and merge this disposable list in place. */
+int luna_fd_monitor_update(struct pollfd *fds, size_t count, int64_t deadline_ms);
 void luna_fd_monitor_stop(void);
 /* Diagnostic GL state dump around draws; implemented in luna_host.c. */
 void luna_gl_inspect_draw(uint64_t frame);
@@ -1332,6 +1333,44 @@ static inline struct pollfd luna_pollfd_make(int fd, short events)
   return result;
 }
 
+/* One scheduler publication owns this batch. Guest poll arrays remain intact. */
+enum { LUNA_LOCAL_WATCHES = 16 };
+struct luna_fd_batch {
+  struct pollfd *heap;
+  size_t count, capacity;
+  bool failed;
+  struct pollfd local[LUNA_LOCAL_WATCHES];
+};
+static inline struct pollfd *luna_fd_batch_data(struct luna_fd_batch *b)
+{
+  return b->heap ? b->heap : b->local;
+}
+static inline void luna_fd_append(struct luna_fd_batch *b, const struct pollfd *add, size_t n)
+{
+  if (!n || b->failed) return;
+  const size_t limit = SIZE_MAX / sizeof *add;
+  if (n > limit - b->count) {
+    b->failed = true;
+    return;
+  }
+  size_t need = b->count + n;
+  size_t capacity = b->heap ? b->capacity : LUNA_LOCAL_WATCHES;
+  if (need > capacity) {
+    if (capacity <= limit / 2) capacity *= 2;
+    if (capacity < need) capacity = need;
+    struct pollfd *grown = (struct pollfd *)realloc(b->heap, capacity * sizeof *add);
+    if (!grown) {
+      b->failed = true;
+      return;
+    }
+    if (!b->capacity) memcpy(grown, b->local, b->count * sizeof *add);
+    b->heap = grown;
+    b->capacity = capacity;
+  }
+  memcpy(luna_fd_batch_data(b) + b->count, add, n * sizeof *add);
+  b->count = need;
+}
+
 static inline void luna_poll_load_android(struct pollfd *host, const void *guest, size_t count,
     uint16_t *requests)
 {
@@ -1675,19 +1714,7 @@ size_t luna_os_page_size(void);
 /* One low-bit residency result per host page in [addr, addr + len).
  * addr must be host-page aligned; an unmapped page fails with ENOMEM. */
 int luna_os_residency(void *addr, size_t len, unsigned char *vector);
-/* Resident bytes attributable to the process, summed across the given ranges.
- * The backing type distinguishes anonymous residency from file-cache residency
- * on hosts without page-table accounting. */
-struct luna_resident_range {
-  void *addr;
-  size_t len;
-  int file_backed;
-};
-size_t luna_os_resident_bytes(const struct luna_resident_range *ranges, size_t count);
-/* Resident bytes of the whole process in constant time, or 0 when the host has
- * no such counter.  Per-range accounting walks every mapping (mincore on
- * copy-on-write ones), which is far too slow for a value the guest polls from
- * /proc/<tid>/status hundreds of thousands of times. */
+/* Resident bytes of the whole process in constant time, or 0 when unknown. */
 size_t luna_os_process_resident_bytes(void);
 /* Lock committed pages, or unlock them when unlock is nonzero. */
 int luna_os_memory_lock(void *addr, size_t len, int unlock);
@@ -1779,6 +1806,12 @@ void luna_os_library_close(void *handle);
 /* Remaining bytes on the current downward-growing native thread stack.
  * SIZE_MAX means the host could not determine its boundary. */
 size_t luna_os_stack_remaining(void);
+/* The address just above that stack, or 0 when it is unknown. */
+uintptr_t luna_os_stack_high(void);
+/* Bytes usable in a block from malloc(). */
+size_t luna_os_heap_size(const void *block);
+/* The writable data of the loaded image that contains `address`. */
+void luna_os_image_data(const void *address, void (*visit)(const void *, size_t, void *), void *context);
 
 /* Fatal-error diagnostics for the host stack.  Capture returns the number
  * of addresses written; print writes them to stderr (symbolized where the
@@ -1842,6 +1875,9 @@ int luna_os_sync_all(void);
  * costs a page fault for every page it touches, and that was a twentieth of the
  * process's CPU while a video played.  Called once, before any thread starts. */
 void luna_os_tune_allocator(void);
+/* Give back what loading left free in the allocator, whenever a load is over.
+ * Called by each process once it is up; a thread does the watching. */
+void luna_os_trim_allocator_after_loads(void);
 
 /* Name the calling thread, for the host's own debuggers and profilers. */
 void luna_os_thread_name(const char *name);
@@ -2021,16 +2057,8 @@ static inline void luna_timer_destroy(struct luna_posix_timers *s)
   memset(s,0,sizeof *s);
 }
 
-/* ---- what the machine has ----------------------------------------------
- *
- * The guest sizes its caches and its texture pools from these, so a wrong
- * answer here is a guest that either thrashes or reserves memory the host
- * does not have.  Both return 0 on success. */
-int luna_os_mem_info(uint64_t *total_bytes, uint64_t *avail_bytes);
 /* Peak host resident memory, in Android/Linux's KiB units. */
 uint64_t luna_os_peak_rss_kb(void);
-int luna_os_disk_info(const char *path, uint64_t *total_bytes,
-                      uint64_t *free_bytes, uint64_t *block_size);
 
 /* Host filesystem counters, copied into the guest's own ABI by the core.
  * A host without inode quotas reports zero for the inode counters. */
@@ -2363,19 +2391,6 @@ static inline int luna_vma_map(struct luna_vma_table *t, uint64_t lo,
   return luna_vma_splice(t, first, last - first, piece, k);
 }
 
-/* True when every byte of [lo,hi) is in the table. */
-static inline bool luna_vma_covered(const struct luna_vma_table *t,
-                                    uint64_t lo, uint64_t hi)
-{
-  size_t i = 0;
-  while (i < t->n && t->v[i].hi <= lo) ++i;
-  while (lo < hi) {
-    if (i == t->n || t->v[i].lo > lo) return false;
-    lo = t->v[i++].hi;
-  }
-  return true;
-}
-
 /* Change the protection of the tabled part of [lo,hi). */
 static inline int luna_vma_protect(struct luna_vma_table *t, uint64_t lo,
                                    uint64_t hi, uint32_t prot)
@@ -2410,6 +2425,23 @@ static inline int luna_vma_protect(struct luna_vma_table *t, uint64_t lo,
 static inline char *luna_host_realpath(const char *path, char *result, size_t capacity)
 {
   return luna_file_realpath(path, result, capacity);
+}
+
+/* The emulator's own scratch files (the text behind a synthetic /proc file)
+ * are host files the guest never names: they are made and removed with the
+ * host's calls, not through the guest's links and permissions, whose cache
+ * every such change would otherwise clear. */
+static inline int luna_host_unlink(const char *path)
+{
+  return luna_file_unlink(path);
+}
+static inline int luna_host_mkdir(const char *path, unsigned mode)
+{
+  return luna_file_mkdir(path, mode);
+}
+static inline FILE *luna_host_fopen(const char *path, const char *mode)
+{
+  return luna_file_fopen(path, mode);
 }
 
 /* Host-backed guest files share the same link representation across C and
@@ -2506,6 +2538,9 @@ int luna_process_channel_send(struct luna_process_channel *,const void *,size_t)
 /* Queued sends own CLOEXEC duplicates. Received FDs are borrowed until the
  * channel/pool callback returns; duplicate any FD that must outlive it. */
 int luna_process_channel_send_fds(struct luna_process_channel *,const void *,size_t,const int *,size_t);
+/* Prefix and payload are copied into a single queued message. */
+int luna_process_channel_send_prefixed(struct luna_process_channel *,const void *,size_t,
+                                       const void *,size_t,const int *,size_t);
 const int *luna_process_message_fds(size_t *count);
 /* Origin of a pool callback, retained even after its process was reaped. */
 uint32_t luna_process_message_host_pid(void);
@@ -2580,4 +2615,85 @@ void luna_socket_dns_release(struct luna_dns_reply *reply);
 #ifdef __cplusplus
 }
 #endif
+
+/* Google service environments are independent of each application's profile.
+ * The default environment retains the installation's existing account store. */
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static inline bool luna_google_profile_valid(const char *name)
+{
+  if (!name || !*name || strlen(name) > 64) return false;
+  for (size_t i = 0; name[i]; ++i) {
+    unsigned char c = (unsigned char)name[i];
+    bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+    if (!alnum && c != '_' && !(i && (c == '-' || c == '.'))) return false;
+  }
+  return true;
+}
+/* LUNARIA_GOOGLE_SERVICES=0 runs the app as on a device without Google Mobile Services:
+ * no Play services / Play Store / Services Framework package is visible and no host
+ * process is ever started for them. */
+static inline bool luna_google_services_enabled(void)
+{
+  const char *v = getenv("LUNARIA_GOOGLE_SERVICES");
+  return !(v && (!strcmp(v, "0") || !strcmp(v, "off") || !strcmp(v, "false") || !strcmp(v, "no")));
+}
+static inline const char *luna_google_profile_current(void)
+{
+  const char *profile = getenv("LUNARIA_GMS_PROFILE");
+  return profile && *profile ? profile : "default";
+}
+static inline int luna_google_environment_root(const char *root, const char *profile,
+    char *out, size_t cap)
+{
+  if (!root || !*root || !luna_google_profile_valid(profile)) return -1;
+  int n = !strcmp(profile, "default") ? snprintf(out, cap, "%s", root)
+          : snprintf(out, cap, "%s/system/gms/%s", root, profile);
+  return n < 0 || (size_t)n >= cap ? -1 : 0;
+}
+static inline int luna_google_accounts_directory(const char *root, const char *profile,
+    char *out, size_t cap)
+{
+  if (!root || !*root || !luna_google_profile_valid(profile)) return -1;
+  int n = !strcmp(profile, "default") ? snprintf(out, cap, "%s/system", root)
+          : snprintf(out, cap, "%s/system/gms/%s/system", root, profile);
+  return n < 0 || (size_t)n >= cap ? -1 : 0;
+}
+
+/* Host VPN service bridge. */
+#include <stdbool.h>
+#include <stdint.h>
+
+#define LUNA_VPN_CONSENT_ACTION "lunaria.intent.action.HOST_VPN_CONSENT"
+#define LUNA_VPN_MAX_ADDRESSES 16
+#define LUNA_VPN_MAX_ROUTES 128
+#define LUNA_VPN_MAX_DNS 8
+/* An IP packet occupies one datagram on the private IPv4 loopback pair. */
+#define LUNA_VPN_MAX_PACKET 65507
+
+struct luna_vpn_prefix {
+  uint8_t family; /* 4 or 6 */
+  uint8_t bits;
+  uint8_t bytes[16];
+};
+
+struct luna_vpn_config {
+  unsigned mtu;
+  bool blocking;
+  unsigned naddresses, nroutes, ndns;
+  struct luna_vpn_prefix addresses[LUNA_VPN_MAX_ADDRESSES];
+  struct luna_vpn_prefix routes[LUNA_VPN_MAX_ROUTES];
+  struct luna_vpn_prefix dns[LUNA_VPN_MAX_DNS];
+};
+
+void luna_vpn_init(bool enabled);
+bool luna_vpn_prepared(void);
+/* Returns an owning guest descriptor, or -1 with errno set. */
+int luna_vpn_establish(const struct luna_vpn_config *config);
+bool luna_vpn_protect(int fd);
+
 #endif /* LUNARIA_OS_H */

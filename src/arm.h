@@ -13,6 +13,49 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <errno.h>
+#include <stdlib.h>
+
+/* Per-thread SVC history. */
+enum { SVC_HISTORY_SIZE = 2048, SVC_HISTORY_BLOCK = 128 };
+
+/* The enclosing slot already identifies the thread. */
+struct svc_event {
+  uint32_t svc, lr, r0, raw;
+  uint64_t ns;
+};
+
+struct svc_history {
+  uint64_t written;
+  struct svc_event *blocks[SVC_HISTORY_SIZE / SVC_HISTORY_BLOCK];
+};
+
+static inline void svc_history_reset(struct svc_history *history)
+{
+  /* Reuse allocated blocks. Only entries written since reset are visible. */
+  history->written=0;
+}
+
+static inline void svc_history_push(struct svc_history *history,struct svc_event event)
+{
+  unsigned index=history->written%SVC_HISTORY_SIZE;
+  struct svc_event **block=&history->blocks[index/SVC_HISTORY_BLOCK];
+  if (!*block) {
+    int saved=errno;
+    *block=(struct svc_event *)malloc(SVC_HISTORY_BLOCK*sizeof **block);
+    errno=saved;
+    if (!*block) return;
+  }
+  (*block)[index%SVC_HISTORY_BLOCK]=event;
+  ++history->written;
+}
+
+/* Sequence numbers in [max(0,written-SVC_HISTORY_SIZE),written) are valid. */
+static inline const struct svc_event *svc_history_at(const struct svc_history *history,
+                                                     uint64_t sequence)
+{
+  unsigned index=sequence%SVC_HISTORY_SIZE;
+  return &history->blocks[index/SVC_HISTORY_BLOCK][index%SVC_HISTORY_BLOCK];
+}
 
 /* Both AT_HWCAP and /proc/cpuinfo describe the guest instruction set.
  * The x86-64 backend can translate ARM LSE atomics to locked instructions. */
@@ -111,6 +154,9 @@ int guest_stack_build(void *memory,size_t capacity,uint64_t guest_top,
 void arm_lock_acquire(void);
 void arm_lock_release(void);
 
+/* In the child of a host fork(): forget every other thread's hold on, and queue for, the lock. */
+void arm_lock_fork_child(void);
+
 /* True when this host thread holds the lock. */
 bool arm_lock_held(void);
 
@@ -123,10 +169,6 @@ void     arm_lock_relock(unsigned depth);
 /* Hand the lock to a thread that is waiting for it, if there is one, and take
  * it back.  For a handler that runs long without blocking. */
 void arm_lock_yield(void);
-
-/* How many host threads are executing guest code right now, lock or no lock.
- * Diagnostics only. */
-unsigned arm_lock_waiters(void);
 
 /* Contention on the execution lock, for the [slice] report: wall time with an
  * owner, summed wait over all threads, and the worst single wait (which is
@@ -174,7 +216,6 @@ unsigned long long arm_lock_tag_take_ns(unsigned tag);
  * the same waits have to give the execution lock up instead of spinning while
  * holding it, and that is what this gates — the parallel path, not a fix for
  * anything the sequential one gets wrong.  Set by the ARM side at startup. */
-bool arm_parallel_engines(void);
 void arm_set_parallel_engines(bool on);
 
 #ifdef __cplusplus
@@ -341,7 +382,7 @@ using BackingOffset = uint32_t;
 /* Android arm64 kernels give user space 39 bits of address (7a12345678 and the like); code that packs a
  * pointer into 40 bits, or compares ten-digit addresses, must see the same range here.  0x7000000000 is the
  * lowest address macOS honours as an mmap hint. */
-constexpr GuestVA A64_GUEST_BASE = 0x0000007000000000ull;
+inline GuestVA A64_GUEST_BASE = 0x0000007000000000ull;
 constexpr GuestVA A64_GUEST_SIZE = 0x0000000100000000ull;
 /* The kernel's own two mappings at the top of the user address space.  Every
  * Linux process has them; a process whose /proc/<pid>/maps has no [vdso] was
@@ -405,12 +446,19 @@ struct A64RangeCache {
   uint64_t gen = 0;
   uint64_t host_bias = 0;
 };
-inline thread_local A64RangeCache t_a64_cache[8];
+alignas(64) inline thread_local A64RangeCache t_a64_cache[8];
 /* The span answer depends on where the mapping *ends*, which an insert that
  * merges neighbours or an mprotect that splits one changes without unmapping a
  * byte, so it is validated against g_a64_maps_gen (every change) and not the
  * unmap generation above. */
-inline thread_local A64RangeCache t_a64_span_cache[4];
+struct A64MappedSpan {
+  GuestVA lo, hi;
+  uint64_t gen;
+  uint32_t prot;
+};
+/* Keep alternating source/table lookups in one cache line even when
+ * their virtual addresses select the same set. */
+alignas(64) inline thread_local A64MappedSpan t_a64_span_cache[8][2] = {};
 
 // Caller holds g_a64_maps_mu (either way).
 inline const A64Mapping *a64_find_locked(GuestVA va) {
@@ -423,12 +471,10 @@ inline const A64Mapping *a64_find_locked(GuestVA va) {
   return (va >= it->lo && va < it->hi) ? &*it : nullptr;
 }
 
-inline uintptr_t a64_host_address(GuestVA va, size_t len = 1) {
-  va = a64_mapping_va(va);
-  const uint64_t gen = g_a64_unmap_gen.load(std::memory_order_acquire);
-  A64RangeCache &c = t_a64_cache[(va >> 21) & 7u];
-  if (gen == c.gen && va >= c.lo && va < c.hi && len <= c.hi - va)
-    return (uintptr_t)(va + c.host_bias);
+/* Keep the shared lock and binary search off the direct cache hit path. */
+__attribute__((noinline))
+inline uintptr_t a64_host_address_miss(GuestVA va, size_t len, uint64_t gen,
+                                       A64RangeCache &c) {
   for (const A64RangeCache &o : t_a64_cache)
     if (gen == o.gen && va >= o.lo && va < o.hi && len <= o.hi - va) {
       c = o;
@@ -441,8 +487,35 @@ inline uintptr_t a64_host_address(GuestVA va, size_t len = 1) {
   return len <= c.hi - va ? (uintptr_t)(va + c.host_bias) : 0;
 }
 
+inline uintptr_t a64_host_address(GuestVA va, size_t len = 1) {
+  va = a64_mapping_va(va);
+  const uint64_t gen = g_a64_unmap_gen.load(std::memory_order_acquire);
+  A64RangeCache &c = t_a64_cache[(va >> 21) & 7u];
+  if (gen == c.gen && va >= c.lo && va < c.hi && len <= c.hi - va)
+    return (uintptr_t)(va + c.host_bias);
+  return a64_host_address_miss(va, len, gen, c);
+}
+
 inline bool a64_mapped(GuestVA va) {
   return a64_host_address(va) != 0;
+}
+
+/* Use the full map generation for permissions as well as bounds. Never
+ * retain a pointer into the mutable mapping vector after unlocking it. */
+inline const A64MappedSpan *a64_cached_span(GuestVA mapped) {
+  const uint64_t gen = g_a64_maps_gen.load(std::memory_order_acquire);
+  A64MappedSpan *c = t_a64_span_cache[(mapped >> 21) & 7u];
+  if (gen == c->gen && mapped >= c->lo && mapped < c->hi) return c;
+  if (gen == c[1].gen && mapped >= c[1].lo && mapped < c[1].hi) return c + 1;
+  std::shared_lock<std::shared_mutex> lk(g_a64_maps_mu);
+  const A64Mapping *m = a64_find_locked(mapped);
+  if (!m) return NULL;
+  c[1] = c[0];
+  c->lo = m->lo;
+  c->hi = m->hi;
+  c->prot = m->prot;
+  c->gen = gen;
+  return c;
 }
 
 /* Instruction fetch permission is distinct from address validity.  The old
@@ -452,27 +525,15 @@ inline bool a64_mapped(GuestVA va) {
  * instruction fallback instead. */
 inline bool a64_executable(GuestVA va) {
   va = a64_mapping_va(va);
-  std::shared_lock<std::shared_mutex> lk(g_a64_maps_mu);
-  const A64Mapping *m = a64_find_locked(va);
+  const A64MappedSpan *m = a64_cached_span(va);
   return m && (m->prot & 4u /* PROT_EXEC */) != 0;
 }
 
 // Bytes mapped contiguously from `va`, or 0 when `va` itself is unmapped.
 inline size_t a64_mapped_span(GuestVA va) {
-  va = a64_mapping_va(va);
-  /* Read before the lookup: an entry stored with this generation then never
-   * describes a table newer than the generation it claims. */
-  const uint64_t gen = g_a64_maps_gen.load(std::memory_order_acquire);
-  A64RangeCache &c = t_a64_span_cache[(va >> 21) & 3u];
-  if (gen == c.gen && va >= c.lo && va < c.hi)
-    return (size_t)(c.hi - va);
-  std::shared_lock<std::shared_mutex> lk(g_a64_maps_mu);
-  const A64Mapping *m = a64_find_locked(va);
-  if (!m) return 0u;
-  c.lo  = m->lo;
-  c.hi  = m->hi;
-  c.gen = gen;
-  return (size_t)(m->hi - va);
+  const GuestVA mapped = a64_mapping_va(va);
+  const A64MappedSpan *c = a64_cached_span(mapped);
+  return c ? (size_t)(c->hi - mapped) : 0;
 }
 
 /* True when every byte in [va, va+len) has the requested guest permission.
@@ -481,6 +542,11 @@ inline size_t a64_mapped_span(GuestVA va) {
  * does for an access spanning a page/mapping boundary. */
 inline int a64_access_fault_for_prot(GuestVA va, size_t len, uint32_t prot, GuestVA *fault) {
   const GuestVA mapped = a64_mapping_va(va);
+  *fault = va;
+  if (!len || len > UINT64_MAX - mapped) return 1;
+  const A64MappedSpan *c = a64_cached_span(mapped);
+  if (!c) return 1;
+  if (len <= c->hi - mapped) return (c->prot & prot) == prot ? 0 : 2;
   GuestVA bad = mapped;
   std::shared_lock<std::shared_mutex> lk(g_a64_maps_mu);
   const int code = luna_vm_access_fault(g_a64_maps.data(), g_a64_maps.size(),
@@ -1683,7 +1749,7 @@ inline void guest_va_layout_arm64(void) {
   NOOP_RET0         = LIBC_DATA + 0x100u;
   // The SL_IID/tzname/stdio page and the OpenSL ES vtable page keep their A32 addresses (0x41014000 / 0x41016000) by.
   MISC_DATA         = 0x0A015000u;
-  SL_PAGE_BASE      = 0x0A016000u; /* 8 KiB: 64-bit vtables + instances */
+  SL_PAGE_BASE      = 0x0A016000u; /* 8 KiB: 64-bit OpenSL ES vtables */
   /* DETOUR64_STUB_BASE occupies 0x0A018000.  The next two windows must not
    * overlap each other: the GL string ring is written by host code on every
    * glGetString, so any thread whose TLS page landed inside it had its
@@ -1701,7 +1767,7 @@ inline void guest_va_layout_arm64(void) {
   CB_STACK_BASE     = 0xFF000000u; /* .. 0x100000000 */
   g_cb_slots        = CB_MAX_SLOTS;
   SENTINEL_ADDR     = 0x0E200000u; /* must not alias CB nest stacks */
-  /* 0x0E300000: FAST_SYNC64_PAGE (arm_exec.cpp), 8 KiB of stubs. */
+  /* 0x0E300000: 8 KiB fast sync stubs, then 4 KiB pthread and callback code. */
   /* 0x0F000000..0x0F040000: RX host-call code (arm_exec.cpp). */
   // Guest thread stacks: [0x40000000, HEAP_BASE) — 256 MiB, i.
   THREAD_STACK_BASE = 0x40000000u;
@@ -1807,11 +1873,13 @@ constexpr uint32_t SL_VT_PLAY       = 32u;
 constexpr uint32_t SL_VT_BUFQ       = 48u;
 constexpr uint32_t SL_VT_VOLUME     = 56u;
 constexpr uint32_t SL_VT_ANDROIDCFG = 72u;
-constexpr uint32_t SL_VT_SLOTS      = 128u; /* reserved before instances */
+constexpr uint32_t SL_VT_SLOTS      = 128u; /* the vtables */
 constexpr uint32_t SL_INST_WORDS    = 8u;   /* per instance */
 // Instance words: [0]=vtable [1]=kind [2]=bufq callback [3]=callback context [4]=owning object.
 enum : uint32_t { SL_KIND_ENGINE = 1, SL_KIND_OUTMIX, SL_KIND_PLAYER };
-inline uint32_t g_sl_inst_next = 0;
+/* Live objects made by the engine (players and output mixes): object -> kind.  Android allows
+ * MAX_INSTANCE (32) of them per engine at a time. */
+inline std::map<uint32_t, uint32_t> g_sl_objects;
 // SL_IID_* data symbol address → interface name (filled as they are resolved).
 inline std::map<uint32_t, std::string> g_sl_iid_names;
 

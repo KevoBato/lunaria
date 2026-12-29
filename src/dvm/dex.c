@@ -55,15 +55,6 @@ size_t dex_sleb(const struct dex_file *d, size_t off, int32_t *out)
   return off;
 }
 
-/* uleb128p1: the encoded value is the real one plus one, so 0 means -1. */
-static size_t dex_ulebp1(const struct dex_file *d, size_t off, int32_t *out)
-{
-  uint32_t v;
-  off = dex_uleb(d, off, &v);
-  *out = (int32_t)v - 1;
-  return off;
-}
-
 /* --- container ---------------------------------------------------------- */
 
 static bool dex_parse_header(struct dex_file *d)
@@ -131,94 +122,68 @@ bool dex_open_memory(struct dex_file *d, const uint8_t *data, size_t len,
     return false;
   }
   d->strings = calloc(d->string_ids_size ? d->string_ids_size : 1, sizeof *d->strings);
-  d->fixups  = calloc(d->string_ids_size ? d->string_ids_size : 1, sizeof *d->fixups);
-  if (!d->strings || !d->fixups) {
+  if (!d->strings) {
     dex_close(d);
     return false;
   }
   return true;
 }
 
-bool dex_open(struct dex_file *d, const char *path)
-{
-  memset(d, 0, sizeof *d);
-  FILE *f = fopen(path, "rb");
-  if (!f) return false;
-  if (fseek(f, 0, SEEK_END) != 0) {
-    fclose(f);
-    return false;
-  }
-  long size = ftell(f);
-  if (size <= 0) {
-    fclose(f);
-    return false;
-  }
-  rewind(f);
-  uint8_t *buf = malloc((size_t)size);
-  if (!buf) {
-    fclose(f);
-    return false;
-  }
-  size_t got = fread(buf, 1, (size_t)size, f);
-  fclose(f);
-  if (got != (size_t)size) {
-    free(buf);
-    return false;
-  }
-  if (!dex_open_memory(d, buf, got, path)) {
-    free(buf);
-    return false;
-  }
-  d->owned = buf;
-  return true;
-}
+struct dex_fixup {
+  struct dex_fixup *next;
+  char text[];
+};
 
 void dex_close(struct dex_file *d)
 {
   if (!d) return;
-  if (d->fixups) {
-    for (uint32_t i = 0; i < d->string_ids_size; ++i)
-      free(d->fixups[i]);
+  while (d->fixups) {
+    struct dex_fixup *next = d->fixups->next;
     free(d->fixups);
+    d->fixups = next;
   }
   free(d->strings);
   free(d->cls_hash);
   free(d->path);
-  free(d->owned);
   memset(d, 0, sizeof *d);
 }
 
 /* --- strings ------------------------------------------------------------ */
 
-/* MUTF-8 differs from UTF-8 in two ways: NUL is encoded as C0 80, and code
- * points above the BMP are encoded as a surrogate pair of three-byte
- * sequences.  Both forms are rejected by anything expecting plain UTF-8, so we
- * normalise them into a private copy the first time such a string is read. */
-static bool mutf8_needs_fixup(const uint8_t *s, const uint8_t *end)
+/* Fold six-byte MUTF-8 surrogate pairs into four-byte UTF-8. Leave
+ * ordinary strings and isolated surrogates in the original mapping. */
+static bool mutf8_pair(const uint8_t *s)
 {
-  /* c0 80 (the MUTF-8 spelling of U+0000) is left alone: it is already safe
-   * to carry in a C string, and it keeps the character count right.  Only
-   * surrogate pairs have to be folded into real UTF-8. */
-  while ((s = memchr(s, 0xed, (size_t)(end - s))) != NULL) {
-    if (end - s >= 2 && (s[1] & 0xf0) == 0xa0) return true;
-    ++s;
-  }
-  return false;
+  return s[0] == 0xed && (s[1] & 0xf0) == 0xa0 &&
+         s[3] == 0xed && (s[4] & 0xf0) == 0xb0;
 }
 
-static char *mutf8_to_utf8(const uint8_t *s, const uint8_t *end)
+static const char *dex_decode_string(struct dex_file *d, const uint8_t *raw, const uint8_t *end)
 {
-  size_t n = (size_t)(end - s);
-  char *out = malloc(n + 1);
-  if (!out) return NULL;
-  char *w = out;
-  while (*s) {
+  const uint8_t *s = raw;
+  while (end - s >= 6) {
+    s = memchr(s, 0xed, (size_t)(end - s) - 5);
+    if (!s) return (const char *)raw;
+    if (mutf8_pair(s)) break;
+    ++s;
+  }
+  if (end - s < 6) return (const char *)raw;
+
+  size_t n = (size_t)(end - raw);
+  if (n > SIZE_MAX - sizeof(struct dex_fixup) - 1) return NULL;
+  struct dex_fixup *copy = malloc(sizeof *copy + n + 1);
+  if (!copy) return NULL;
+  copy->next = d->fixups;
+  d->fixups = copy;
+  size_t prefix = (size_t)(s - raw);
+  memcpy(copy->text, raw, prefix);
+  char *w = copy->text + prefix;
+  while (s < end) {
     /* c0 80 falls through untouched: dropping it silently shortened the
      * string by a character, which broke length checks on binary payloads
      * carried as strings (Play services stores its signing certificates
      * that way). */
-    if (end - s >= 6 && s[0] == 0xed && (s[1] & 0xf0) == 0xa0 &&
-        s[3] == 0xed && (s[4] & 0xf0) == 0xb0) {
+    if (end - s >= 6 && mutf8_pair(s)) {
       uint32_t hi = 0xd800u | (uint32_t)(s[1] & 0x0f) << 6 | (s[2] & 0x3f);
       uint32_t lo = 0xdc00u | (uint32_t)(s[4] & 0x0f) << 6 | (s[5] & 0x3f);
       uint32_t cp = 0x10000u + ((hi - 0xd800u) << 10) + (lo - 0xdc00u);
@@ -232,7 +197,7 @@ static char *mutf8_to_utf8(const uint8_t *s, const uint8_t *end)
     *w++ = (char)*s++;
   }
   *w = '\0';
-  return out;
+  return copy->text;
 }
 
 const char *dex_string(struct dex_file *d, uint32_t idx)
@@ -250,15 +215,7 @@ const char *dex_string(struct dex_file *d, uint32_t idx)
   const uint8_t *end = memchr(d->p + p, 0, d->len - p);
   if (!end) return NULL;
 
-  const uint8_t *raw = d->p + p;
-  if (mutf8_needs_fixup(raw, end)) {
-    char *fixed = mutf8_to_utf8(raw, end);
-    if (!fixed) return NULL;
-    d->fixups[idx] = fixed;
-    d->strings[idx] = fixed;
-  } else {
-    d->strings[idx] = (const char *)raw;
-  }
+  d->strings[idx] = dex_decode_string(d, d->p + p, end);
   return d->strings[idx];
 }
 
@@ -317,66 +274,67 @@ const char *dex_proto_return(struct dex_file *d, uint32_t proto_idx)
   return dex_type(d, dex_u32_at(d, d->proto_ids_off + (size_t)proto_idx * 12u + 4u));
 }
 
-int dex_proto_params(struct dex_file *d, uint32_t proto_idx,
-                     const char **out, int max)
+static int proto_parameters(const struct dex_file *d, uint32_t proto, size_t *ids)
 {
-  if (proto_idx >= d->proto_ids_size) return -1;
-  uint32_t off = dex_u32_at(d, d->proto_ids_off + (size_t)proto_idx * 12u + 8u);
+  if (proto >= d->proto_ids_size) return -1;
+  size_t off = dex_u32_at(d, d->proto_ids_off + (size_t)proto * 12u + 8u);
   if (!off) return 0;
-  if (off + 4 > d->len) return -1;
+  if (off > d->len || d->len - off < 4) return -1;
   uint32_t n = dex_u32_at(d, off);
-  if (off + 4u + (uint64_t)n * 2u > d->len) return -1;
-  for (uint32_t i = 0; i < n && (int)i < max; ++i)
-    out[i] = dex_type(d, dex_u16_at(d, off + 4u + (size_t)i * 2u));
+  *ids = off + 4;
+  if (n > INT_MAX || n > (d->len - *ids) / 2) return -1;
   return (int)n;
+}
+
+int dex_proto_params(struct dex_file *d, uint32_t proto, const char **out, int max)
+{
+  size_t ids;
+  int n = proto_parameters(d, proto, &ids);
+  for (int i = 0; i < n && i < max; ++i)
+    out[i] = dex_type(d, dex_u16_at(d, ids + (size_t)i * 2));
+  return n;
+}
+
+static char *build_signature(struct dex_file *d, uint32_t proto, char *buf, size_t capacity)
+{
+  size_t ids;
+  int n = proto_parameters(d, proto, &ids);
+  if (n < 0 || n > 256) return NULL;
+  const char *ret = dex_proto_return(d, proto);
+  if (!ret) return NULL;
+  size_t ret_size = strlen(ret) + 1;
+  size_t size = ret_size + 2;
+  const char *args[n ? n : 1];
+  for (int i = 0; i < n; ++i) {
+    args[i] = dex_type(d, dex_u16_at(d, ids + (size_t)i * 2));
+    if (!args[i]) return NULL;
+    size_t len = strlen(args[i]);
+    if (len > SIZE_MAX - size) return NULL;
+    size += len;
+  }
+  if (size > capacity) return NULL;
+  if (!buf && !(buf = malloc(size))) return NULL;
+  char *p = buf;
+  *p++ = '(';
+  for (int i = 0; i < n; ++i) {
+    size_t l = strlen(args[i]);
+    memcpy(p, args[i], l);
+    p += l;
+  }
+  *p++ = ')';
+  memcpy(p, ret, ret_size);
+  return buf;
 }
 
 bool dex_proto_signature(struct dex_file *d, uint32_t proto_idx,
                          char *buf, size_t buf_sz)
 {
-  const char *params[256];
-  int n = dex_proto_params(d, proto_idx, params, 256);
-  if (n < 0 || n > 256) return false;
-  const char *ret = dex_proto_return(d, proto_idx);
-  if (!ret) return false;
-  const size_t rl = strlen(ret);
-
-  size_t used = 0;
-  if (buf_sz < 3) return false;
-  buf[used++] = '(';
-  for (int i = 0; i < n; ++i) {
-    if (!params[i]) return false;
-    size_t l = strlen(params[i]);
-    if (used + l + 2 + rl > buf_sz) return false;
-    memcpy(buf + used, params[i], l);
-    used += l;
-  }
-  buf[used++] = ')';
-  if (used + rl + 1 > buf_sz) return false;
-  memcpy(buf + used, ret, rl);
-  buf[used + rl] = '\0';
-  return true;
+  return buf && build_signature(d, proto_idx, buf, buf_sz);
 }
 
 char *dex_proto_signature_alloc(struct dex_file *d, uint32_t proto_idx)
 {
-  const char *params[256];
-  int n = dex_proto_params(d, proto_idx, params, 256);
-  const char *ret = dex_proto_return(d, proto_idx);
-  if (n < 0 || n > 256 || !ret) return NULL;
-  size_t size = strlen(ret) + 3u;
-  for (int i = 0; i < n; ++i) {
-    if (!params[i]) return NULL;
-    size_t len = strlen(params[i]);
-    if (len > SIZE_MAX - size) return NULL;
-    size += len;
-  }
-  char *sig = malloc(size);
-  if (sig && !dex_proto_signature(d, proto_idx, sig, size)) {
-    free(sig);
-    return NULL;
-  }
-  return sig;
+  return build_signature(d, proto_idx, NULL, SIZE_MAX);
 }
 
 static const char *dex_class_desc(struct dex_file *d, uint32_t i)
@@ -384,32 +342,42 @@ static const char *dex_class_desc(struct dex_file *d, uint32_t i)
   return dex_type(d, dex_u32_at(d, d->class_defs_off + (size_t)i * 32u));
 }
 
+static void dex_index_classes(struct dex_file *d)
+{
+  uint32_t n = d->class_defs_size;
+  uint32_t cap = 4;
+  while (cap <= (uint64_t)n + n / 2u) {
+    if (cap > UINT32_MAX / 2u) return;
+    cap <<= 1;
+  }
+  uint32_t *slots = calloc(cap, sizeof *slots);
+  if (!slots) return;
+
+  /* Since n < cap, the bits above the index can filter hash collisions. */
+  uint32_t mask = cap - 1u;
+  for (uint32_t i = 0; i < n; ++i) {
+    const char *name = dex_class_desc(d, i);
+    if (!name) continue;
+    uint32_t hash = dvm_str_hash(name), k = hash & mask;
+    while (slots[k]) k = (k + 1u) & mask;
+    slots[k] = (hash & ~mask) | (i + 1u);
+  }
+  d->cls_hash = slots;
+  d->cls_hash_cap = cap;
+}
+
 int dex_find_class(struct dex_file *d, const char *descriptor)
 {
-  if (!descriptor) return -1;
-  if (!d->cls_hash && d->class_defs_size) {
-    uint32_t cap = 64;
-    while (cap < d->class_defs_size * 2u) cap <<= 1;
-    uint32_t *h = calloc(cap, sizeof *h);
-    if (h) {
-      for (uint32_t i = 0; i < d->class_defs_size; ++i) {
-        const char *t = dex_class_desc(d, i);
-        if (!t) continue;
-        uint32_t m = cap - 1u, k = dvm_str_hash(t) & m;
-        while (h[k]) k = (k + 1u) & m;
-        h[k] = i + 1u;
-      }
-      d->cls_hash = h;
-      d->cls_hash_cap = cap;
-    }
-  }
+  if (!descriptor || !d->class_defs_size) return -1;
+  if (!d->cls_hash) dex_index_classes(d);
   if (d->cls_hash) {
-    uint32_t m = d->cls_hash_cap - 1u, k = dvm_str_hash(descriptor) & m;
-    while (d->cls_hash[k]) {
-      uint32_t i = d->cls_hash[k] - 1u;
+    uint32_t mask = d->cls_hash_cap - 1u, hash = dvm_str_hash(descriptor);
+    for (uint32_t k = hash & mask; d->cls_hash[k]; k = (k + 1u) & mask) {
+      uint32_t slot = d->cls_hash[k];
+      if ((slot ^ hash) & ~mask) continue;
+      uint32_t i = (slot & mask) - 1u;
       const char *t = dex_class_desc(d, i);
       if (t && !strcmp(t, descriptor)) return (int)i;
-      k = (k + 1u) & m;
     }
     return -1;
   }
@@ -1308,8 +1276,3 @@ int dex_value_array(const struct dex_file *d, const struct dex_value *array,
 
 /* Silence "defined but not used" for the p1 helper: it is part of the format
  * and used by the debug_info decoder that lives in the interpreter. */
-size_t dex_ulebp1_(const struct dex_file *d, size_t off, int32_t *out);
-size_t dex_ulebp1_(const struct dex_file *d, size_t off, int32_t *out)
-{
-  return dex_ulebp1(d, off, out);
-}

@@ -19,6 +19,8 @@
 
 #define _GNU_SOURCE
 #include <stdint.h>
+#include <inttypes.h>
+#include <stdbool.h>
 #include "lunaria_os.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -223,22 +225,102 @@ ios_va ios_call_double(ios_va fn, ios_va a, ios_va b, double d)
 #define IOS_NATIVE_SVC 0x200000u
 
 typedef void (*host_fn)(ios_reg *r);
+typedef uint64_t (*passthrough_fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 
 struct host_symbol {
     const char *name;
     host_fn fn;
 };
 
-static struct {
-    char *name;
-    host_fn fn;
+enum slot_kind { SLOT_HANDLER, SLOT_DATA, SLOT_NATIVE, SLOT_PASSTHROUGH };
+struct host_slot {
+    const char *name;
     ios_va address;
-    int data;
-    uint32_t native;
-    unsigned next_native;
-    void *host;                     /* a C library function of this machine that serves the import as it is */
-} slots[MAX_SYMBOLS];
+    union {
+        host_fn fn;
+        passthrough_fn host;
+    };
+    uint16_t next, next_handler, registration_index;
+    uint8_t kind, native_stub;
+};
+static struct host_slot slots[MAX_SYMBOLS];
 static unsigned slot_count;
+_Static_assert(MAX_SYMBOLS <= UINT16_MAX, "slot links store index + 1");
+enum { SYMBOL_BUCKETS = 2048 };
+static uint16_t slot_tails[SYMBOL_BUCKETS];
+
+static unsigned symbol_bucket(const char *name)
+{
+    uint32_t hash = 5381;
+    while (*name) hash = hash * 33 + (uint8_t)*name++;
+    return (hash ^ (hash >> 16)) & (SYMBOL_BUCKETS - 1);
+}
+
+struct symbol_key {
+    const char *name;
+    unsigned bucket;
+};
+
+static struct symbol_key symbol_key(const char *name)
+{
+    return (struct symbol_key){name, symbol_bucket(name)};
+}
+
+/* A native stub may share its name with an import. Ordinary lookups keep
+ * the earliest registration, while native calls only use explicit stubs. */
+static const struct host_slot *slot_find(struct symbol_key key, int native_only)
+{
+    unsigned tail = slot_tails[key.bucket];
+    if (!tail) return NULL;
+    unsigned link = tail;
+    do {
+        link = slots[link - 1].next;
+        const struct host_slot *slot = &slots[link - 1];
+        if ((!native_only || slot->native_stub) && !strcmp(slot->name, key.name)) return slot;
+    } while (link != tail);
+    return NULL;
+}
+
+static unsigned slot_add(struct symbol_key key, int native_stub)
+{
+    unsigned n = slot_count++;
+    uint16_t *tail = &slot_tails[key.bucket];
+    slots[n].name = key.name;
+    slots[n].registration_index = UINT16_MAX;
+    slots[n].native_stub = native_stub;
+    /* A circular bucket keeps registration order with one index per bucket. */
+    slots[n].next = *tail ? slots[*tail - 1].next : n + 1;
+    if (*tail) slots[*tail - 1].next = n + 1;
+    *tail = n + 1;
+    return n;
+}
+
+/* Reuse the earliest callable stub even when several imports alias a handler. */
+enum { HANDLER_BUCKETS = 1024 };
+static uint16_t handler_heads[HANDLER_BUCKETS];
+
+static uint16_t *handler_link(host_fn fn)
+{
+    uintptr_t key = (uintptr_t)fn;
+    unsigned bucket = ((key >> 4) ^ (key >> 15)) & (HANDLER_BUCKETS - 1);
+    uint16_t *link = &handler_heads[bucket];
+    while (*link && slots[*link - 1].fn != fn) link = &slots[*link - 1].next_handler;
+    return link;
+}
+
+static void slot_bind_handler(unsigned n, host_fn fn)
+{
+    slots[n].fn = fn;
+    uint16_t *link = handler_link(fn);
+    if (!*link) *link = n + 1;
+}
+
+static const struct host_slot *handler_find(host_fn fn)
+{
+    unsigned link = *handler_link(fn);
+    return link ? &slots[link - 1] : NULL;
+}
+
 static uint32_t data_top = DATA_BASE;
 static int mapped;
 
@@ -314,9 +396,11 @@ static void trace_range(const char *what, ios_va dst, ios_va src, ios_va n, ios_
     if (!init) {
         init = 1;
         const char *e = getenv("LUNARIA_TRACE_IOS_RANGE");
-        if (e) sscanf(e, "%x:%x", &lo, &hi);
+        if (e) sscanf(e, "%" SCNx64 ":%" SCNx64, &lo, &hi);
     }
-    if (hi && dst < hi && dst + n > lo) fprintf(stderr, "[range] %s dst=%#x src=%#x n=%u lr=%#x\n", what, dst, src, n, lr);
+    if (hi && dst < hi && dst + n > lo)
+        fprintf(stderr, "[range] %s dst=%#" PRIx64 " src=%#" PRIx64 " n=%" PRIu64 " lr=%#" PRIx64 "\n",
+                what, dst, src, n, lr);
 }
 static void h_memcpy(ios_reg *r)
 {
@@ -671,91 +755,101 @@ void ios_host_set_object_formatter(int (*fn)(ios_va, char *, size_t)) { object_f
 static int guest_format(char *out, size_t cap, const char *fmt, struct va *a)
 {
     size_t n = 0;
-    char *tmp = NULL;
-    size_t total = 0;
-#define EMIT(buf, len) do { size_t l_ = (len); \
-        if (n < cap) memcpy(out + n, (buf), l_ < cap - n ? l_ : cap - n); n += l_; } while (0)
-    for (; *fmt; fmt++) {
-        if (*fmt != '%') { EMIT(fmt, 1); continue; }
-        char spec[32];
-        unsigned k = 0;
-        spec[k++] = *fmt++;
-        int longs = 0, star;
-        while (*fmt && strchr("-+ #0", *fmt) && k < 24) spec[k++] = *fmt++;
-        for (star = 0; star < 2; star++) {
-            if (*fmt == '*') {
-                k += (unsigned)snprintf(spec + k, 8, "%d", (int)va_word(a));
-                fmt++;
-            } else while (*fmt >= '0' && *fmt <= '9' && k < 24) spec[k++] = *fmt++;
-            if (star == 0 && *fmt == '.') spec[k++] = *fmt++; else break;
+    while (*fmt) {
+        size_t room = n < cap ? cap - n : 0;
+        char *dst = room ? out + n : NULL;
+        if (*fmt != '%') {
+            size_t run = strcspn(fmt, "%");
+            if (room) memcpy(dst, fmt, run < room ? run : room - 1);
+            n += run;
+            fmt += run;
+            continue;
         }
-        while (*fmt && strchr("hlqjzt", *fmt)) { if (*fmt == 'l' || *fmt == 'q' || *fmt == 'j') longs++; fmt++; }
-        char c = *fmt;
-        if (!c) break;
-        char buf[512];
-        int len = 0;
-        if (c == '%') { EMIT("%", 1); continue; }
-        if (strchr("di", c)) {
-            spec[k++] = 'l'; spec[k++] = 'l'; spec[k++] = c; spec[k] = 0;
-            long long v = longs ? (long long)va_dword(a) : (long long)(int32_t)va_word(a);
-            len = snprintf(buf, sizeof buf, spec, v);
+
+        /* Leave room for two expanded int arguments and the "ll" suffix. */
+        char spec[64] = "%";
+        unsigned k = 1;
+        ++fmt;
+        while (*fmt && strchr("-+ #0", *fmt) && k < 24) spec[k++] = *fmt++;
+        for (int precision = 0; precision < 2; ++precision) {
+            if (*fmt == '*') {
+                int value = (int)va_word(a);
+                if (precision && value < 0) --k; /* omit the decimal point */
+                else k += (unsigned)snprintf(spec + k, sizeof spec - k, "%d", value);
+                ++fmt;
+            } else {
+                while (*fmt >= '0' && *fmt <= '9' && k < 48) spec[k++] = *fmt++;
+            }
+            if (precision || *fmt != '.') break;
+            spec[k++] = *fmt++;
+        }
+        int longs = 0;
+        while (*fmt && strchr("hlqjzt", *fmt)) {
+            if (*fmt == 'l' || *fmt == 'q' || *fmt == 'j') ++longs;
+            ++fmt;
+        }
+        if (!*fmt) break;
+        char c = *fmt++;
+        if (strchr("diuxXo", c)) {
+            spec[k++] = 'l';
+            spec[k++] = 'l';
+        }
+        spec[k++] = c;
+        spec[k] = 0;
+        int len;
+        if (c == 'd' || c == 'i') {
+            long long v = longs ? (long long)va_dword(a) : (int32_t)va_word(a);
+            len = snprintf(dst, room, spec, v);
         } else if (strchr("uxXo", c)) {
-            spec[k++] = 'l'; spec[k++] = 'l'; spec[k++] = c; spec[k] = 0;
             unsigned long long v = longs ? va_dword(a) : va_word(a);
-            len = snprintf(buf, sizeof buf, spec, v);
+            len = snprintf(dst, room, spec, v);
         } else if (strchr("fFeEgGaA", c)) {
-            spec[k++] = c; spec[k] = 0;
             uint64_t bits = va_dword(a);
             double d;
-            memcpy(&d, &bits, 8);
-            len = snprintf(buf, sizeof buf, spec, d);
-        } else if (c == 'c') {
-            buf[0] = (char)va_word(a); len = 1;
+            memcpy(&d, &bits, sizeof d);
+            len = snprintf(dst, room, spec, d);
         } else if (c == 'p') {
-            len = snprintf(buf, sizeof buf, "0x%llx", (unsigned long long)va_word(a));
+            len = snprintf(dst, room, "0x%llx", (unsigned long long)va_word(a));
         } else if (c == 's') {
             ios_va sv = va_word(a);
-            spec[k++] = 's'; spec[k] = 0;
             const char *str = sv ? gp(sv) : "(null)";
-            size_t need = strlen(str) + 64;
-            if (need > total) { tmp = realloc(tmp, need); total = need; }
-            len = snprintf(tmp, total, spec, str);
-            EMIT(tmp, (size_t)len);
-            continue;
+            if (k == 2) {
+                size_t size = strlen(str);
+                if (room) memcpy(dst, str, size < room ? size : room - 1);
+                n += size;
+                continue;
+            }
+            len = snprintf(dst, room, spec, str);
         } else if (c == '@') {
-{
             ios_va obj = va_word(a);
-            len = object_formatter ? object_formatter(obj, buf, sizeof buf) : snprintf(buf, sizeof buf, "<object %#llx>", (unsigned long long)obj);
-            if (len >= (int)sizeof buf) len = (int)sizeof buf - 1;
-        }
+            len = object_formatter ? object_formatter(obj, dst, room)
+                                   : snprintf(dst, room, "<object %#llx>", (unsigned long long)obj);
         } else {
-            buf[0] = '%'; buf[1] = c; len = 2;
+            if (c == 'c') c = (char)va_word(a);
+            else if (c != '%') {
+                if (room > 1) *dst++ = '%';
+                if (room) --room;
+                ++n;
+            }
+            if (room > 1) *dst = c;
+            len = 1;
         }
-        EMIT(buf, (size_t)len);
+        if (len < 0) break;
+        n += (size_t)len;
     }
-    free(tmp);
     if (cap) out[n < cap ? n : cap - 1] = 0;
-    return (int)n;
-#undef EMIT
+    return n > INT32_MAX ? INT32_MAX : (int)n;
 }
 
-/* Format into guest memory; returns the length the full output needs. */
+/* Stage the result so overlapping guest arguments and failed oversized
+ * writes leave the input intact. sprintf's sentinel cap is not a size. */
 static int format_to_guest(ios_va dst, ios_va cap, const char *fmt, struct va *a)
 {
-    size_t size = cap ? cap : 1;
-    char *tmp = malloc(size < 4096 ? 4096 : size);
-    char *buf = tmp;
-    int n = guest_format(buf, 4096, fmt, a);
-    if (n >= 4096) { /* re-run with a big enough buffer */
-        free(tmp);
-        return -1;
-    }
-    if (cap) {
-        ios_va copy = (ios_va)n < cap - 1 ? (ios_va)n : cap - 1;
-        memcpy(gp(dst), buf, copy);
-        ((char *)gp(dst))[copy] = 0;
-    }
-    free(tmp);
+    char buf[4096];
+    size_t room = cap < sizeof buf ? (size_t)cap : sizeof buf;
+    int n = guest_format(buf, room, fmt, a);
+    if (n >= (int)sizeof buf) return -1;
+    if (room) memcpy(gp(dst), buf, (size_t)n < room ? (size_t)n + 1 : room);
     return n;
 }
 
@@ -763,7 +857,7 @@ static void sprintf_common(ios_reg *r, ios_va dst, ios_va cap, ios_va fmt, struc
 {
     int n = format_to_guest(dst, cap, gp(fmt), &a);
     if (n < 0) n = 0;
-    if (getenv("LUNARIA_TRACE_IOS_FORMAT")) fprintf(stderr, "[format] \"%s\" -> \"%s\"\n", (char *)gp(fmt), (char *)gp(dst));
+    if (cap && getenv("LUNARIA_TRACE_IOS_FORMAT")) fprintf(stderr, "[format] \"%s\" -> \"%s\"\n", (char *)gp(fmt), (char *)gp(dst));
     r[0] = (ios_va)n;
 }
 static void h_snprintf(ios_reg *r)
@@ -915,7 +1009,6 @@ static void h_time(ios_reg *r)
 }
 static void h_rintf(ios_reg *r) { ret_flt(r, rintf(flt(r[0]))); }
 static void h_zero(ios_reg *r) { r[0] = 0; }
-static void h_one(ios_reg *r) { r[0] = 1; }
 static void h_mach_timebase_info(ios_reg *r)
 {
     ios_wr32(r[0], 1);
@@ -2118,7 +2211,6 @@ static void h_dlsym(ios_reg *r);
 static ios_va thread_port(ios_va tid) { return 0x1003 + tid * 0x100; }
 static void h_pthread_mach_thread_np(ios_reg *r) { r[0] = thread_port(ios_rdp(r[0] + 2 * W)); }
 static void h_pthread_from_mach_thread_np(ios_reg *r) { r[0] = record_for_tid((r[0] - 0x1003) / 0x100); }
-static void h_mach_thread_self(ios_reg *r) { r[0] = thread_port(me()); }
 static void h_mach_task_self(ios_reg *r) { r[0] = ios_task_self_port(); }
 static void h_getpid(ios_reg *r) { r[0] = (ios_reg)getpid(); }
 static void h_getpagesize(ios_reg *r) { r[0] = 16384; }
@@ -2512,8 +2604,8 @@ static void h_NSGetEnviron(ios_reg *r)
 
 static ios_va slot_address_of(const char *name)
 {
-    for (unsigned i = 0; i < slot_count; i++) if (slots[i].name && !strcmp(slots[i].name, name)) return slots[i].address;
-    return 0;
+    const struct host_slot *slot = slot_find(symbol_key(name), 0);
+    return slot ? slot->address : 0;
 }
 /* ---- std::ostream: output goes to the host's stdout/stderr ------------------------------------------------- */
 static FILE *ostream_file(ios_va stream) { return stream == slot_address_of("__ZNSt3__14cerrE") ? stderr : stdout; }
@@ -2963,6 +3055,29 @@ static const struct host_symbol table[] = {
     H(signal), H(sigaction), H(opendir), H(readdir), H(closedir), H(access), H(chdir), H(gettimeofday), H(clock), H(mach_absolute_time), { "___error", h_error },
 };
 
+/* Build once in reverse so the first table entry wins on duplicate names. */
+enum { BUILTIN_COUNT = sizeof table / sizeof *table, BUILTIN_BUCKETS = 512 };
+_Static_assert(BUILTIN_COUNT <= UINT16_MAX, "builtin links store index + 1");
+static uint16_t builtin_heads[BUILTIN_BUCKETS], builtin_next[BUILTIN_COUNT];
+
+static void index_builtins(void)
+{
+    for (unsigned i = BUILTIN_COUNT; i; --i) {
+        uint16_t *head = &builtin_heads[symbol_bucket(table[i - 1].name) & (BUILTIN_BUCKETS - 1)];
+        builtin_next[i - 1] = *head;
+        *head = i;
+    }
+}
+
+static const struct host_symbol *builtin_find(struct symbol_key key)
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, index_builtins);
+    for (unsigned i = builtin_heads[key.bucket & (BUILTIN_BUCKETS - 1)]; i; i = builtin_next[i - 1])
+        if (!strcmp(table[i - 1].name, key.name)) return &table[i - 1];
+    return NULL;
+}
+
 /* ---- binding ------------------------------------------------------------- */
 
 static int map_regions(void)
@@ -3006,32 +3121,64 @@ static int is_data_symbol(const char *s)
 }
 
 /* Extra C functions registered by other host modules (Foundation, UIKit, ...). */
-static struct { const char *name; host_fn fn; } *extra;
+struct extra_symbol {
+    const char *name;
+    host_fn fn;
+    uint32_t next, registration_index;
+};
+static struct extra_symbol *extra;
 static size_t extra_count, extra_cap;
+static uint32_t extra_heads[SYMBOL_BUCKETS];
+
 void ios_host_add_functions(const char *const *names, const void *fns, size_t count)
 {
     const host_fn *f = fns;
-    for (size_t i = 0; i < count; i++) {
-        if (extra_count == extra_cap) {
-            extra_cap = extra_cap ? extra_cap * 2 : 64;
-            extra = realloc(extra, extra_cap * sizeof *extra);
-        }
-        extra[extra_count].name = names[i];
-        extra[extra_count++].fn = f[i];
+    if (count > UINT32_MAX - extra_count || count > SIZE_MAX / sizeof *extra - extra_count) return;
+    if (extra_count + count > extra_cap) {
+        size_t cap = extra_count + count;
+        if (cap < extra_cap + extra_cap / 2) cap = extra_cap + extra_cap / 2;
+        if (cap > SIZE_MAX / sizeof *extra) return;
+        struct extra_symbol *grown = realloc(extra, cap * sizeof *extra);
+        if (!grown) return;
+        extra = grown;
+        extra_cap = cap;
     }
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t *head = &extra_heads[symbol_bucket(names[i])];
+        extra[extra_count] = (struct extra_symbol){names[i], f[i], *head, (uint32_t)i};
+        *head = ++extra_count;
+    }
+}
+
+/* ARM64 overrides use the last registration. ARMv7 keeps the first. */
+static const struct extra_symbol *extra_find(struct symbol_key key, int latest)
+{
+    const struct extra_symbol *found = NULL;
+    for (uint32_t link = extra_heads[key.bucket]; link; link = extra[link - 1].next) {
+        const struct extra_symbol *entry = &extra[link - 1];
+        if (strcmp(entry->name, key.name)) continue;
+        if (!found || entry->fn) found = entry;
+        if (latest) break;
+    }
+    return found;
 }
 
 /* dlsym: only symbols this host really implements resolve; the rest are absent, as an optional API would be. */
 static int has_handler(const char *name)
 {
-    for (size_t i = 0; i < sizeof table / sizeof *table; i++) if (!strcmp(table[i].name, name)) return 1;
-    for (size_t i = 0; i < extra_count; i++) if (!strcmp(extra[i].name, name)) return 1;
+    struct symbol_key key = symbol_key(name);
+    if (builtin_find(key) || extra_find(key, 1)) return 1;
     return ios_objc_function(name) != NULL || !strncmp(name, "_gl", 3);
 }
 static void dump_slots(void)
 {
-    for (unsigned i = 0; i < slot_count; i++)
-        fprintf(stderr, "[slot] %#llx %s%s\n", (unsigned long long)slots[i].address, slots[i].name, slots[i].native ? " (native)" : slots[i].data ? " (data)" : slots[i].fn ? "" : " (missing)");
+    for (unsigned i = 0; i < slot_count; i++) {
+        const struct host_slot *slot = &slots[i];
+        const char *label = slot->kind == SLOT_NATIVE ? " (native)" :
+                            slot->kind == SLOT_DATA ? " (data)" :
+                            slot->kind == SLOT_HANDLER && !slot->fn ? " (missing)" : "";
+        fprintf(stderr, "[slot] %#llx %s%s\n", (unsigned long long)slot->address, slot->name, label);
+    }
 }
 
 /* Where a slot's code or data lives: the 32-bit arena's fixed stub and data areas, or, for a 64-bit guest,
@@ -3039,14 +3186,17 @@ static void dump_slots(void)
 #define IOS_HOST_SVC64 0x7fe1u
 static ios_va stub_chunk, stub_chunk_next, stub_chunk_end;
 
-static ios_va slot_stub(unsigned n, ios_va native)
+static ios_va slot_stub32(unsigned n, ios_va native)
 {
-    if (!ios_guest64) {
-        ios_va at = STUB_BASE + 8 * n;
-        ios_wr32(at, 0xef000000u | (native ? native : IOS_HOST_SVC + n));       /* svc */
-        ios_wr32(at + 4, native ? 0xe12fff1eu : 0xe12fff1cu);                   /* bx lr / bx ip */
-        return at;
-    }
+    ios_va at = STUB_BASE + 8 * n;
+    ios_wr32(at, 0xef000000u | (native ? native : IOS_HOST_SVC + n)); /* svc */
+    ios_wr32(at + 4, native ? 0xe12fff1eu : 0xe12fff1cu);            /* bx lr / bx ip */
+    return at;
+}
+
+static ios_va slot_stub(unsigned n)
+{
+    if (!ios_guest64) return slot_stub32(n, 0);
     if (stub_chunk_next == stub_chunk_end) {
         stub_chunk = guest64_map(1u << 16, 7);
         if (!stub_chunk) return 0;
@@ -3230,49 +3380,55 @@ static int is_std_stream(const char *name)
            luna_streq(name, "__ZNSt3__13cinE");
 }
 
+static int bind_data(struct host_slot *slot, ios_va *address, ios_va value)
+{
+    slot->kind = SLOT_DATA;
+    *address = slot->address = value;
+    return 1;
+}
+
 int ios_host_resolve(const char *name, ios_va *address)
 {
     static int registered;
     if (!registered && getenv("LUNARIA_TRACE_IOS_SLOTS")) { registered = 1; atexit(dump_slots); }
-    for (unsigned i = 0; i < slot_count; i++)
-        if (!strcmp(slots[i].name, name)) { *address = slots[i].address; return 1; }
+    struct symbol_key key = symbol_key(name);
+    const struct host_slot *slot = slot_find(key, 0);
+    if (slot) { *address = slot->address; return 1; }
     if ((!ios_guest64 && map_regions()) || slot_count >= MAX_SYMBOLS) return 0;
-    unsigned n = slot_count++;
-    slots[n].name = strdup(name);
+    const struct extra_symbol *entry = extra_find(key, ios_guest64);
+    host_fn fn = ios_guest64 && entry ? entry->fn : NULL;
+    const struct host_symbol *builtin = fn ? NULL : builtin_find(key);
+    /* Only loader scratch strings and guest names need a private copy. */
+    key.name = entry ? entry->name : builtin ? builtin->name : strdup(name);
+    if (!key.name) return 0;
+    unsigned n = slot_add(key, 0);
+    struct host_slot *resolved = &slots[n];
     int number;
     if (ios_guest64 && kernel_call_number(name, &number)) {
-        slots[n].address = kernel_stub(number);
-        if (!slots[n].address) return 0;
-        slots[n].native = 1;                       /* not a host handler: the kernel emulation serves it */
-        *address = slots[n].address;
+        resolved->address = kernel_stub(number);
+        if (!resolved->address) return 0;
+        resolved->kind = SLOT_NATIVE;
+        *address = resolved->address;
         return 1;
     }
-    for (size_t i = 0; ios_guest64 && i < extra_count; i++)
-        if (!strcmp(extra[i].name, name)) slots[n].fn = extra[i].fn;
-    for (size_t i = 0; !slots[n].fn && i < sizeof table / sizeof *table; i++)
-        if (!strcmp(table[i].name, name)) slots[n].fn = table[i].fn;
-    if (!slots[n].fn) slots[n].fn = ios_objc_function(name);
-    for (size_t i = 0; !slots[n].fn && i < extra_count; i++)
-        if (!strcmp(extra[i].name, name)) slots[n].fn = extra[i].fn;
-    if (!slots[n].fn) slots[n].host = passthrough_symbol(name);
+    if (builtin) fn = builtin->fn;
+    if (!fn) fn = ios_objc_function(name);
+    if (!fn && entry) {
+        if (ios_guest64 && !entry->fn) entry = extra_find(key, 0);
+        fn = entry->fn;
+    }
     if (luna_streq(name, "___CFConstantStringClassReference") || luna_streq(name, "__NSConcreteStackBlock") ||
         luna_streq(name, "__NSConcreteGlobalBlock")) {
         const char *cls = !strncmp(name, "___CF", 5) ? "__NSCFConstantString" :
                           strstr(name, "Stack") ? "__NSStackBlock__" : "__NSGlobalBlock__";
-        slots[n].data = 1;
-        slots[n].address = ios_objc_class_cell(cls, 0);
-        *address = slots[n].address;
-        return 1;
+        return bind_data(resolved, address, ios_objc_class_cell(cls, 0));
     }
     if (!strncmp(name, "_OBJC_CLASS_$_", 14) || !strncmp(name, "_OBJC_METACLASS_$_", 18)) {
         int meta = name[6] == 'M';
-        slots[n].data = 1;
-        slots[n].address = ios_objc_class_cell(name + (meta ? 18 : 14), meta);
-        *address = slots[n].address;
-        return 1;
+        return bind_data(resolved, address, ios_objc_class_cell(name + (meta ? 18 : 14), meta));
     }
     /* GL and other emulator services: the stub traps straight into the emulator's own handler. */
-    if (!slots[n].fn && !is_data_symbol(name) && (!strncmp(name, "_gl", 3) || !strncmp(name, "_egl", 4))) {
+    if (!ios_guest64 && !fn && (!strncmp(name, "_gl", 3) || !strncmp(name, "_egl", 4)) && !is_data_symbol(name)) {
         char base[128];
         snprintf(base, sizeof base, "%s", name + 1);
         ios_va svc = arm_exec_svc_for_symbol(base);
@@ -3282,51 +3438,48 @@ int ios_host_resolve(const char *name, ios_va *address)
             svc = arm_exec_svc_for_symbol(base);
         }
         if (svc != UINT32_MAX) {
-            if (!ios_guest64) {
-                slots[n].native = IOS_NATIVE_SVC + svc;
-                slots[n].address = slot_stub(n, slots[n].native);
-                *address = slots[n].address;
-                return 1;
-            }
+            resolved->kind = SLOT_NATIVE;
+            *address = resolved->address = slot_stub32(n, IOS_NATIVE_SVC + svc);
+            return 1;
         }
     }
     if (luna_streq(name, "__dispatch_main_q")) {
         if (!main_queue) main_queue=queue_new("com.apple.main-thread",0,1);
-        slots[n].data=1;
-        *address=slots[n].address=main_queue;
-        return 1;
+        return bind_data(resolved, address, main_queue);
     }
     if (luna_streq(name, "_mach_task_self_")) {
-        slots[n].data=1;
-        slots[n].address=ios_host_data_alloc(8);
-        ios_wr32(slots[n].address,ios_task_self_port());
-        *address=slots[n].address;
-        return 1;
+        ios_va cell = ios_host_data_alloc(8);
+        if (!cell) return 0;
+        ios_wr32(cell, ios_task_self_port());
+        return bind_data(resolved, address, cell);
     }
     if (luna_streq(name, "_tzname")) {
-        slots[n].data = 1;
-        slots[n].address = tz_cell = data_top;
+        tz_cell = data_top;
         data_top += 8;
         publish_zone();
-        *address = tz_cell;
-        return 1;
+        return bind_data(resolved, address, tz_cell);
     }
     if (luna_streq(name, "__ZNSs4_Rep20_S_empty_rep_storageE") ||
         luna_streq(name, "__ZNSs4_Rep11_S_terminalE")) {
-        slots[n].data = 1;
-        slots[n].address = ios_host_data_alloc(16);
-        *address = slots[n].address;
+        bind_data(resolved, address, ios_host_data_alloc(16));
         return *address != 0;
     }
-    if (!slots[n].fn && !slots[n].host && (is_data_symbol(name) || is_std_stream(name))) {
-        slots[n].data = 1;
-        int stream = is_std_stream(name);
-        slots[n].address = slot_data(luna_streq(name, "__DefaultRuneLocale") ? 4224 : stream ? 256 : 64);
-        if (!slots[n].address) return 0;
+    void *host = fn ? NULL : passthrough_symbol(name);
+    if (host) {
+        resolved->kind = SLOT_PASSTHROUGH;
+        _Static_assert(sizeof resolved->host == sizeof host, "dlsym pointer size");
+        memcpy(&resolved->host, &host, sizeof host);
+    }
+    bool unbound = !fn && !host;
+    bool stream = unbound && is_std_stream(name);
+    if (unbound && (stream || is_data_symbol(name))) {
+        resolved->kind = SLOT_DATA;
+        resolved->address = slot_data(luna_streq(name, "__DefaultRuneLocale") ? 4224 : stream ? 256 : 64);
+        if (!resolved->address) return 0;
         if (stream) {
             ios_va vtable = ios_calloc(128);
-            if (vtable) ios_wrp(slots[n].address, vtable + 64);
-            if (strcmp(name, "__ZNSt3__13cinE")) make_stream_buffer(slots[n].address, strcmp(name, "__ZNSt3__14coutE") ? 2 : 1);
+            if (vtable) ios_wrp(resolved->address, vtable + 64);
+            if (strcmp(name, "__ZNSt3__13cinE")) make_stream_buffer(resolved->address, strcmp(name, "__ZNSt3__14coutE") ? 2 : 1);
         }
         /* Named string constants (notification names, dictionary keys, run loop modes). */
         if (string_maker && strncmp(name, "_OBJC_", 6) && strncmp(name, "__", 2) && strncmp(name, "___", 3) &&
@@ -3339,39 +3492,43 @@ int ios_host_resolve(const char *name, ios_va *address)
                 char literal[64];
                 snprintf(literal, sizeof literal, "%s", value);
                 if (literal[0] >= 'A' && literal[0] <= 'Z') literal[0] += 'a' - 'A';
-                ios_wrp(slots[n].address, string_maker(literal));
-            } else ios_wrp(slots[n].address, string_maker(value));
+                ios_wrp(resolved->address, string_maker(literal));
+            } else ios_wrp(resolved->address, string_maker(value));
         }
         if (luna_streq(name, "_NSFoundationVersionNumber")) {
             double v = 1349.0;
             uint64_t bits;
             memcpy(&bits, &v, 8);
-            ios_wr32(slots[n].address, (ios_va)bits);
-            ios_wr32(slots[n].address + 4, (ios_va)(bits >> 32));
+            ios_wr32(resolved->address, (ios_va)bits);
+            ios_wr32(resolved->address + 4, (ios_va)(bits >> 32));
         }
-        if (luna_streq(name, "__DefaultRuneLocale")) fill_rune_locale(slots[n].address);
-        if (luna_streq(name, "___stdinp")) ios_wrp(slots[n].address, file_cell(0));
-        if (luna_streq(name, "___stdoutp")) ios_wrp(slots[n].address, file_cell(1));
-        if (luna_streq(name, "___stderrp")) ios_wrp(slots[n].address, file_cell(2));
-        if (luna_streq(name, "___stack_chk_guard")) ios_wrp(slots[n].address, 0xc0ffee00u);
+        if (luna_streq(name, "__DefaultRuneLocale")) fill_rune_locale(resolved->address);
+        if (luna_streq(name, "___stdinp")) ios_wrp(resolved->address, file_cell(0));
+        if (luna_streq(name, "___stdoutp")) ios_wrp(resolved->address, file_cell(1));
+        if (luna_streq(name, "___stderrp")) ios_wrp(resolved->address, file_cell(2));
+        if (luna_streq(name, "___stack_chk_guard")) ios_wrp(resolved->address, 0xc0ffee00u);
     } else {
-        slots[n].address = slot_stub(n, 0);
-        if (!slots[n].address) return 0;
+        if (resolved->kind == SLOT_HANDLER) {
+            if (entry && entry->fn == fn)
+                resolved->registration_index = entry->registration_index < UINT16_MAX ? entry->registration_index : UINT16_MAX;
+            slot_bind_handler(n, fn);
+        }
+        resolved->address = slot_stub(n);
+        if (!resolved->address) return 0;
     }
-    *address = slots[n].address;
+    *address = resolved->address;
     return 1;
 }
 
 /* A callable guest address for a host handler (an IMP for a host method). */
 ios_va ios_host_make_stub(host_fn fn)
 {
-    for (unsigned i = 0; i < slot_count; i++)
-        if (slots[i].fn == fn && !slots[i].data) return slots[i].address;
+    const struct host_slot *slot = handler_find(fn);
+    if (slot) return slot->address;
     if ((!ios_guest64 && map_regions()) || slot_count >= MAX_SYMBOLS) return 0;
-    unsigned n = slot_count++;
-    slots[n].name = strdup("<imp>");
-    slots[n].fn = fn;
-    slots[n].address = slot_stub(n, 0);
+    unsigned n = slot_add(symbol_key("<imp>"), 0);
+    slot_bind_handler(n, fn);
+    slots[n].address = slot_stub(n);
     return slots[n].address;
 }
 
@@ -3379,39 +3536,42 @@ int ios_host_stopped(void) { return stop_requested; }
 
 int ios_host_svc(uint32_t immediate, uint32_t *guest)
 {
-    /* Handlers take registers as ios_reg, which is wider than an ARMv7 register. */
-    ios_reg regs[16];
-    for (unsigned i = 0; i < 16; i++) regs[i] = guest[i];
     unsigned n = immediate - IOS_HOST_SVC;
-    if (n >= slot_count || slots[n].data) return -1;
-    if (!slots[n].fn) {
+    if (n >= slot_count || slots[n].kind == SLOT_DATA) return -1;
+    if (slots[n].kind != SLOT_HANDLER || !slots[n].fn) {
         fprintf(stderr, "[ios] unimplemented import %s called from lr=%#x (r0-r3 %#x %#x %#x %#x)\n",
-                slots[n].name, regs[14], regs[0], regs[1], regs[2], regs[3]);
+                slots[n].name, guest[14], guest[0], guest[1], guest[2], guest[3]);
         return -1;
     }
     static int trace = -1;
     if (trace < 0) trace = getenv("LUNARIA_TRACE_IOS_CALLS") != NULL;
-    if (trace) fprintf(stderr, "[call] t%u %s(%#x, %#x, %#x, %#x) lr=%#x\n", arm_exec_a32_image_tid(), slots[n].name, (unsigned)regs[0], (unsigned)regs[1], (unsigned)regs[2], (unsigned)regs[3], (unsigned)regs[14]);
-    static ios_va watch = 1, last;
-    if (watch == 1) { const char *w = getenv("LUNARIA_TRACE_IOS_WATCH"); watch = w ? (ios_va)strtoul(w, NULL, 16) : 0; }
+    if (trace) fprintf(stderr, "[call] t%u %s(%#x, %#x, %#x, %#x) lr=%#x\n", arm_exec_a32_image_tid(), slots[n].name, guest[0], guest[1], guest[2], guest[3], guest[14]);
+    static uint32_t watch = 1, last;
+    if (watch == 1) { const char *w = getenv("LUNARIA_TRACE_IOS_WATCH"); watch = w ? (uint32_t)strtoul(w, NULL, 16) : 0; }
     if (watch) {
-        ios_va now_value = ios_rd32(watch);
-        if (now_value != last) fprintf(stderr, "[watch] %#x: %#x -> %#x before %s lr=%#x\n", watch, last, now_value, slots[n].name, (unsigned)regs[14]);
+        uint32_t now_value = ios_rd32(watch);
+        if (now_value != last) fprintf(stderr, "[watch] %#x: %#x -> %#x before %s lr=%#x\n", watch, last, now_value, slots[n].name, guest[14]);
         last = now_value;
     }
+    /* Widen ARMv7 registers only for an actual handler call. */
+    ios_reg regs[16];
+    for (unsigned i = 0; i < 16; i++) regs[i] = guest[i];
     /* Handlers may run guest code (nested calls) that enters this function again: keep this call's own
      * jump target and stub apart from the outer one. */
     ios_va outer_jump = jump_target, outer_stub = current_stub;
     jump_target = 0;
     current_stub = slots[n].address;
     slots[n].fn(regs);
-    for (unsigned i = 0; i < 16; i++) guest[i] = (ios_va)regs[i];
+    for (unsigned i = 0; i < 16; i++) guest[i] = (uint32_t)regs[i];
     ios_va mine = jump_target;
     jump_target = outer_jump;
     current_stub = outer_stub;
-    if (watch && ios_rd32(watch) != last) {
-        fprintf(stderr, "[watch] %#x: %#x -> %#x BY %s(%#x,%#x,%#x) lr=%#x\n", watch, last, ios_rd32(watch), slots[n].name, (unsigned)regs[0], (unsigned)regs[1], (unsigned)regs[2], (unsigned)regs[14]);
-        last = ios_rd32(watch);
+    if (watch) {
+        uint32_t value = ios_rd32(watch);
+        if (value != last)
+            fprintf(stderr, "[watch] %#x: %#x -> %#x BY %s(%#x,%#x,%#x) lr=%#x\n",
+                    watch, last, value, slots[n].name, guest[0], guest[1], guest[2], guest[14]);
+        last = value;
     }
     if (mine == 0xffffffffu) stop_requested = 1;
     if (stop_requested) return -1;
@@ -3427,20 +3587,20 @@ extern void arm_exec_a64_trap_set_vector(unsigned, uint64_t, uint64_t);
 uint64_t ios_fp_arg_bits(unsigned n) { return arm_exec_a64_trap_vector(n, 0); }
 /* The import (with its underscore) the running handler was entered through, for a handler that serves many. */
 const char *ios_host_stub_symbol(void) { return current_slot < slot_count ? slots[current_slot].name : ""; }
+unsigned ios_host_stub_index(void) { return current_slot < slot_count ? slots[current_slot].registration_index : UINT16_MAX; }
 int ios_host_svc64(uint64_t *x)
 {
     unsigned n = (unsigned)x[17];
-    if (n >= slot_count || slots[n].data) return -1;
-    if (getenv("LUNARIA_TRACE_SLOTCALL")) fprintf(stderr, "[call] t%u %s lr=%#llx\n", (unsigned)me(), slots[n].name, (unsigned long long)x[30]);
-    if (slots[n].host) {
-        uint64_t (*call)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) = slots[n].host;
-        uint64_t a0 = x[0], a1 = x[1], a2 = x[2];
-        x[0] = call(x[0], x[1], x[2], x[3], x[4], x[5]);
-
+    if (n >= slot_count || slots[n].kind == SLOT_DATA) return -1;
+    static int trace = -1;
+    if (trace < 0) trace = getenv("LUNARIA_TRACE_SLOTCALL") != NULL;
+    if (trace) fprintf(stderr, "[call] t%u %s lr=%#llx\n", (unsigned)me(), slots[n].name, (unsigned long long)x[30]);
+    if (slots[n].kind == SLOT_PASSTHROUGH) {
+        x[0] = slots[n].host(x[0], x[1], x[2], x[3], x[4], x[5]);
         x[16] = x[30];
         return 0;
     }
-    if (!slots[n].fn) {
+    if (slots[n].kind != SLOT_HANDLER || !slots[n].fn) {
         fprintf(stderr, "[ios] unimplemented import %s called from lr=%#llx (x0-x3 %#llx %#llx %#llx %#llx)\n",
                 slots[n].name, (unsigned long long)x[30], (unsigned long long)x[0], (unsigned long long)x[1],
                 (unsigned long long)x[2], (unsigned long long)x[3]);
@@ -3471,19 +3631,15 @@ int ios_host_svc64(uint64_t *x)
 /* A stub that traps into emulator service `svc` (for a host method that hands over to it). */
 ios_va ios_host_native_stub(const char *symbol)
 {
-    static unsigned head;
-    for (unsigned link = head; link; link = slots[link - 1].next_native) {
-        if (!strcmp(slots[link - 1].name, symbol)) return slots[link - 1].address;
-    }
+    struct symbol_key key = symbol_key(symbol);
+    const struct host_slot *slot = slot_find(key, 1);
+    if (slot) return slot->address;
     ios_va svc = arm_exec_svc_for_symbol(symbol);
     if (svc == UINT32_MAX || map_regions() || slot_count >= MAX_SYMBOLS) return 0;
-    unsigned n = slot_count++;
-    slots[n].next_native = head;
-    head = n + 1;
-    slots[n].name = strdup(symbol);
-    slots[n].native = IOS_NATIVE_SVC + svc;
-    slots[n].address = STUB_BASE + 8 * n;
-    ios_wr32(slots[n].address, 0xef000000u | slots[n].native);
-    ios_wr32(slots[n].address + 4, 0xe12fff1eu);
+    key.name = strdup(symbol);
+    if (!key.name) return 0;
+    unsigned n = slot_add(key, 1);
+    slots[n].kind = SLOT_NATIVE;
+    slots[n].address = slot_stub32(n, IOS_NATIVE_SVC + svc);
     return slots[n].address;
 }

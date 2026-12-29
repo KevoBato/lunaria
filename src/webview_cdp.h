@@ -21,7 +21,8 @@ struct lunaria_cdp {
   lunaria_cdp_read_fn read;
   lunaria_cdp_write_fn write;
   unsigned char *buffer;
-  size_t used, capacity;
+  size_t used, capacity, scanned; /* unread bytes, allocation, checked prefix */
+  size_t head; /* offset of the first unread byte */
 };
 
 /* The caller owns the returned NUL-terminated JSON message and frees it. */
@@ -34,7 +35,6 @@ int lunaria_cdp_send(struct lunaria_cdp *cdp, const char *json);
 void lunaria_cdp_close(struct lunaria_cdp *cdp);
 
 /* ---- one page over the pipe ------------------------------------------ */
-#include <stddef.h>
 
 struct lunaria_cdp_page {
   struct lunaria_cdp *transport;
@@ -115,10 +115,11 @@ int lunaria_cdp_page_fetch_fail(struct lunaria_cdp_page *page,
 int lunaria_cdp_page_command(struct lunaria_cdp_page *page, const char *method,
                              const char *params_json, unsigned *request_id);
 char *lunaria_cdp_json_quote(const char *value);
-/* Decodes the unescaped base64 "data" field of Page.captureScreenshot. */
-unsigned char *lunaria_cdp_json_image(const char *json, size_t *length);
+/* Decode the base64 "data" field into the start of the message. Read any
+ * metadata first. Returns the byte count or zero, consuming JSON either way. */
+size_t lunaria_cdp_decode_image(char *json);
 
-/* ---- the browser process (webview_cdp_host_<os>.c) --------------------- */
+/* ---- the browser process (webview_cdp_host.c) --------------------- */
 /* An installed Chromium-family browser, connected over its private CDP pipe.
  * Browser discovery belongs to the caller; the host never uses a personal
  * browser profile.  webview_cdp.h contains the platform-independent protocol.

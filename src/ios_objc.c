@@ -46,60 +46,85 @@ static inline const char *gstr(ios_va va) { return va ? ios_gp(va) : ""; }
 
 /* ---- selectors ----------------------------------------------------------- */
 
-struct sel_entry { char *name; ios_va guest; };
-static struct sel_entry *sels;           /* id-1 */
-static ios_va sel_count, sel_cap;
-static uint32_t *sel_hash;               /* open addressing over ids */
-static ios_va sel_hash_cap;
-static struct { ios_va ptr, id; } sel_ptr_cache[4096];
+struct sel_entry { const char *name; ios_va guest; };
+static struct sel_entry *sels;
+static size_t sel_count, sel_cap;
+/* Each of the 2*sel_cap slots holds a one-based ID in its low bits.
+ * Keep the unused high bits of the hash to reject collisions before strcmp. */
+static uint32_t *sel_hash;
+static char *sel_names;
+static size_t sel_left;
+/* Keep full guest addresses and the same 32-bit IDs as sel_hash. */
+static ios_va sel_ptr_cache[4096];
+static uint32_t sel_id_cache[4096];
 
 static uint32_t str_hash(const char *s)
 {
     uint32_t h = 5381;
     while (*s) h = h * 33 + (uint8_t)*s++;
-    return h;
+    return h ^ (h >> 16);
 }
 
-static ios_va sel_intern(const char *name, ios_va guest)
+static size_t sel_empty_slot(uint32_t hash)
 {
-    if (sel_count * 2 >= sel_hash_cap) {
-        ios_va cap = sel_hash_cap ? sel_hash_cap * 2 : 4096;
-        uint32_t *table = calloc(cap, sizeof *table);
-        for (ios_va id = 1; id <= sel_count; id++) {
-            ios_va i = str_hash(sels[id - 1].name) & (cap - 1);
-            while (table[i]) i = (i + 1) & (cap - 1);
-            table[i] = id;
+    size_t mask = 2 * sel_cap - 1;
+    size_t i = hash & mask;
+    while (sel_hash[i]) i = (i + 1) & mask;
+    return i;
+}
+
+static uint32_t sel_intern(const char *name, ios_va guest)
+{
+    uint32_t hash = str_hash(name);
+    size_t mask = 2 * sel_cap - 1;
+    size_t slot = hash & mask;
+    uint32_t tag = hash & ~mask;
+    while (sel_cap && sel_hash[slot]) {
+        uint32_t value = sel_hash[slot];
+        uint32_t id = value & mask;
+        if ((value & ~mask) == tag && !strcmp(sels[id - 1].name, name)) {
+            struct sel_entry *entry = &sels[id - 1];
+            if (guest && !entry->guest) entry->guest = guest;
+            return id;
         }
-        free(sel_hash);
-        sel_hash = table;
-        sel_hash_cap = cap;
-    }
-    ios_va i = str_hash(name) & (sel_hash_cap - 1);
-    while (sel_hash[i]) {
-        if (!strcmp(sels[sel_hash[i] - 1].name, name)) {
-            if (guest && !sels[sel_hash[i] - 1].guest) sels[sel_hash[i] - 1].guest = guest;
-            return sel_hash[i];
-        }
-        i = (i + 1) & (sel_hash_cap - 1);
+        slot = (slot + 1) & mask;
     }
     if (sel_count == sel_cap) {
-        sel_cap = sel_cap ? sel_cap * 2 : 4096;
+        sel_cap = sel_cap ? sel_cap * 2 : 256;
         sels = realloc(sels, sel_cap * sizeof *sels);
+        free(sel_hash);
+        sel_hash = calloc(2 * sel_cap, sizeof *sel_hash);
+        mask = 2 * sel_cap - 1;
+        for (size_t i = 0; i < sel_count; i++) {
+            uint32_t h = str_hash(sels[i].name);
+            sel_hash[sel_empty_slot(h)] = (h & ~mask) | (i + 1);
+        }
+        slot = sel_empty_slot(hash);
+        tag = hash & ~mask;
     }
-    sels[sel_count].name = strdup(name);
-    sels[sel_count].guest = guest;
-    sel_hash[i] = ++sel_count;
+    size_t len = strlen(name) + 1;
+    /* Names live as long as the runtime. Existing entries retain older blocks. */
+    if (len > sel_left) {
+        sel_left = len > 16384 ? len : 16384;
+        sel_names = malloc(sel_left);
+    }
+    memcpy(sel_names, name, len);
+    sels[sel_count] = (struct sel_entry){sel_names, guest};
+    sel_names += len;
+    sel_left -= len;
+    sel_hash[slot] = tag | ++sel_count;
     return sel_count;
 }
 
 /* Selector id for a guest SEL (a pointer to the selector's C string). */
 static ios_va sel_of(ios_va ptr)
 {
+    if (!ptr) return 0;
     ios_va slot = (ptr >> 2) & 4095;
-    if (sel_ptr_cache[slot].ptr == ptr) return sel_ptr_cache[slot].id;
-    ios_va id = sel_intern(gstr(ptr), ptr);
-    sel_ptr_cache[slot].ptr = ptr;
-    sel_ptr_cache[slot].id = id;
+    if (sel_ptr_cache[slot] == ptr) return sel_id_cache[slot];
+    uint32_t id = sel_intern(gstr(ptr), ptr);
+    sel_ptr_cache[slot] = ptr;
+    sel_id_cache[slot] = id;
     return id;
 }
 
@@ -116,58 +141,104 @@ struct cls {
     ios_va addr;
     char *name;
     struct cls *super;
-    int meta;
     ios_va ro;            /* guest class_ro_t, 0 for host classes */
     ios_va instance_size;
-    int slid;
-    int imported;         /* named by an import: a host class unless an image defines it */
+    uint8_t has_methods;                 /* Methods may be replaced but never removed. */
+    uint8_t meta, slid, imported;         /* named by an import: a host class unless an image defines it */
 };
 
 static struct cls **cls_table;           /* by guest address */
 static ios_va cls_table_cap, cls_count;
 
+static struct cls **cls_slot(struct cls **table, size_t cap, ios_va addr)
+{
+    size_t i = (addr >> 4) * 2654435761u & (cap - 1);
+    while (table[i] && table[i]->addr != addr) i = (i + 1) & (cap - 1);
+    return &table[i];
+}
+
 static struct cls *cls_find(ios_va addr)
 {
-    if (!cls_table_cap) return NULL;
-    ios_va i = (addr >> 4) * 2654435761u & (cls_table_cap - 1);
-    while (cls_table[i]) {
-        if (cls_table[i]->addr == addr) return cls_table[i];
-        i = (i + 1) & (cls_table_cap - 1);
-    }
-    return NULL;
+    return cls_table_cap ? *cls_slot(cls_table, cls_table_cap, addr) : NULL;
 }
 
 static void cls_add(struct cls *c)
 {
     if (cls_count * 2 >= cls_table_cap) {
-        ios_va cap = cls_table_cap ? cls_table_cap * 2 : 1024;
+        size_t cap = cls_table_cap ? cls_table_cap * 2 : 1024;
         struct cls **table = calloc(cap, sizeof *table);
-        for (ios_va k = 0; k < cls_table_cap; k++) {
-            if (!cls_table[k]) continue;
-            ios_va i = (cls_table[k]->addr >> 4) * 2654435761u & (cap - 1);
-            while (table[i]) i = (i + 1) & (cap - 1);
-            table[i] = cls_table[k];
+        for (size_t k = 0; k < cls_table_cap; k++) {
+            struct cls *entry = cls_table[k];
+            if (entry) *cls_slot(table, cap, entry->addr) = entry;
         }
         free(cls_table);
         cls_table = table;
         cls_table_cap = cap;
     }
-    ios_va i = (c->addr >> 4) * 2654435761u & (cls_table_cap - 1);
-    while (cls_table[i]) i = (i + 1) & (cls_table_cap - 1);
-    cls_table[i] = c;
+    *cls_slot(cls_table, cls_table_cap, c->addr) = c;
     cls_count++;
 }
 
 /* Name -> class (instance side) for host and app classes. */
-struct name_entry { char *name; struct cls *cls; struct cls *meta; };
+struct name_entry { struct cls *cls, *meta; };
 static struct name_entry *names;
-static ios_va name_count, name_cap;
+static uint32_t *name_index; /* dense array index + 1, zero marks an empty slot */
+static size_t name_count, name_cap;
+
+static uint32_t *name_slot(const char *name)
+{
+    size_t mask = 2 * name_cap - 1;
+    size_t i = str_hash(name) & mask;
+    while (name_index[i] && strcmp(names[name_index[i] - 1].cls->name, name))
+        i = (i + 1) & mask;
+    return &name_index[i];
+}
 
 static struct name_entry *name_find(const char *name)
 {
-    for (ios_va i = 0; i < name_count; i++)
-        if (!strcmp(names[i].name, name)) return &names[i];
-    return NULL;
+    uint32_t id = name_cap ? *name_slot(name) : 0;
+    return id ? &names[id - 1] : NULL;
+}
+
+/* Keep all classes for instance-size propagation, but resolve duplicate
+ * names to the first registration, including after a resize. */
+static struct name_entry *name_add(struct cls *c, struct cls *m)
+{
+    if (name_count == name_cap) {
+        name_cap = name_cap ? name_cap * 2 : 256;
+        names = realloc(names, name_cap * sizeof *names);
+        free(name_index);
+        name_index = calloc(2 * name_cap, sizeof *name_index);
+        for (size_t i = name_count; i; --i)
+            *name_slot(names[i - 1].cls->name) = i;
+    }
+    uint32_t *slot = name_slot(c->name);
+    if (!*slot) *slot = name_count + 1;
+    names[name_count] = (struct name_entry){c, m};
+    return &names[name_count++];
+}
+
+static struct name_entry *class_pair(const char *name, struct cls *parent,
+                                     struct cls *pmeta, uint32_t extra)
+{
+    struct cls *c = calloc(2, sizeof *c), *m = c + 1;
+    ios_va ca = ios_host_data_alloc(8 * W + extra), ma = ios_host_data_alloc(8 * W);
+    c->addr = ca;
+    c->name = strdup(name);
+    c->super = parent;
+    c->instance_size = parent ? parent->instance_size : W;
+    m->addr = ma;
+    m->name = c->name;
+    m->meta = 1;
+    m->super = parent ? pmeta : c;
+    struct name_entry *root = name_find("NSObject");
+    ios_wrp(ca, ma);
+    ios_wrp(ca + CLS_SUPER, parent ? parent->addr : 0);
+    ios_wrp(ma, root ? root->meta->addr : ma);
+    ios_wrp(ma + CLS_SUPER, m->super ? m->super->addr : 0);
+    cls_add(c);
+    cls_add(m);
+    return name_add(c, m);
 }
 
 /* Superclasses of the host classes the apps name; unknown ones derive from NSObject. */
@@ -194,28 +265,7 @@ static struct name_entry *host_class(const char *name)
     for (size_t i = 0; i < sizeof host_super / sizeof *host_super; i++)
         if (!strcmp(host_super[i][0], name)) super = host_super[i][1];
     struct name_entry *parent = super ? host_class(super) : NULL;
-    if (name_count == name_cap) {
-        /* host_class recursion may have grown the table: re-find the slot after growing. */
-        name_cap = name_cap ? name_cap * 2 : 256;
-        names = realloc(names, name_cap * sizeof *names);
-        parent = super ? name_find(super) : NULL;
-    }
-    struct cls *c = calloc(1, sizeof *c), *m = calloc(1, sizeof *m);
-    ios_va ca = ios_host_data_alloc(8 * W), ma = ios_host_data_alloc(8 * W);
-    c->addr = ca; c->name = strdup(name); c->super = parent ? parent->cls : NULL; c->instance_size = parent ? parent->cls->instance_size : W;
-    m->addr = ma; m->name = c->name; m->meta = 1;
-    struct name_entry *root = name_find("NSObject");
-    m->super = parent ? parent->meta : (root ? root->cls : c);
-    ios_wrp(ca, ma);
-    ios_wrp(ca + CLS_SUPER, c->super ? c->super->addr : 0);
-    ios_wrp(ma, root ? root->meta->addr : ma);
-    ios_wrp(ma + CLS_SUPER, m->super ? m->super->addr : 0);
-    cls_add(c);
-    cls_add(m);
-    names[name_count].name = c->name;
-    names[name_count].cls = c;
-    names[name_count].meta = m;
-    return &names[name_count++];
+    return class_pair(name, parent ? parent->cls : NULL, parent ? parent->meta : NULL, 0);
 }
 
 ios_va ios_objc_class_cell(const char *name, int meta)
@@ -264,45 +314,45 @@ struct method { ios_va cls, sel, imp; ios_host_fn fn; };
 static struct method *mtab;
 static ios_va mtab_cap, mtab_count;
 
-static uint32_t mkey(ios_va cls, ios_va sel)
+/* Fold the high bits into the probe index: class addresses are aligned,
+ * and many classes implement the same selector. */
+static struct method *method_slot(struct method *table, size_t cap, ios_va cls, ios_va sel)
 {
-    return (uint32_t)(cls * 2654435761u) ^ (uint32_t)(sel * 40503u);
+    uint32_t hash = (uint32_t)(cls * 2654435761u) ^ (uint32_t)(sel * 40503u);
+    size_t i = (hash ^ (hash >> 16)) & (cap - 1);
+    while (table[i].cls && (table[i].cls != cls || table[i].sel != sel))
+        i = (i + 1) & (cap - 1);
+    return &table[i];
 }
 
 static struct method *method_find(ios_va cls, ios_va sel)
 {
     if (!mtab_cap) return NULL;
-    ios_va i = mkey(cls, sel) & (mtab_cap - 1);
-    while (mtab[i].cls) {
-        if (mtab[i].cls == cls && mtab[i].sel == sel) return &mtab[i];
-        i = (i + 1) & (mtab_cap - 1);
-    }
-    return NULL;
+    struct method *m = method_slot(mtab, mtab_cap, cls, sel);
+    return m->cls ? m : NULL;
 }
 
 static void method_put(ios_va cls, ios_va sel, ios_va imp, ios_host_fn fn)
 {
-    if (mtab_count * 2 >= mtab_cap) {
-        ios_va cap = mtab_cap ? mtab_cap * 2 : 4096;
+    struct method *m = mtab_cap ? method_slot(mtab, mtab_cap, cls, sel) : NULL;
+    if (!m || (!m->cls && mtab_count * 2 >= mtab_cap)) {
+        size_t cap = mtab_cap ? mtab_cap * 2 : 4096;
         struct method *table = calloc(cap, sizeof *table);
-        for (ios_va k = 0; k < mtab_cap; k++) {
-            if (!mtab[k].cls) continue;
-            ios_va i = mkey(mtab[k].cls, mtab[k].sel) & (cap - 1);
-            while (table[i].cls) i = (i + 1) & (cap - 1);
-            table[i] = mtab[k];
+        for (size_t k = 0; k < mtab_cap; ++k) {
+            if (mtab[k].cls)
+                *method_slot(table, cap, mtab[k].cls, mtab[k].sel) = mtab[k];
         }
         free(mtab);
         mtab = table;
         mtab_cap = cap;
+        m = method_slot(mtab, cap, cls, sel);
     }
-    struct method *m = method_find(cls, sel);
-    if (!m) {
-        ios_va i = mkey(cls, sel) & (mtab_cap - 1);
-        while (mtab[i].cls) i = (i + 1) & (mtab_cap - 1);
-        m = &mtab[i];
-        mtab_count++;
+    if (!m->cls) {
+        ++mtab_count;
+        struct cls *owner = cls_find(cls);
+        if (owner) owner->has_methods = 1;
     }
-    m->cls = cls; m->sel = sel; m->imp = imp; m->fn = fn;
+    *m = (struct method){cls, sel, imp, fn};
 }
 
 void ios_objc_add_methods(const struct ios_method *list, size_t count)
@@ -380,14 +430,7 @@ int ios_objc_load(ios_va classlist, ios_va classes, ios_va catlist, ios_va cats)
         struct cls *c = add_guest_class(addr, 0), *m = add_guest_class(isa, 1);
         add_guest_methods(addr, c->ro ? ios_rdp(c->ro + RO_METHODS) : 0);
         add_guest_methods(isa, m->ro ? ios_rdp(m->ro + RO_METHODS) : 0);
-        if (name_count == name_cap) {
-            name_cap = name_cap ? name_cap * 2 : 256;
-            names = realloc(names, name_cap * sizeof *names);
-        }
-        names[name_count].name = (char *)c->name;
-        names[name_count].cls = c;
-        names[name_count].meta = m;
-        name_count++;
+        name_add(c, m);
     }
     /* Superclass links, once every app class is known. */
     for (ios_va i = 0; i < classes; i++) {
@@ -509,25 +552,24 @@ ios_va ios_objc_send_sel(ios_va obj, ios_va sel, ios_va a, ios_va b)
 static ios_va *pending;
 static ios_va pending_count, pending_cap;
 
-ios_va ios_objc_autorelease(ios_va obj)
+static void pending_push(ios_va value)
 {
-    if (!is_heap_object(obj)) return obj;
     if (pending_count == pending_cap) {
-        pending_cap = pending_cap ? pending_cap * 2 : 1024;
+        pending_cap = pending_cap ? pending_cap * 2 : 64;
         pending = realloc(pending, pending_cap * sizeof *pending);
     }
-    pending[pending_count++] = obj;
+    pending[pending_count++] = value;
+}
+
+ios_va ios_objc_autorelease(ios_va obj)
+{
+    if (is_heap_object(obj)) pending_push(obj);
     return obj;
 }
 
 void ios_objc_autorelease_raw(ios_va buffer)
 {
-    if (!buffer) return;
-    if (pending_count == pending_cap) {
-        pending_cap = pending_cap ? pending_cap * 2 : 1024;
-        pending = realloc(pending, pending_cap * sizeof *pending);
-    }
-    pending[pending_count++] = buffer | 1;
+    if (buffer) pending_push(buffer | 1);
 }
 
 static ios_va pool_push(void) { return pending_count; }
@@ -551,8 +593,7 @@ static int class_absent(struct cls *c)
 {
     for (; c; c = c->super) {
         if (!strcmp(c->name, "NSObject")) return 0;
-        if (!c->imported) return 0;
-        for (ios_va i = 0; i < mtab_cap; i++) if (mtab[i].cls == c->addr) return 0;
+        if (!c->imported || c->has_methods) return 0;
         if (c->super && strcmp(c->super->name, "NSObject")) continue;
         return 1;
     }
@@ -597,7 +638,12 @@ static void h_msgSend(ios_reg *r)
             m = lookup(c, sel_of(r[1]));
         }
     }
-    if (!m && class_absent(c && c->meta ? (name_find(c->name) ? name_find(c->name)->cls : NULL) : c)) {
+    struct cls *instance = c;
+    if (!m && c && c->meta) {
+        struct name_entry *entry = name_find(c->name);
+        instance = entry ? entry->cls : NULL;
+    }
+    if (!m && class_absent(instance)) {
         static int said;
         if (said++ < 8) fprintf(stderr, "[objc] %s is not available (its framework is Swift): -%s answers nil\n", c->name, gstr(r[1]));
         r[0] = r[1] = 0;
@@ -825,26 +871,8 @@ static void h_allocateClassPair(ios_reg *r)        /* (superclass, name, extraBy
     struct cls *parent = cls_find(r[0]);
     const char *name = gstr(r[1]);
     if (!parent || name_find(name)) { r[0] = 0; return; }
-    struct name_entry *root = name_find("NSObject");
-    if (name_count == name_cap) {
-        name_cap = name_cap ? name_cap * 2 : 256;
-        names = realloc(names, name_cap * sizeof *names);
-    }
-    struct cls *c = calloc(1, sizeof *c), *m = calloc(1, sizeof *m), *pmeta = cls_find(ios_rdp(parent->addr));
-    ios_va ca = ios_host_data_alloc(8 * W + r[2]), ma = ios_host_data_alloc(8 * W);
-    c->addr = ca; c->name = strdup(name); c->super = parent; c->instance_size = parent->instance_size;
-    m->addr = ma; m->name = c->name; m->meta = 1; m->super = pmeta;
-    ios_wrp(ca, ma);
-    ios_wrp(ca + CLS_SUPER, parent->addr);
-    ios_wrp(ma, root ? root->meta->addr : ma);
-    ios_wrp(ma + CLS_SUPER, pmeta ? pmeta->addr : 0);
-    cls_add(c);
-    cls_add(m);
-    names[name_count].name = c->name;
-    names[name_count].cls = c;
-    names[name_count].meta = m;
-    name_count++;
-    r[0] = ca;
+    struct cls *pmeta = cls_find(ios_rdp(parent->addr));
+    r[0] = class_pair(name, parent, pmeta, r[2])->cls->addr;
 }
 static void h_class_addIvar(ios_reg *r)            /* (cls, name, size, alignment (log2), types) */
 {

@@ -6,10 +6,13 @@
 #pragma once
 
 #include <array>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <vector>
 
@@ -20,6 +23,7 @@
 #include <xbyak/xbyak_util.h>
 
 #include "dynarmic/backend/exception_handler.h"
+#include "dynarmic/backend/x64/block_table.h"
 #include "dynarmic/backend/x64/reg_alloc.h"
 #include "dynarmic/common/fp/fpcr.h"
 #include "dynarmic/ir/location_descriptor.h"
@@ -64,6 +68,21 @@ struct EmitContext {
 
     const IR::Inst* arithmetic_nzcv = nullptr;
     CodePtr arithmetic_nzcv_end = nullptr;
+    /// The comparison emitted last left its flags for the A64ExitIfCondNZCV that
+    /// follows it: this is its NZCV value, which no register holds.
+    const IR::Inst* exit_nzcv = nullptr;
+    /// CF is the host's borrow, the inverse of the guest's C.
+    bool exit_nzcv_borrow = false;
+    /// Whether the A64ExitIfCondNZCV right after `nzcv` is all that uses it.
+    bool IsNZCVForExit(const IR::Inst* nzcv) const;
+    /// MXCSR holds the standard (ASIMD) value instead of the guest's.
+    bool standard_fpcr_live = false;
+    /// Additions of a constant that only memory accesses use, as their address:
+    /// each access adds the constant itself, and the value defined for the
+    /// addition is its base.
+    std::vector<const IR::Inst*> folded_addresses;
+    bool IsFoldedAddress(const IR::Inst* inst) const;
+    s32 FoldedDisplacement(const IR::Value& address) const;
     std::vector<std::function<void()>> deferred_emits;
 };
 
@@ -77,18 +96,18 @@ inline SharedLabel GenSharedLabel() {
 /// set above the `bits` it carries and the register's upper half is zero.
 bool IsZeroExtendedBelow(const IR::Value& value, size_t bits);
 
+/* Widths and host register indices form a small, bounded key space. */
+constexpr size_t FastmemFallbackSizeIndex(size_t bitsize) {
+    return bitsize == 8 ? 0 : bitsize == 16 ? 1 : bitsize == 32 ? 2 : bitsize == 64 ? 3 : 4;
+}
+
 class EmitX64 {
 public:
-    struct BlockDescriptor {
-        CodePtr entrypoint;  // Entrypoint of emitted code
-        size_t size;         // Length in bytes of emitted code
-    };
-
     explicit EmitX64(BlockOfCode& code);
     virtual ~EmitX64();
 
-    /// Looks up an emitted host block in the cache.
-    std::optional<BlockDescriptor> GetBasicBlock(IR::LocationDescriptor descriptor) const;
+    /// The entry point of an emitted block, or null if it is not in the cache.
+    CodePtr GetBasicBlock(IR::LocationDescriptor descriptor) const;
 
     /// Empties the entire cache.
     virtual void ClearCache();
@@ -109,9 +128,30 @@ protected:
     // Helpers
     virtual std::string LocationDescriptorToFriendlyName(const IR::LocationDescriptor&) const = 0;
     void EmitAddCycles(size_t cycles);
-    Xbyak::Label EmitCond(IR::Cond cond, bool near_jump = false, bool host_flags_live = false);
-    BlockDescriptor RegisterBlock(const IR::LocationDescriptor& location_descriptor, CodePtr entrypoint, size_t size);
-    void PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, IR::LocationDescriptor target);
+    /// Leaves the flags such that `jg` is taken while cycles remain.  Straight
+    /// after EmitAddCycles the subtraction itself does that, without a `cmp`.
+    void EmitTestCyclesLeft();
+    CodePtr add_cycles_begin = nullptr;
+    CodePtr add_cycles_end = nullptr;
+    int add_cycles_count = 0;
+    /// Tests the guest NZCV wherever it still is: host flags, the register it was
+    /// stored from, or memory.  Overwrites eax unless GuestFlagsLive().
+    Xbyak::Label EmitCond(IR::Cond cond, bool near_jump = false);
+    void EmitCondJump(IR::Cond cond, Xbyak::Label& pass, bool near_jump);
+    /// Stores a value in x64 format to the guest NZCV.
+    void EmitStoreGuestNZCV(Xbyak::Reg32 value, bool host_flags_match);
+    void EmitSetGuestNZCV(EmitContext& ctx, IR::Inst* inst);
+    /// Do the host flags hold the guest NZCV here?  They do up to the first
+    /// instruction emitted that nobody vouches for.
+    bool GuestFlagsLive() const;
+    void ForgetGuestNZCV();
+    /// Around each IR instruction: puts the guest's MXCSR back if `inst` needs
+    /// it, and carries GuestFlagsLive() over instructions that only move data.
+    bool BeforeInst(EmitContext& ctx, const IR::Inst& inst);
+    void AfterInst(EmitContext& ctx, bool keep_flags);
+    void LeaveStandardFPCR(EmitContext& ctx);
+    CodePtr RegisterBlock(const IR::LocationDescriptor& location_descriptor, CodePtr entrypoint);
+    void PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, IR::LocationDescriptor target, bool target_loaded = false);
 
     void EmitVerboseDebuggingOutput(RegAlloc& reg_alloc);
 
@@ -128,29 +168,51 @@ protected:
     virtual void EmitTerminalImpl(IR::Term::CheckHalt terminal, IR::LocationDescriptor initial_location, bool is_single_step) = 0;
 
     // Patching
-    struct PatchInformation {
-        std::vector<CodePtr> jg;
-        std::vector<CodePtr> jz;
-        std::vector<CodePtr> jmp;
-        std::vector<CodePtr> mov_rcx;
-    };
+    void AddPatchSite(const IR::LocationDescriptor& target_desc, BlockTable::Kind kind);
     void Patch(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr);
     virtual void Unpatch(const IR::LocationDescriptor& target_desc);
     /// The host register (index) that still holds the guest NZCV in x64 format
     /// from the store the block's last instruction made, or -1.  EmitCond uses
     /// it once in place of reloading the value it has just written.
     int nzcv_in_reg = -1;
+    CodePtr nzcv_store_end = nullptr;
+    int nzcv_store_reg = -1;
+    CodePtr nzcv_flags_end = nullptr;
 
     virtual void EmitPatchJg(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) = 0;
     virtual void EmitPatchJz(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) = 0;
-    virtual void EmitPatchJmp(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) = 0;
     virtual void EmitPatchMovRcx(CodePtr target_code_ptr = nullptr) = 0;
 
     // State
     BlockOfCode& code;
     ExceptionHandler exception_handler;
-    tsl::robin_map<IR::LocationDescriptor, BlockDescriptor> block_descriptors;
-    tsl::robin_map<IR::LocationDescriptor, PatchInformation> patch_information;
+    BlockTable block_table;
+
+    // Fastmem information
+    using DoNotFastmemMarker = std::tuple<IR::LocationDescriptor, unsigned>;
+    /// One per emitted guest memory access; `fault` is the host instruction that
+    /// may fault.  All offsets are from the start of the code buffer, and the
+    /// location is split so that nothing here needs padding.
+    struct FastmemPatchInfo {
+        u32 fault;
+        u32 resume;
+        u32 callback;
+        u32 location_lo, location_hi;
+        u32 inst : 31;
+        u32 recompile : 1;
+    };
+    /// In the order the code was placed: ascending `fault`, wrapping around where
+    /// the cache starts over.  There are hundreds of thousands of them and only
+    /// a fault looks one up, so they are a sorted list rather than a table.
+    std::deque<FastmemPatchInfo> fastmem_patch_info;
+    void SortFastmemPatches(CodePtr entrypoint);
+    std::set<DoNotFastmemMarker> do_not_fastmem;
+    /// A fault at `location` calls `callback` and resumes at the current position.
+    void AddFastmemPatch(CodePtr location, void (*callback)(), const DoNotFastmemMarker& marker, bool recompile);
+    FakeCall FastmemCallback(u64 rip);
+
+    /// Position in the code buffer, which holds the prelude too.
+    u32 CodeOffset(const void* ptr) const;
 };
 
 }  // namespace Dynarmic::Backend::X64

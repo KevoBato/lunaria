@@ -269,7 +269,11 @@ jobject
 java_lang_Class_getClassLoader(JNIEnv *env, jobject object)
 {
   assert(env && object);
-  return dvm_jni_get_class_loader(env, object);
+  if (dvm_jni_vm()) return dvm_jni_get_class_loader(env, object);
+  /* A native library run without a package has no bytecode VM.  An Android process has an
+   * application loader all the same: the one object, a new local reference to it per call. */
+  static jobject sv;
+  return jvm_cached_object(env, &sv, "dalvik/system/PathClassLoader");
 }
 
 jclass
@@ -637,12 +641,13 @@ static const struct lunaria_device k_devices[] = {
    * The panel is the one field that is *not* the Pixel 6's, and that is the
    * honest way round.  lunaria_screen() hands the guest this panel at 1:1,
    * so DisplayMetrics, Display.getRealSize() and AConfiguration all report
-   * the surface the app is really given -- which is what an app is entitled
-   * to assume, and what a scaled-down window used to break. */
+   * the surface the app is really given. The 576-pixel short side uses
+   * DENSITY_280, the closest framework density below 320 dpi that keeps
+   * the panel above Android's 320 dp lower bound (CDD 7.1.1). */
   { "desktop", "Google", "google", "Pixel 6", "oriole", "oriole", "oriole",
     "gs101", "oriole", "SQ3A.220705.003.A1", "8672226", "2022-07-05",
     "Bosch", "LSM6DSO Accelerometer", "LSM6DSO Gyroscope", 31,
-    576, 1024, 320
+    576, 1024, 280
   },
   /* Pixel 6 Pro with its own 1440x3120 / 512 dpi panel. */
   { "pixel6pro", "Google", "google", "Pixel 6 Pro", "raven", "raven", "raven",
@@ -4137,19 +4142,6 @@ com_unity3d_player_PlayAssetDeliveryUnityWrapper_playCoreApiMissing(JNIEnv *env,
   (void)env;
   (void)object;
   return 1;
-}
-
-/* Unity IAP: GooglePlayPurchasing.instance(IUnityCallback) — no Play Billing in
- * the emulator, but returning null makes AndroidJavaObject throw and a later
- * jproxy Runnable.run blows up mid-nativeRender.  Hand back a singleton stub.
- * Called via CallStaticObjectMethodA (jvalue*); values may be NULL. */
-jobject
-com_unity_purchasing_googleplay_GooglePlayPurchasing_instance(JNIEnv *env, jclass clazz, jvalue *values)
-{
-  (void)clazz;
-  (void)values;
-  static jobject sv;
-  return jvm_cached_object(env, &sv, "com/unity/purchasing/googleplay/GooglePlayPurchasing");
 }
 
 jstring

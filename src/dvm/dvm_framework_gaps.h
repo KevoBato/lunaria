@@ -1451,6 +1451,40 @@ static const struct rt_method rt_gap_animator_inflater[] = {
 
 /* AnimationUtils.loadInterpolator(Context, id): the <...Interpolator> element made into the
  * stock interpolator it names, with the attributes the constructor takes. */
+/* PathInterpolator attributes are read with TypedArray.getFloat(): scalar
+ * resources such as @dimen control points are followed, and a dimension's
+ * stored float is used without density scaling or pixel rounding. */
+static float x_interpolator_scalar(struct dvm *vm, const struct dx *x,
+                                   const struct dx_tag *t, const char *name,
+                                   float fallback)
+{
+  (void)vm;
+  uint8_t type = 0;
+  uint32_t data = 0;
+  if (!dx_attr(x, t, name, &type, &data)) return fallback;
+  int kind = type;
+  int32_t value = (int32_t)data;
+  for (unsigned hop = 0; kind == AX_REFERENCE && value && hop < 32; ++hop) {
+    int32_t resolved = 0;
+    const char *text = NULL;
+    int next = res_value_resolved((uint32_t)value, &resolved, &text);
+    if (!next) break;
+    kind = next;
+    value = resolved;
+  }
+  if (kind == AX_FLOAT) {
+    float f = 0;
+    memcpy(&f, &value, sizeof f);
+    return f;
+  }
+  if (kind == AX_DIMENSION || kind == AX_FRACTION) {
+    static const float radix[] = { 1.0f, 1.0f / 128.0f,
+                                   1.0f / 32768.0f, 1.0f / 8388608.0f };
+    return (float)(value >> 8) * radix[((uint32_t)value >> 4) & 3u];
+  }
+  return (float)value;
+}
+
 static bool x_load_interpolator(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs,
                                 union dvm_value *out)
 {
@@ -1503,13 +1537,43 @@ static bool x_load_interpolator(struct dvm *vm, dvm_ref self, const union dvm_va
     uint8_t type;
     uint32_t data;
     if (!strcmp(t.name, "pathInterpolator")) {
-      if (dx_attr(&x, &t, "controlX2", &type, &data)) {
-        union dvm_value a[4] = { { .f = dx_float(&x, &t, "controlX1", 0) }, { .f = dx_float(&x, &t, "controlY1", 0) },
-          { .f = dx_float(&x, &t, "controlX2", 0) }, { .f = dx_float(&x, &t, "controlY2", 0) }
+      uint8_t ptype = 0;
+      uint32_t pdata = 0;
+      const char *path_data = NULL;
+      if (dx_attr(&x, &t, "pathData", &ptype, &pdata)) {
+        if (ptype == AX_STRING && pdata < x.ns) path_data = x.s[pdata];
+        else if (ptype == AX_REFERENCE && pdata) {
+          int32_t resolved = 0;
+          const char *text = NULL;
+          if (res_value_resolved(pdata, &resolved, &text) == 'L') path_data = text;
+        }
+      }
+      if (path_data && *path_data) {
+        dvm_ref path_obj = dx_new(vm, "Landroid/graphics/Path;");
+        if (!path_obj) ok = false;
+        else {
+          dvm_pin(vm, path_obj);
+          luna_path *path = path_of(vm, path_obj);
+          ok = path && luna_path_parse(path, path_data);
+          if (ok) {
+            union dvm_value a = { .l = path_obj };
+            ok = am_vcall(vm, obj, "<init>", "(Landroid/graphics/Path;)V", &a, 1, &ign);
+          }
+          dvm_unpin(vm, path_obj);
+        }
+      } else if (dx_attr(&x, &t, "controlX2", &type, &data)) {
+        union dvm_value a[4] = {
+          { .f = x_interpolator_scalar(vm, &x, &t, "controlX1", 0) },
+          { .f = x_interpolator_scalar(vm, &x, &t, "controlY1", 0) },
+          { .f = x_interpolator_scalar(vm, &x, &t, "controlX2", 0) },
+          { .f = x_interpolator_scalar(vm, &x, &t, "controlY2", 0) }
         };
         ok = am_vcall(vm, obj, "<init>", "(FFFF)V", a, 4, &ign);
       } else {
-        union dvm_value a[2] = { { .f = dx_float(&x, &t, "controlX1", 0) }, { .f = dx_float(&x, &t, "controlY1", 0) } };
+        union dvm_value a[2] = {
+          { .f = x_interpolator_scalar(vm, &x, &t, "controlX1", 0) },
+          { .f = x_interpolator_scalar(vm, &x, &t, "controlY1", 0) }
+        };
         ok = am_vcall(vm, obj, "<init>", "(FF)V", a, 2, &ign);
       }
     } else if (dx_attr(&x, &t, "factor", &type, &data) || dx_attr(&x, &t, "tension", &type, &data) ||
@@ -1725,14 +1789,17 @@ static bool x_text_create_ic(struct dvm *vm, dvm_ref self, const union dvm_value
   if (!ui_is_a(vm, self, "android/widget/EditText")) RETL(0);
   dvm_ref info = ARG(0).l;
   if (info) {
-    union dvm_value sel = { 0 };
+    union dvm_value text = {0};
+    int start, end;
+    if (!text_get_text(vm, self, NULL, 0, &text) ||
+        !selection_position(vm, text.l, false, &start) ||
+        !selection_position(vm, text.l, true, &end)) return false;
     int32_t type = ui_int(vm, self, "inputType");
     if (!type) type = 1;   /* TYPE_CLASS_TEXT */
     rt_set_int(vm, info, "inputType", type);
     rt_set_int(vm, info, "imeOptions", ui_int(vm, self, "imeOptions"));
-    (void)sel;
-    rt_set_int(vm, info, "initialSelStart", ui_int(vm, self, "selectionStart"));
-    rt_set_int(vm, info, "initialSelEnd", ui_int(vm, self, "selectionEnd"));
+    rt_set_int(vm, info, "initialSelStart", start);
+    rt_set_int(vm, info, "initialSelEnd", end);
   }
   dvm_ref ic = dvm_new_object(vm, dvm__class_by_desc(vm, "Landroid/view/inputmethod/BaseInputConnection;"));
   if (!ic) return false;
@@ -2884,8 +2951,7 @@ static bool x_boring_is_boring(struct dvm *vm, dvm_ref self, const union dvm_val
                                union dvm_value *out)
 {
   (void)self;
-  const char *text = ARG(0).l ? rt_charseq_utf8(vm, ARG(0).l) : NULL;
-  if (!text || !ARG(1).l) {
+  if (!ARG(0).l || !ARG(1).l) {
     dvm__throw(vm, "java/lang/NullPointerException", "text or paint");
     return false;
   }
@@ -2900,28 +2966,46 @@ static bool x_boring_is_boring(struct dvm *vm, dvm_ref self, const union dvm_val
       boring=false;break;
     }
   }
-  free(units.owned);
-  if (!boring) RETL(0);
-  if (nargs>=4 && ARG(2).l) {
+  bool good = true;
+  if (boring && nargs>=4 && ARG(2).l) {
     union dvm_value rtl={0},a[]={ARG(0),{0},{.i=(int)length}};
-    if (!am_vcall(vm,ARG(2).l,"isRtl","(Ljava/lang/CharSequence;II)Z",a,3,&rtl)) return false;
-    if (rtl.i) RETL(0);
+    good = am_vcall(vm,ARG(2).l,"isRtl","(Ljava/lang/CharSequence;II)Z",a,3,&rtl);
+    boring = !rtl.i;
   }
-  if (ui_is_a(vm,ARG(0).l,"android/text/Spanned")) {
-    union dvm_value spans={0},a[]={{0},{.i=(int)length},{.l=dvm_class_object(vm,dvm_find_class(vm,"android/text/style/ParagraphStyle"))}};
-    if (!am_vcall(vm,ARG(0).l,"getSpans","(IILjava/lang/Class;)[Ljava/lang/Object;",a,3,&spans)) return false;
-    if (dvm_array_length(vm,spans.l)) RETL(0);
+  if (good && boring && dvm__class_assignable(vm,dvm_object_class(vm,ARG(0).l),dvm_find_class(vm,"android/text/Spanned"))) {
+    dvm_ref paragraphs = 0;
+    good = span_recipients(vm,ARG(0).l,0,(int)length,"android/text/style/ParagraphStyle",&paragraphs);
+    boring = !dvm_array_length(vm,paragraphs);
   }
+  struct luna_text_run run = {0};
+  struct luna_overlay_font_metrics sized;
+  bool has_sizes = false;
+  if (good && boring) {
+    struct textview_layout layout = {.text=units,.source=ARG(0).l,.paint=ARG(1).l,.paragraph_direction=1};
+    good = text_shape_sizes(vm,&layout,0,length,&run,&sized,&has_sizes);
+  }
+  free(units.owned);
+  free(run.glyphs);
+  if (!good) return false;
+  if (!boring) RETL(0);
   dvm_ref metrics = nargs>=4 ? ARG(nargs-1).l : nargs>2 ? ARG(2).l : 0;
   if (!metrics) {
     metrics = dvm_new_object(vm, dvm__class_by_desc(vm, "Landroid/text/BoringLayout$Metrics;"));
     if (!metrics) return false;
   }
   dvm_pin(vm, metrics);
-  union dvm_value fm = { .l = metrics }, ign = { 0 }, w = { 0 }, s = { .l = dvm_new_string(vm, text) };
-  bool ok = am_vcall(vm, ARG(1).l, "getFontMetricsInt", "(Landroid/graphics/Paint$FontMetricsInt;)I", &fm, 1, &ign) &&
-            am_vcall(vm, ARG(1).l, "measureText", "(Ljava/lang/String;)F", &s, 1, &w);
-  if (ok) rt_set_int(vm, metrics, "width", (int32_t)ceilf(w.f));
+  union dvm_value fm = { .l = metrics }, ign = { 0 }, scale = {0};
+  bool ok = am_vcall(vm, ARG(1).l, "getFontMetricsInt", "(Landroid/graphics/Paint$FontMetricsInt;)I", &fm, 1, &ign);
+  if (ok && has_sizes) {
+    rt_set_int(vm, metrics, "top", (int32_t)floorf(sized.top));
+    rt_set_int(vm, metrics, "ascent", (int32_t)floorf(sized.ascent+.5f));
+    rt_set_int(vm, metrics, "descent", (int32_t)floorf(sized.descent+.5f));
+    rt_set_int(vm, metrics, "bottom", (int32_t)ceilf(sized.bottom));
+  }
+  if (ok) {
+    (void)(dvm_get_field)(vm, ARG(1).l, "textScaleX", "F", &scale);
+    rt_set_int(vm, metrics, "width", (int32_t)ceilf(run.width*scale.f));
+  }
   dvm_unpin(vm, metrics);
   if (!ok) return false;
   RETL(metrics);
@@ -3446,8 +3530,8 @@ static bool x_text_compound_padding(struct dvm *vm, dvm_ref self, const union dv
   const char *name = builtin_name();
   if (strstr(name, "Left")) RETI(pad[0] + c.left_inset);
   if (strstr(name, "Right")) RETI(pad[2] + c.right_inset);
-  if (strstr(name, "Top")) RETI(pad[1]);
-  RETI(pad[3]);
+  if (strstr(name, "Top")) RETI(pad[1] + c.top_inset);
+  RETI(pad[3] + c.bottom_inset);
 }
 /* Tint applies to the compound drawables now present and is remembered for ones set later. */
 static bool x_text_compound_tint(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs,
@@ -4632,7 +4716,8 @@ static bool x_collator_compare(struct dvm *vm, dvm_ref self, const union dvm_val
     return false;
   }
   union dvm_value sa = ARG(0), sb = ARG(1);
-  if (builtin_sig()[1] == 'L' && builtin_sig()[2] == 'j' && strstr(builtin_sig(), "Object")) {
+  const char *sig = builtin_sig();
+  if (sig[1] == 'L' && sig[2] == 'j' && strstr(sig, "Object")) {
     union dvm_value in = ARG(0);
     if (!am_vcall(vm, in.l, "toString", "()Ljava/lang/String;", NULL, 0, &sa)) return false;
     in = ARG(1);
@@ -4909,13 +4994,25 @@ static const struct rt_method rt_gap_conn3[] = {
     x_cm_register_default_handler),
   M_END,
 };
-/* Network.getNetworkHandle(): ((long)netId << 32) | HANDLE_MAGIC.  The one network this device has is netId 100. */
+static bool x_network_init(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  return (dvm_set_field)(vm, self, "netId", "I", ARG(0));
+}
+static bool x_network_id(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  union dvm_value id = {0};
+  (void)(dvm_get_field)(vm, self, "netId", "I", &id);
+  RETI(id.i);
+}
 static bool x_network_handle(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
 {
-  (void)vm; (void)self; (void)args; (void)nargs;
-  RETJ(((int64_t)100 << 32) | 0xcafed00dLL);
+  union dvm_value id = {0};
+  x_network_id(vm, self, args, nargs, &id);
+  RETJ(id.i ? ((uint64_t)(uint32_t)id.i << 32) | 0xcafed00dU : 0);
 }
 static const struct rt_method rt_gap_network[] = {
+  M("<init>", "(I)V", x_network_init),
+  M("getNetId", "()I", x_network_id),
   M("getNetworkHandle", "()J", x_network_handle), M_END,
 };
 /* Message.obtain(orig): a new message with orig's what, arg1, arg2, obj, replyTo, sendingUid, workSourceUid, target,
@@ -5507,20 +5604,6 @@ static const struct rt_method rt_gap_socket_address[] = {
   M("<init>", "()V", empty_void), M_END,                       /* SocketAddress() has an empty body */
 };
 
-/* ---- PackageManager.PackageInfoFlags / PackageInstaller --------------------------------------------------------- */
-static const struct rt_field rt_pm_flags_fields[] = { { "value", "J" }, F_END };
-static bool x_pm_flags(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs, union dvm_value *out)
-{
-  (void)nargs;
-  if (builtin_is("getValue")) return (dvm_get_field)(vm, self, "value", "J", out);
-  dvm_ref f = dvm_new_object(vm, dvm_find_class(vm, "android/content/pm/PackageManager$PackageInfoFlags"));
-  if (!f) return false;
-  (void)(dvm_set_field)(vm, f, "value", "J", ARG(0));
-  RETL(f);
-}
-static const struct rt_method rt_pm_flags[] = {
-  SM("of", "(J)Landroid/content/pm/PackageManager$PackageInfoFlags;", x_pm_flags), M("getValue", "()J", x_pm_flags), M_END,
-};
 /* ---- java.io.PipedInputStream / PipedOutputStream --------------------------------------------------------------- */
 /* A bounded ring buffer between a reader thread and a writer thread; either side blocks, as Java's does. */
 static const struct rt_field rt_piped_in_fields[] = {
@@ -5780,29 +5863,40 @@ static const struct rt_method rt_gap_signature2[] = {
 
 
 /* ---- ScrollView.smoothScrollTo/By ------------------------------------------------------------------------------- */
+static bool x_scrollview_scroll_to(struct dvm *vm,dvm_ref self,const union dvm_value *args,
+                                   int nargs,union dvm_value *out)
+{
+  (void)nargs;
+  dvm_ref child;
+  if (!ui_children(vm,self,&child,1)) RETV();
+  const int32_t max_x=ui_scroll_max(vm,self,false),max_y=ui_scroll_max(vm,self,true);
+  union dvm_value to[]={{.i=ARG(0).i<0 ? 0 : ARG(0).i>max_x ? max_x : ARG(0).i},
+                        {.i=ARG(1).i<0 ? 0 : ARG(1).i>max_y ? max_y : ARG(1).i}};
+  return view_scroll_to(vm,self,to,2,out);
+}
+
 /* The scroll is clamped to the content, run by an OverScroller for 250 ms (ScrollView.ANIMATED_SCROLL_GAP) and
  * advanced a step each time the view computes its scroll, which is how the framework animates it. */
 static bool x_scrollview_smooth_by(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs,
                                    union dvm_value *out)
 {
   (void)nargs; (void)out;
-  union dvm_value range = { 0 }, extent = { 0 };
-  if (!am_vcall(vm, self, "computeVerticalScrollRange", "()I", NULL, 0, &range) ||
-      !am_vcall(vm, self, "computeVerticalScrollExtent", "()I", NULL, 0, &extent)) return false;
-  const int32_t max = range.i - extent.i > 0 ? range.i - extent.i : 0;
+  bool vertical=!ui_is_a(vm,self,"android/widget/HorizontalScrollView");
+  const int32_t max=ui_scroll_max(vm,self,vertical);
   const int32_t sx = ui_int(vm, self, "scrollX"), sy = ui_int(vm, self, "scrollY");
-  int32_t target = sy + ARG(1).i;
-  target = target < 0 ? 0 : target > max ? max : target;
+  int64_t requested=vertical ? (int64_t)sy+ARG(1).i : (int64_t)sx+ARG(0).i;
+  int32_t target=requested<0 ? 0 : requested>max ? max : (int32_t)requested;
   union dvm_value scroller = { 0 }, ign = { 0 };
-  (void)(dvm_get_field)(vm, self, "smoothScroller", "Landroid/widget/OverScroller;", &scroller);
+  (void)(dvm_get_field)(vm, self, "mScroller", "Landroid/widget/OverScroller;", &scroller);
   if (!scroller.l) {
     union dvm_value ctx = { 0 };
     scroller.l = dvm_new_object(vm, dvm_find_class(vm, "android/widget/OverScroller"));
     if (!scroller.l || !am_vcall(vm, self, "getContext", "()Landroid/content/Context;", NULL, 0, &ctx) ||
         !am_vcall(vm, scroller.l, "<init>", "(Landroid/content/Context;)V", &ctx, 1, &ign)) return false;
-    (void)(dvm_set_field)(vm, self, "smoothScroller", "Landroid/widget/OverScroller;", scroller);
+    (void)(dvm_set_field)(vm, self, "mScroller", "Landroid/widget/OverScroller;", scroller);
   }
-  union dvm_value a[5] = { { .i = sx }, { .i = sy }, { .i = 0 }, { .i = target - sy }, { .i = 250 } };
+  union dvm_value a[5]={{.i=sx},{.i=sy},{.i=vertical ? 0 : target-sx},
+                       {.i=vertical ? target-sy : 0},{.i=250}};
   if (!am_vcall(vm, scroller.l, "startScroll", "(IIIII)V", a, 5, &ign)) return false;
   ui_invalidate_view(vm, self, NULL, 0);
   RETV();
@@ -5819,7 +5913,7 @@ static bool x_scrollview_compute_scroll(struct dvm *vm, dvm_ref self, const unio
 {
   (void)args; (void)nargs; (void)out;
   union dvm_value scroller = { 0 }, more = { 0 }, x = { 0 }, y = { 0 }, ign = { 0 };
-  (void)(dvm_get_field)(vm, self, "smoothScroller", "Landroid/widget/OverScroller;", &scroller);
+  (void)(dvm_get_field)(vm, self, "mScroller", "Landroid/widget/OverScroller;", &scroller);
   if (!scroller.l || !am_vcall(vm, scroller.l, "computeScrollOffset", "()Z", NULL, 0, &more) || !more.i) RETV();
   if (!am_vcall(vm, scroller.l, "getCurrX", "()I", NULL, 0, &x) || !am_vcall(vm, scroller.l, "getCurrY", "()I", NULL, 0, &y)) return false;
   union dvm_value to[2] = { x, y };
@@ -5828,6 +5922,7 @@ static bool x_scrollview_compute_scroll(struct dvm *vm, dvm_ref self, const unio
   RETV();
 }
 static const struct rt_method rt_gap_scroll_view_smooth[] = {
+  M("scrollTo", "(II)V", x_scrollview_scroll_to),
   M("smoothScrollBy", "(II)V", x_scrollview_smooth_by), M("smoothScrollTo", "(II)V", x_scrollview_smooth_to),
   M("computeScroll", "()V", x_scrollview_compute_scroll), M_END,
 };

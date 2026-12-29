@@ -76,12 +76,10 @@
  * field for. */
 struct ledger_row {
   struct lunaria_android_package record;
-  char *name;
+  char *storage;           /* stable strings even when the row array moves */
   char *shared_user;
-  char *source_dir;
-  char *data_dir;
-  char *lib_dir;
-  char *version_name;
+  char *installed_version;
+  uint32_t next;
   int force_queryable;   /* <application android:forceQueryable="true"> */
 };
 
@@ -220,10 +218,9 @@ static bool shared_system_apk(const char *guest_path, const char *host)
  * reader in agreement with `pm list packages -f`, which is the disagreement
  * this exists to avoid.  It is deliberately not a fabricated manifest: a file
  * that claims to be a signed Google APK and is not would be a worse lie than
- * an empty one. */
-static void ledger_materialise(const char *guest_path)
+ * an empty one. Returns true when the resulting path contains a real APK. */
+static bool ledger_materialise(const char *guest_path, char host[PATH_MAX])
 {
-  char host[PATH_MAX];
   char dir[PATH_MAX];
   struct stat st;
   char *slash;
@@ -233,31 +230,30 @@ static void ledger_materialise(const char *guest_path)
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0
   };
 
-  if (!guest_path || guest_path[0] != '/') return;
-  if ((size_t)snprintf(host, sizeof host, "%s%s", guest_root(), guest_path)
-      >= sizeof host)
-    return;
+  if (!guest_path || guest_path[0] != '/') return false;
+  if ((size_t)snprintf(host, PATH_MAX, "%s%s", guest_root(), guest_path) >= PATH_MAX)
+    return false;
   if (stat(host, &st) == 0 && st.st_size > 0) {
     /* A stub left by an earlier run gives way to the real APK once it is
      * installed in the shared system image. */
-    if (st.st_size > 22 || !shared_system_apk(guest_path, host)) return;
-    return;
+    return st.st_size > 22 || shared_system_apk(guest_path, host);
   }
 
   snprintf(dir, sizeof dir, "%s", host);
   slash = strrchr(dir, '/');
-  if (!slash || slash == dir) return;
+  if (!slash || slash == dir) return false;
   *slash = '\0';
   mkdir_p(dir);
 
-  if (shared_system_apk(guest_path, host)) return;
+  if (shared_system_apk(guest_path, host)) return true;
   f = fopen(host, "wb");
   if (!f) {
     fprintf(stderr, "[pm] cannot materialise %s: %s\n", host, strerror(errno));
-    return;
+    return false;
   }
   (void)fwrite(eocd, 1, sizeof eocd, f);
   (void)fclose(f);
+  return false;
 }
 
 /* /system/build.prop: the device's build properties as a file, from the same
@@ -346,6 +342,7 @@ static int row_reserve(void)
 {
   if (g_nrows < g_cap) return 1;
   size_t cap = g_cap ? g_cap * 2u : 32u;
+  if (cap <= g_cap || cap > UINT32_MAX || cap > SIZE_MAX / sizeof *g_rows) return 0;
   struct ledger_row *rows = realloc(g_rows, cap * sizeof *rows);
   if (!rows) return 0;
   g_rows = rows;
@@ -353,10 +350,27 @@ static int row_reserve(void)
   return 1;
 }
 
+/* One-based indices survive realloc and keep enumeration in install order. */
+static uint32_t g_heads[64];
+
+static uint32_t *row_bucket(const char *name)
+{
+  uint32_t hash = 2166136261u;
+  for (; *name; ++name) hash = (hash ^ (unsigned char)*name) * 16777619u;
+  return &g_heads[hash % (sizeof g_heads / sizeof *g_heads)];
+}
+
+static void row_index(size_t i)
+{
+  uint32_t *head = row_bucket(g_rows[i].record.name);
+  g_rows[i].next = *head;
+  *head = (uint32_t)i + 1;
+}
+
 static struct ledger_row *row_find(const char *name)
 {
-  for (size_t i = 0; i < g_nrows; ++i)
-    if (!strcmp(g_rows[i].name, name)) return &g_rows[i];
+  for (uint32_t n = *row_bucket(name); n; n = g_rows[n - 1].next)
+    if (!strcmp(g_rows[n - 1].record.name, name)) return &g_rows[n - 1];
   return NULL;
 }
 
@@ -471,39 +485,39 @@ static void ledger_add_line(const char *line, size_t len, struct ledger_uid_look
     snprintf(lib, sizeof lib, "/data/app/%s-1/lib/arm64", name);
 
   if (!row_reserve()) return;
+  char host[PATH_MAX], manifest_version[256];
+  const char *version_name = version;
+  int min_sdk = 1, target_sdk = lunaria_sdk_int();
+  if (ledger_materialise(apk, host) && (flags & AI_FLAG_SYSTEM) &&
+      luna_apk_package_version(host, name, &version_code, manifest_version,
+                               sizeof manifest_version, &min_sdk, &target_sdk) > 0)
+    version_name = manifest_version;
   struct ledger_row *row = &g_rows[g_nrows];
   memset(row, 0, sizeof *row);
-  row->name = dup_range(name, strlen(name));
-  row->source_dir = dup_range(apk, strlen(apk));
-  row->data_dir = dup_range(data, strlen(data));
-  row->lib_dir = dup_range(lib, strlen(lib));
-  row->version_name = dup_range(version, strlen(version));
-  row->shared_user = shared ? dup_range(shared, shared_length) : NULL;
-  if (!row->name || !row->source_dir || !row->data_dir || !row->lib_dir ||
-      !row->version_name || (shared && !row->shared_user)) {
-    free(row->name);
-    free(row->source_dir);
-    free(row->data_dir);
-    free(row->lib_dir);
-    free(row->version_name);
-    free(row->shared_user);
+  /* All five strings come from bounded local buffers. */
+  size_t apk_at = strlen(name) + 1;
+  size_t data_at = apk_at + strlen(apk) + 1;
+  size_t lib_at = data_at + strlen(data) + 1;
+  size_t version_at = lib_at + strlen(lib) + 1;
+  char *storage = malloc(version_at + strlen(version_name) + 1);
+  if (!storage) return;
+  if (shared && !(row->shared_user = dup_range(shared, shared_length))) {
+    free(storage);
     return;
   }
+  row->storage = storage;
   row->force_queryable = queryable;
-  row->record.name = row->name;
-  row->record.source_dir = row->source_dir;
-  row->record.data_dir = row->data_dir;
-  row->record.lib_dir = row->lib_dir;
+  row->record.name = strcpy(storage, name);
+  row->record.source_dir = strcpy(storage + apk_at, apk);
+  row->record.data_dir = strcpy(storage + data_at, data);
+  row->record.lib_dir = strcpy(storage + lib_at, lib);
+  if (*version_name) row->record.version_name = strcpy(storage + version_at, version_name);
   row->record.uid = uid;
   row->record.flags = flags;
-  row->record.version_name = row->version_name;
   row->record.version_code = version_code;
-  /* A platform package targets the platform it shipped with. */
-  row->record.min_sdk = 1;
-  row->record.target_sdk = lunaria_sdk_int();
-  ++g_nrows;
-
-  ledger_materialise(row->source_dir);
+  row->record.min_sdk = min_sdk;
+  row->record.target_sdk = target_sdk;
+  row_index(g_nrows++);
 }
 
 static void ledger_add_text(const char *text, struct ledger_uid_lookup *lookup)
@@ -552,18 +566,16 @@ static char *read_file(const char *path)
 /* Takes a package out of the table (never row 0, the running app). */
 static void ledger_remove(const char *name)
 {
-  for (size_t i = 1; i < g_nrows; ++i) {
-    if (strcmp(g_rows[i].name, name)) continue;
-    free(g_rows[i].name);
-    free(g_rows[i].source_dir);
-    free(g_rows[i].data_dir);
-    free(g_rows[i].lib_dir);
-    free(g_rows[i].version_name);
-    free(g_rows[i].shared_user);
-    memmove(&g_rows[i], &g_rows[i + 1], (g_nrows - i - 1) * sizeof *g_rows);
-    --g_nrows;
-    return;
-  }
+  struct ledger_row *row = row_find(name);
+  if (!row || row == g_rows) return;
+  free(row->storage);
+  free(row->shared_user);
+  free(row->installed_version);
+  size_t i = (size_t)(row - g_rows);
+  --g_nrows;
+  memmove(row, row + 1, (g_nrows - i) * sizeof *row);
+  memset(g_heads, 0, sizeof g_heads);
+  for (i = 0; i < g_nrows; ++i) row_index(i);
 }
 
 /* One item of an inline list: `default` (the built-in image), `-name` (drop a
@@ -664,19 +676,20 @@ static void ledger_build(void)
     struct ledger_row *row = &g_rows[g_nrows];
     memset(row, 0, sizeof *row);
     row->record = self;
-    row->name = dup_range(self.name, strlen(self.name));
-    row->record.name = row->name ? row->name : self.name;
-    ++g_nrows;
+    row->storage = dup_range(self.name, strlen(self.name));
+    row->record.name = row->storage ? row->storage : self.name;
+    row_index(g_nrows++);
   }
 
   ledger_add_configured(NULL);
 
   if (getenv("LUNARIA_TRACE_PM")) {
     for (size_t i = 0; i < g_nrows; ++i)
-      fprintf(stderr, "[pm] ledger %zu: %s uid=%d flags=0x%x%s %s\n",
+      fprintf(stderr, "[pm] ledger %zu: %s uid=%d flags=0x%x%s versionCode=%d %s\n",
               i, g_rows[i].record.name, g_rows[i].record.uid,
               g_rows[i].record.flags,
               g_rows[i].force_queryable ? " queryable" : "",
+              g_rows[i].record.version_code,
               g_rows[i].record.source_dir);
   }
 }
@@ -710,13 +723,10 @@ int lunaria_android_package_find(const char *name,
 {
   ledger_ready();
   if (!name || !*name || !out) return 0;
-  for (size_t i = 0; i < g_nrows; ++i) {
-    if (!strcmp(name, g_rows[i].record.name)) {
-      *out = g_rows[i].record;
-      return 1;
-    }
-  }
-  return 0;
+  const struct ledger_row *row = row_find(name);
+  if (!row) return 0;
+  *out = row->record;
+  return 1;
 }
 
 /* A package learned at run time (the caller of a Binder transaction is an
@@ -746,8 +756,7 @@ int lunaria_android_package_install(const char *name, uint32_t uid, const char *
       ledger_remove(name);
       return -1;
     }
-    free(row->version_name);
-    row->version_name = copy;
+    row->installed_version = copy;
     row->record.version_name = *copy ? copy : NULL;
     row->record.version_code = version_code;
     row->record.min_sdk = min_sdk;
@@ -816,11 +825,8 @@ int lunaria_android_package_visible(const struct lunaria_android_package *record
    * which every caller sees with no <queries> entry and no permission.  This
    * is why an app on a Google device can always find the Play Store. */
   ledger_ready();
-  for (size_t i = 0; i < g_nrows; ++i) {
-    if (strcmp(g_rows[i].record.name, record->name)) continue;
-    if (g_rows[i].force_queryable) return 1;
-    break;
-  }
+  const struct ledger_row *row = row_find(record->name);
+  if (row && row->force_queryable) return 1;
   /* Android 11 package visibility includes packages matching an <intent>
    * under <queries>.  The launcher records the manifest declarations, while
    * this device ledger records which modeled packages actually provide such

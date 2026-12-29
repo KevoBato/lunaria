@@ -18,6 +18,7 @@
 
 #define _GNU_SOURCE
 #include <stdint.h>
+#include <stdbool.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,15 +29,14 @@
 #include <fcntl.h>
 #include <time.h>
 #include <alsa/asoundlib.h>
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
 
 #include "ios_host.h"
 #include "ios_objc.h"
-#include "ios_foundation.h"
 
-#define DR_MP3_IMPLEMENTATION
-#define DR_MP3_ONLY_MP3
-#define DRMP3_API static __attribute__((unused))
-#include "thirdparty/dr_mp3.h"
+#include "thirdparty/cats_mpeg_audio.h"
 
 extern void arm_exec_a32_image_yield(void);
 
@@ -265,15 +265,30 @@ enum { AL_BUFFER_PARAM = 0x1009, AL_LOOPING_PARAM = 0x1007, AL_GAIN_PARAM = 0x10
 #define AL_MAX_BUFFERS 4096
 #define AL_MAX_SOURCES 256
 #define AL_QUEUE 64
-struct al_buffer { int used, channels, frames, freq; int16_t *pcm; };
+#define AL_INLINE 4
+/* The byte-sized head wraps independently of each power-of-two ring size. */
+_Static_assert(256 % AL_QUEUE == 0 && 256 % AL_INLINE == 0, "OpenAL ring size");
+struct al_buffer {
+    int frames, freq;
+    uint8_t used, channels, bytes;
+    void *pcm; /* Original U8 or native S16 samples. NULL represents silence. */
+};
 struct al_source {
-    int used, state, looping, relative, queued, processed;
+    uint16_t state;
+    uint8_t used, looping, relative, head, queued, processed;
     float gain, pitch, x, y, z;
-    unsigned queue[AL_QUEUE];
-    double position;                      /* frames into queue[processed] */
+    uint8_t stream_capacity; /* Zero selects the inline ring. */
+    union {
+        unsigned queue[AL_INLINE];
+        unsigned *stream;
+    };
+    double position;                      /* frames into the current buffer */
 };
 static struct al_buffer al_buffers[AL_MAX_BUFFERS];
 static struct al_source al_sources[AL_MAX_SOURCES];
+static unsigned al_last_source;
+/* IDs below each cursor are occupied. Deletion reopens the lowest hole. */
+static unsigned al_next_buffer = 1, al_next_source = 1;
 static float al_listener_gain = 1;
 static snd_pcm_t *al_pcm;
 static int al_pcm_state;                  /* 0 unopened, 1 ready, -1 unavailable */
@@ -334,12 +349,13 @@ static void al_error_get(ios_reg *r) { r[0] = al_error; al_error = 0; }
 static void al_gen_buffers(ios_reg *r)             /* (n, ALuint *ids) */
 {
     unsigned *ids = gp(r[1]);
+    unsigned id = al_next_buffer;
     for (int i = 0; i < (int)r[0]; i++) {
-        unsigned id = 1;
         while (id < AL_MAX_BUFFERS && al_buffers[id].used) id++;
         if (id == AL_MAX_BUFFERS) { al_error = 0xA005; return; }
         al_buffers[id] = (struct al_buffer){ .used = 1, .channels = 1, .freq = AL_RATE };
-        ids[i] = id;
+        ids[i] = id++;
+        al_next_buffer = id;
     }
 }
 static void al_delete_buffers(ios_reg *r)
@@ -347,7 +363,10 @@ static void al_delete_buffers(ios_reg *r)
     unsigned *ids = gp(r[1]);
     for (int i = 0; i < (int)r[0]; i++) {
         struct al_buffer *b = al_buffer_of(ids[i]);
-        if (b) { free(b->pcm); *b = (struct al_buffer){0}; }
+        if (!b) continue;
+        free(b->pcm);
+        *b = (struct al_buffer){0};
+        if (ids[i] < al_next_buffer) al_next_buffer = ids[i];
     }
 }
 static void al_is_buffer(ios_reg *r) { r[0] = al_buffer_of((unsigned)r[0]) != NULL; }
@@ -355,20 +374,39 @@ static void al_buffer_data(ios_reg *r)             /* (buffer, format, data, siz
 {
     struct al_buffer *b = al_buffer_of((unsigned)r[0]);
     if (!b) { al_error = 0xA001; return; }
-    int fmt = (int)r[1], channels = (fmt == 0x1100 || fmt == 0x1101) ? 1 : (fmt == 0x1102 || fmt == 0x1103) ? 2 : 0;
-    int bits = (fmt == 0x1101 || fmt == 0x1103) ? 16 : 8;
-    unsigned size = (unsigned)r[3];
-    if (!channels) { al_error = 0xA002; return; }
-    int frames = (int)(size / (unsigned)(channels * bits / 8));
-    int16_t *pcm = malloc((size_t)(frames ? frames : 1) * channels * sizeof *pcm);
-    if (!pcm) { al_error = 0xA005; return; }
-    if (r[2]) {
-        const uint8_t *src = gp(r[2]);
-        for (int i = 0; i < frames * channels; i++)
-            pcm[i] = bits == 16 ? (int16_t)(src[2*i] | src[2*i+1] << 8) : (int16_t)((src[i] - 128) << 8);
+    int fmt = (int)r[1], size = (int)r[3];
+    if (fmt < 0x1100 || fmt > 0x1103) { al_error = 0xA002; return; }
+    if (size < 0) { al_error = 0xA003; return; }
+    int channels = fmt < 0x1102 ? 1 : 2;
+    int bytes = (fmt & 1) + 1;
+    int frames = size / (channels * bytes);
+    size_t length = (size_t)frames * channels * bytes;
+    const uint8_t *src = length && r[2] ? gp(r[2]) : NULL;
+    /* Silent PCM needs only its timing. U8 is centred on 128, S16 on zero. */
+    if (src && src[0] == (bytes == 1 ? 128 : 0) && !memcmp(src, src + 1, length - 1))
+        src = NULL;
+    void *pcm = b->pcm;
+    if (!src) {
+        free(pcm);
+        pcm = NULL;
+    } else {
+        if (!pcm || length != (size_t)b->frames * b->channels * b->bytes) {
+            pcm = realloc(pcm, length);
+            if (!pcm) { al_error = 0xA005; return; }
+        }
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+        if (bytes == 2) {
+            for (size_t i = 0; i < length; i += 2)
+                ((int16_t *)pcm)[i / 2] = (int16_t)(src[i] | src[i + 1] << 8);
+        } else
+#endif
+        memcpy(pcm, src, length);
     }
-    free(b->pcm);
-    b->pcm = pcm; b->channels = channels; b->frames = frames; b->freq = (int)r[4] > 0 ? (int)r[4] : AL_RATE;
+    b->pcm = pcm;
+    b->bytes = bytes;
+    b->channels = channels;
+    b->frames = frames;
+    b->freq = (int)r[4] > 0 ? (int)r[4] : AL_RATE;
 }
 static void al_buffer_noop(ios_reg *r) { (void)r; }
 static void al_get_bufferi(ios_reg *r)             /* (buffer, param, int *value) */
@@ -388,23 +426,37 @@ static void al_get_bufferi(ios_reg *r)             /* (buffer, param, int *value
 static void al_gen_sources(ios_reg *r)
 {
     unsigned *ids = gp(r[1]);
+    unsigned id = al_next_source;
     for (int i = 0; i < (int)r[0]; i++) {
-        unsigned id = 1;
         while (id < AL_MAX_SOURCES && al_sources[id].used) id++;
         if (id == AL_MAX_SOURCES) { al_error = 0xA005; return; }
         al_sources[id] = (struct al_source){ .used = 1, .state = AL_INITIAL, .gain = 1, .pitch = 1 };
-        ids[i] = id;
+        if (id > al_last_source) al_last_source = id;
+        ids[i] = id++;
+        al_next_source = id;
     }
 }
 static void al_delete_sources(ios_reg *r)
 {
     unsigned *ids = gp(r[1]);
-    for (int i = 0; i < (int)r[0]; i++) if (al_source_of(ids[i])) al_sources[ids[i]] = (struct al_source){0};
+    for (int i = 0; i < (int)r[0]; i++) {
+        struct al_source *s = al_source_of(ids[i]);
+        if (!s) continue;
+        if (s->stream_capacity) free(s->stream);
+        *s = (struct al_source){0};
+        if (ids[i] < al_next_source) al_next_source = ids[i];
+    }
+    while (al_last_source && !al_sources[al_last_source].used) --al_last_source;
 }
 static void al_is_source(ios_reg *r) { r[0] = al_source_of((unsigned)r[0]) != NULL; }
 static void source_set_buffer(struct al_source *s, unsigned buffer)
 {
-    s->queued = buffer ? 1 : 0; s->processed = 0; s->position = 0; s->queue[0] = buffer;
+    s->head = s->processed = 0;
+    s->queued = buffer != 0;
+    s->position = 0;
+    if (s->stream_capacity) free(s->stream);
+    s->stream_capacity = 0;
+    s->queue[0] = buffer;
     if (s->state != AL_PLAYING && s->state != AL_PAUSED) s->state = AL_INITIAL;
 }
 static void al_sourcei(ios_reg *r)                 /* (source, param, value) */
@@ -442,6 +494,15 @@ static void al_sourcefv(ios_reg *r)                /* (source, param, const floa
     if ((int)r[1] == AL_POSITION_PARAM) { s->x = v[0]; s->y = v[1]; s->z = v[2]; }
     else source_set_float(s, (int)r[1], v[0]);
 }
+static unsigned al_buffer_at(const struct al_source *s, unsigned index)
+{
+    unsigned slot = s->head + index;
+    return s->stream_capacity ? s->stream[slot & (s->stream_capacity - 1)] : s->queue[slot % AL_INLINE];
+}
+static unsigned al_current_buffer(const struct al_source *s)
+{
+    return s->processed < s->queued ? al_buffer_at(s, s->processed) : 0;
+}
 static void al_get_sourcei(ios_reg *r)             /* (source, param, int *value) */
 {
     struct al_source *s = al_source_of((unsigned)r[0]);
@@ -451,7 +512,7 @@ static void al_get_sourcei(ios_reg *r)             /* (source, param, int *value
     case AL_SOURCE_STATE_PARAM: *out = s->state; break;
     case AL_BUFFERS_QUEUED_PARAM: *out = s->queued; break;
     case AL_BUFFERS_PROCESSED_PARAM: *out = s->processed; break;
-    case AL_BUFFER_PARAM: *out = s->processed < s->queued ? (int)s->queue[s->processed] : 0; break;
+    case AL_BUFFER_PARAM: *out = (int)al_current_buffer(s); break;
     case AL_LOOPING_PARAM: *out = s->looping; break;
     case AL_SAMPLE_OFFSET_PARAM: *out = (int)s->position; break;
     default: *out = 0;
@@ -462,7 +523,7 @@ static void al_get_sourcef(ios_reg *r)             /* (source, param, float *val
     struct al_source *s = al_source_of((unsigned)r[0]);
     if (!s || !r[2]) return;
     float *out = gp(r[2]);
-    struct al_buffer *b = s->processed < s->queued ? al_buffer_of(s->queue[s->processed]) : NULL;
+    struct al_buffer *b = al_buffer_of(al_current_buffer(s));
     switch (r[1]) {
     case AL_GAIN_PARAM: *out = s->gain; break;
     case AL_PITCH_PARAM: *out = s->pitch; break;
@@ -495,101 +556,303 @@ static void al_listenerfv(ios_reg *r) { if ((int)r[0] == AL_GAIN_PARAM && r[1]) 
 static void source_play(struct al_source *s)
 {
     if (s->state == AL_PLAYING) return;
-    if (s->state == AL_STOPPED || s->state == AL_INITIAL) { s->processed = s->state == AL_STOPPED ? 0 : s->processed; if (s->state == AL_STOPPED) s->position = 0; }
+    if (s->state == AL_STOPPED) { s->processed = 0; s->position = 0; }
     if (s->queued) s->state = AL_PLAYING;
 }
-static void al_source_play(ios_reg *r) { struct al_source *s = al_source_of((unsigned)r[0]); if (s) source_play(s); }
-static void al_source_playv(ios_reg *r) { unsigned *ids = gp(r[1]); for (int i = 0; i < (int)r[0]; i++) { struct al_source *s = al_source_of(ids[i]); if (s) source_play(s); } }
-static void al_source_pause(ios_reg *r) { struct al_source *s = al_source_of((unsigned)r[0]); if (s && s->state == AL_PLAYING) s->state = AL_PAUSED; }
-static void al_source_pausev(ios_reg *r) { unsigned *ids = gp(r[1]); for (int i = 0; i < (int)r[0]; i++) { struct al_source *s = al_source_of(ids[i]); if (s && s->state == AL_PLAYING) s->state = AL_PAUSED; } }
+static void source_pause(struct al_source *s) { if (s->state == AL_PLAYING) s->state = AL_PAUSED; }
 static void source_stop(struct al_source *s) { if (s->state != AL_INITIAL) s->state = AL_STOPPED; }
-static void al_source_stop(ios_reg *r) { struct al_source *s = al_source_of((unsigned)r[0]); if (s) source_stop(s); }
-static void al_source_stopv(ios_reg *r) { unsigned *ids = gp(r[1]); for (int i = 0; i < (int)r[0]; i++) { struct al_source *s = al_source_of(ids[i]); if (s) source_stop(s); } }
 static void source_rewind(struct al_source *s) { s->state = AL_INITIAL; s->processed = 0; s->position = 0; }
-static void al_source_rewind(ios_reg *r) { struct al_source *s = al_source_of((unsigned)r[0]); if (s) source_rewind(s); }
-static void al_source_rewindv(ios_reg *r) { unsigned *ids = gp(r[1]); for (int i = 0; i < (int)r[0]; i++) { struct al_source *s = al_source_of(ids[i]); if (s) source_rewind(s); } }
+
+static void al_apply(unsigned id, void (*action)(struct al_source *))
+{
+    struct al_source *s = al_source_of(id);
+    if (s) action(s);
+}
+
+static void al_apply_many(ios_reg *r, void (*action)(struct al_source *))
+{
+    const unsigned *ids = gp(r[1]);
+    for (int i = 0; i < (int)r[0]; ++i) al_apply(ids[i], action);
+}
+
+static void al_source_play(ios_reg *r) { al_apply((unsigned)r[0], source_play); }
+static void al_source_playv(ios_reg *r) { al_apply_many(r, source_play); }
+static void al_source_pause(ios_reg *r) { al_apply((unsigned)r[0], source_pause); }
+static void al_source_pausev(ios_reg *r) { al_apply_many(r, source_pause); }
+static void al_source_stop(ios_reg *r) { al_apply((unsigned)r[0], source_stop); }
+static void al_source_stopv(ios_reg *r) { al_apply_many(r, source_stop); }
+static void al_source_rewind(ios_reg *r) { al_apply((unsigned)r[0], source_rewind); }
+static void al_source_rewindv(ios_reg *r) { al_apply_many(r, source_rewind); }
+
+static void al_drop_buffers(struct al_source *s, unsigned n)
+{
+    s->queued -= n;
+    s->processed -= n;
+    s->head += n;
+}
+static inline void al_copy_buffers(struct al_source *s, unsigned *ids, unsigned n)
+{
+    if (!s->stream_capacity) {
+        for (unsigned i = 0; i < n; ++i) ids[i] = s->queue[(s->head + i) % AL_INLINE];
+        return;
+    }
+    if (!n) return;
+    if (n == 1) { *ids = al_buffer_at(s, 0); return; }
+    unsigned capacity = s->stream_capacity;
+    const unsigned *ring = s->stream;
+    unsigned head = s->head & (capacity - 1);
+    unsigned first = n < capacity - head ? n : capacity - head;
+    memcpy(ids, ring + head, first * sizeof *ids);
+    if (n > first) memcpy(ids + first, ring, (n - first) * sizeof *ids);
+}
+static unsigned al_grow_queue(struct al_source *s, unsigned capacity, unsigned needed)
+{
+    do capacity *= 2; while (capacity < AL_QUEUE && capacity < needed);
+    unsigned *stream = malloc(capacity * sizeof *stream);
+    if (!stream) { al_error = 0xA005; return 0; }
+    al_copy_buffers(s, stream, s->queued);
+    if (s->stream_capacity) free(s->stream);
+    s->stream = stream;
+    s->stream_capacity = capacity;
+    s->head = 0;
+    return capacity;
+}
+static __attribute__((noinline)) void al_append_stream(struct al_source *s, const unsigned *ids, unsigned n)
+{
+    unsigned capacity = s->stream_capacity ? s->stream_capacity : AL_INLINE;
+    if (s->queued + n > capacity && capacity < AL_QUEUE) {
+        capacity = al_grow_queue(s, capacity, s->queued + n);
+        if (!capacity) return;
+    }
+    unsigned *ring = s->stream;
+    /* Reclaim processed entries only when the batch would overflow. */
+    if (s->queued + n > AL_QUEUE) {
+        al_drop_buffers(s, s->processed);
+        if (s->queued + n > AL_QUEUE) {
+            al_error = 0xA004;
+            n = AL_QUEUE - s->queued;
+            if (!n) return;
+        }
+    }
+    unsigned tail = (s->head + s->queued) & (capacity - 1);
+    s->queued += n;
+    if (n == 1) { ring[tail] = *ids; return; }
+    unsigned first = n < capacity - tail ? n : capacity - tail;
+    memcpy(ring + tail, ids, first * sizeof *ids);
+    if (n > first) memcpy(ring, ids + first, (n - first) * sizeof *ids);
+}
 static void al_queue_buffers(ios_reg *r)           /* (source, n, const ALuint *) */
 {
     struct al_source *s = al_source_of((unsigned)r[0]);
-    unsigned *ids = gp(r[2]);
     if (!s) { al_error = 0xA001; return; }
-    for (int i = 0; i < (int)r[1]; i++) {
-        if (s->queued == AL_QUEUE) {
-            memmove(s->queue, s->queue + s->processed, (size_t)(s->queued - s->processed) * sizeof *s->queue);
-            s->queued -= s->processed; s->processed = 0;
-            if (s->queued == AL_QUEUE) { al_error = 0xA004; return; }
-        }
-        s->queue[s->queued++] = ids[i];
+    if ((int)r[1] <= 0) return;
+    unsigned n = (unsigned)r[1];
+    const unsigned *ids = gp(r[2]);
+    if (!s->stream_capacity && s->queued + n <= AL_INLINE) {
+        for (unsigned i = 0; i < n; ++i)
+            s->queue[(s->head + s->queued + i) % AL_INLINE] = ids[i];
+        s->queued += n;
+        return;
     }
+    al_append_stream(s, ids, n);
 }
 static void al_unqueue_buffers(ios_reg *r)         /* (source, n, ALuint *) */
 {
     struct al_source *s = al_source_of((unsigned)r[0]);
     unsigned *ids = gp(r[2]);
     int n = (int)r[1];
-    if (!s || n > s->processed) { al_error = 0xA004; return; }
-    for (int i = 0; i < n; i++) ids[i] = s->queue[i];
-    memmove(s->queue, s->queue + n, (size_t)(s->queued - n) * sizeof *s->queue);
-    s->queued -= n; s->processed -= n;
+    if (!s || n < 0 || n > s->processed) { al_error = 0xA004; return; }
+    al_copy_buffers(s, ids, n);
+    al_drop_buffers(s, n);
 }
 
-/* Mix `frames` stereo frames of every playing source into `out`. */
-static void al_mix(int16_t *out, int frames)
+static inline void al_mix_frame(int32_t *out, const struct al_buffer *b,
+                                int offset, float left, float right)
 {
-    int32_t *sum = calloc((size_t)frames * 2, sizeof *sum);
-    if (!sum) return;
-    for (unsigned id = 1; id < AL_MAX_SOURCES; id++) {
+    int first = offset * b->channels;
+    int last = first + b->channels - 1;
+    int l, r;
+    if (b->bytes == 1) {
+        const uint8_t *pcm = b->pcm;
+        l = pcm[first] - 128;
+        r = pcm[last] - 128;
+    } else {
+        const int16_t *pcm = b->pcm;
+        l = pcm[first];
+        r = pcm[last];
+    }
+    out[0] += (int32_t)(l * left);
+    out[1] += (int32_t)(r * right);
+}
+
+/* Native-rate S16. Keep the channel layout outside the sample loop. */
+static void al_mix_s16(int32_t *restrict out, const int16_t *restrict pcm,
+                       int frames, int channels, float left, float right)
+{
+    if (left != right) {
+        for (int i = 0; i < frames; ++i) {
+            out[2*i] += (int32_t)(pcm[i * channels] * left);
+            out[2*i+1] += (int32_t)(pcm[(i + 1) * channels - 1] * right);
+        }
+    } else if (channels == 1) {
+        for (int i = 0; i < frames; ++i) {
+            int32_t sample = (int32_t)(pcm[i] * left);
+            out[2*i] += sample;
+            out[2*i+1] += sample;
+        }
+    } else if (left == 1) {
+        for (int i = 0; i < 2 * frames; ++i) out[i] += pcm[i];
+    } else {
+        for (int i = 0; i < 2 * frames; ++i) out[i] += (int32_t)(pcm[i] * left);
+    }
+}
+
+/* Return the number of output frames consumed from one source buffer. */
+static int al_mix_buffer(const struct al_buffer *b, struct al_source *s, int32_t *out,
+                         int frames, float left, float right)
+{
+    double position = s->position;
+    const double step = (double)b->freq * s->pitch / AL_RATE;
+    if (!b->pcm || (!left && !right)) out = NULL;
+    /* Scale gain once instead of expanding U8 samples on upload. */
+    if (b->bytes == 1) { left *= 256; right *= 256; }
+
+    int start = (int)position;
+    if (step == 1 && position == start) {
+        int n = b->frames - start;
+        if (n > frames) n = frames;
+        if (out && b->bytes == 2) {
+            const int16_t *pcm = (const int16_t *)b->pcm + start * b->channels;
+            al_mix_s16(out, pcm, n, b->channels, left, right);
+        } else if (out) {
+            for (int i = 0; i < n; ++i)
+                al_mix_frame(out + 2 * i, b, start + i, left, right);
+        }
+        s->position += n;
+        return n;
+    }
+    int n = 0;
+    while (n < frames && position < b->frames) {
+        if (out) al_mix_frame(out + 2 * n, b, (int)position, left, right);
+        position += step;
+        ++n;
+    }
+    s->position = position;
+    return n;
+}
+
+static unsigned al_next_playing(unsigned id)
+{
+    while (++id <= al_last_source)
+        if (al_sources[id].used && al_sources[id].state == AL_PLAYING) return id;
+    return 0;
+}
+
+/* A NULL accumulator advances playback without reading or mixing samples. */
+static void al_advance(int32_t *sum, int frames)
+{
+    for (unsigned id = al_next_playing(0); id; id = al_next_playing(id)) {
         struct al_source *s = &al_sources[id];
-        if (!s->used || s->state != AL_PLAYING) continue;
         float left = s->gain * al_listener_gain, right = left;
-        if (!s->relative || s->x || s->z) {                           /* a source to one side is panned */
+        if (sum && (!s->relative || s->x || s->z)) {
             float pan = s->x / (fabsf(s->x) + fabsf(s->z) + 1e-6f);
             if (pan > 0) left *= 1 - pan; else right *= 1 + pan;
         }
-        for (int f = 0; f < frames && s->state == AL_PLAYING; f++) {
-            struct al_buffer *b = s->processed < s->queued ? al_buffer_of(s->queue[s->processed]) : NULL;
-            if (!b || !b->frames || (int)s->position >= b->frames) {
-                if (b && s->processed + 1 >= s->queued && s->looping) { s->position = 0; s->processed = 0; if (!b->frames) break; continue; }
-                s->processed++; s->position = 0;
-                if (s->processed >= s->queued) { s->state = AL_STOPPED; break; }
-                continue;
+        int f = 0;
+        while (f < frames) {
+            const struct al_buffer *b = al_buffer_of(al_current_buffer(s));
+            if (b && s->position < b->frames) {
+                f += al_mix_buffer(b, s, sum ? sum + 2 * f : NULL, frames - f, left, right);
+                if (f == frames) break;
             }
-            int i = (int)s->position;
-            int l = b->pcm[i * b->channels], rr = b->pcm[i * b->channels + (b->channels - 1)];
-            sum[2 * f] += (int32_t)(l * left); sum[2 * f + 1] += (int32_t)(rr * right);
-            s->position += (double)b->freq * s->pitch / AL_RATE;
+            /* A queue transition consumes one silent frame, as before. */
+            ++f;
+            s->position = 0;
+            if (s->processed < s->queued) ++s->processed;
+            if (s->processed < s->queued) continue;
+            if (!b || !s->looping) { s->state = AL_STOPPED; break; }
+            s->processed = 0;
+            if (!b->frames) break;
         }
     }
-    for (int i = 0; i < frames * 2; i++) out[i] = (int16_t)(sum[i] > 32767 ? 32767 : sum[i] < -32768 ? -32768 : sum[i]);
-    free(sum);
 }
-static int al_active(void)
+
+/* Pack the clipped S16 output into the consumed half of the S32 accumulator.
+ * Read each group before writing it. ALSA consumes the resulting native bytes. */
+static void al_mix_pcm(int32_t *sum, int frames)
 {
-    for (unsigned id = 1; id < AL_MAX_SOURCES; id++) if (al_sources[id].used && al_sources[id].state == AL_PLAYING) return 1;
-    return 0;
+    int samples = frames * 2;
+    memset(sum, 0, (size_t)samples * sizeof *sum);
+    al_advance(sum, frames);
+    uint8_t *out = (uint8_t *)sum;
+    int i = 0;
+#ifdef __SSE2__
+    for (; i + 8 <= samples; i += 8) {
+        __m128i lo = _mm_loadu_si128((const __m128i_u *)(sum + i));
+        __m128i hi = _mm_loadu_si128((const __m128i_u *)(sum + i + 4));
+        _mm_storeu_si128((__m128i_u *)(out + 2*i), _mm_packs_epi32(lo, hi));
+    }
+#endif
+    for (; i < samples; ++i) {
+        int16_t sample = (int16_t)(sum[i] > 32767 ? 32767 : sum[i] < -32768 ? -32768 : sum[i]);
+        memcpy(out + 2*i, &sample, sizeof sample);
+    }
 }
+
+/* Shared by OpenAL S16 and AudioQueue signed PCM up to stereo S32. */
+_Alignas(int32_t) static const int16_t pcm_silence[FRAMES * 4];
+
+/* ALSA can read a single unmodified stereo span directly from the buffer.
+ * Leave queue transitions, panning, resampling and clipping to the mixer. */
+static const int16_t *al_direct_pcm(unsigned id, int frames)
+{
+    struct al_source *s = &al_sources[id];
+    if (!al_listener_gain || (!s->gain && !al_next_playing(id))) {
+        al_advance(NULL, frames);
+        return pcm_silence;
+    }
+    if (s->gain != 1 || al_listener_gain != 1 || s->pitch != 1 || s->x)
+        return NULL;
+    const struct al_buffer *b = al_buffer_of(al_current_buffer(s));
+    if (!b || b->freq != AL_RATE ||
+        s->position > b->frames - frames || s->position != (int)s->position || al_next_playing(id))
+        return NULL;
+    if (b->pcm && (b->bytes != 2 || b->channels != 2)) return NULL;
+    const int16_t *pcm = b->pcm ? (const int16_t *)b->pcm + 2 * (int)s->position : pcm_silence;
+    s->position += frames;
+    return pcm;
+}
+/* Keep the accumulator off the direct playback stack. */
+static __attribute__((noinline)) snd_pcm_sframes_t al_write_mixed(int frames)
+{
+    int32_t out[FRAMES * 2];
+    al_mix_pcm(out, frames);
+    return snd_pcm_writei(al_pcm, out, (snd_pcm_uframes_t)frames);
+}
+
 static void al_pump(void)
 {
-    if (al_pcm_state == -1 && al_active()) {                      /* no sound device: sources still play out in real time */
+    if (!al_pcm_state) return;
+    unsigned first = al_next_playing(0);
+    if (!first) return;
+    if (al_pcm_state == -1) {                      /* no sound device: sources still play out in real time */
         static double last;
         double now = now_s();
         int frames = last ? (int)((now - last) * AL_RATE) : 0;
         if (frames > 2048) frames = 2048;
         if (frames > 0 || !last) {
-            int16_t sink[2048 * 2];
-            if (frames > 0) al_mix(sink, frames);
+            if (frames > 0) al_advance(NULL, frames);
             last = now;
         }
         return;
     }
-    if (al_pcm_state != 1 || !al_active()) return;
     snd_pcm_sframes_t room = snd_pcm_avail_update(al_pcm);
     if (room < 0) { snd_pcm_recover(al_pcm, (int)room, 1); return; }
-    if (room > 1024) room = 1024;
+    if (room > FRAMES) room = FRAMES;
     if (room < 64) return;
-    int16_t out[1024 * 2];
-    al_mix(out, (int)room);
-    snd_pcm_sframes_t n = snd_pcm_writei(al_pcm, out, (snd_pcm_uframes_t)room);
+    const int16_t *samples = al_direct_pcm(first, (int)room);
+    snd_pcm_sframes_t n = samples ? snd_pcm_writei(al_pcm, samples, (snd_pcm_uframes_t)room)
+                                 : al_write_mixed((int)room);
     if (n < 0 && n != -EAGAIN) snd_pcm_recover(al_pcm, (int)n, 1);
 }
 
@@ -597,10 +860,20 @@ static void al_pump(void)
 /* Output queues own their buffers until playback returns them to the client. */
 
 /* AudioFile's packet indices count MPEG frames, not bytes or PCM samples. */
+/* The longest supported Layer III frame is 1441 bytes including padding.
+ * A block of 32 end offsets therefore fits in 16-bit deltas from its first. */
+enum { MP3_BLOCK = 32 };
+_Static_assert((MP3_BLOCK - 1) * 1441 <= UINT16_MAX, "MP3 offset range");
+struct packet_block {
+    uint32_t first;
+    uint16_t delta[MP3_BLOCK];
+};
+
 struct audio_file {
     struct audio_file *next;
     uint32_t ref, count, max_packet, frames, rate, channels;
-    uint32_t *offset;
+    uint32_t first, stride, uniform;
+    struct packet_block *offset; /* Only the variable-length suffix. */
     uint8_t *data;
     size_t size;
 };
@@ -652,21 +925,71 @@ static int file_index_mp3(struct audio_file *f)
         if (!length || length > f->size-pos) break;
         if (!f->count) {
             f->rate = rate; f->frames = frames; f->channels = (h[3]>>6)==3 ? 1 : 2;
+            f->first = (uint32_t)pos;
+            f->stride = length;
         }
-        if (f->count+1 >= cap) {
-            cap = cap ? 2*cap : 256;
-            void *grown = realloc(f->offset, cap*sizeof *f->offset);
-            if (!grown) return 0;
-            f->offset = grown;
+        if (f->count == f->uniform && length == f->stride) {
+            ++f->uniform;
+        } else {
+            size_t i = f->count - f->uniform;
+            size_t block = i / MP3_BLOCK, slot = i % MP3_BLOCK;
+            if (block == cap) {
+                cap = cap ? 2 * cap : 1;
+                void *grown = realloc(f->offset, cap * sizeof *f->offset);
+                if (!grown) return 0;
+                f->offset = grown;
+            }
+            struct packet_block *b = &f->offset[block];
+            uint32_t end = (uint32_t)(pos + length);
+            if (!slot) b->first = end;
+            b->delta[slot] = (uint16_t)(end - b->first);
         }
-        f->offset[f->count++] = (uint32_t)pos;
+        ++f->count;
         if (length > f->max_packet) f->max_packet = length;
         pos += length;
     }
-    if (!f->count) return 0;
-    f->offset[f->count] = (uint32_t)pos;
-    return 1;
+    return f->count != 0;
 }
+
+static uint32_t packet_offset(const struct audio_file *f, uint32_t index)
+{
+    if (index <= f->uniform) return f->first + index * f->stride;
+    uint32_t i = index - f->uniform - 1;
+    const struct packet_block *b = &f->offset[i / MP3_BLOCK];
+    return b->first + b->delta[i % MP3_BLOCK];
+}
+
+/* Return only complete packets. Most reads fit without a search. */
+static uint32_t packet_count(const struct audio_file *f, uint32_t start,
+                             uint32_t count, uint32_t capacity)
+{
+    if (count > f->count - start) count = f->count - start;
+    uint32_t base = packet_offset(f, start);
+    if (packet_offset(f, start + count) - base <= capacity) return count;
+    if (start + count <= f->uniform) return capacity / f->stride;
+    uint32_t lo = 0;
+    while (lo + 1 < count) {
+        uint32_t mid = lo + (count - lo) / 2;
+        if (packet_offset(f, start + mid) - base <= capacity) lo = mid;
+        else count = mid;
+    }
+    return lo;
+}
+static size_t audio_file_size(int fd, size_t limit)
+{
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        (uint64_t)st.st_size > limit) return 0;
+    return (size_t)st.st_size;
+}
+
+static uint8_t *audio_map(int fd, size_t size)
+{
+    if (!size) return NULL;
+    void *data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    return data == MAP_FAILED ? NULL : data;
+}
+
 static void file_open_url(ios_reg *r)
 {
     if (!r[0] || !r[3]) { r[0] = -50; return; }
@@ -679,12 +1002,10 @@ static void file_open_url(ios_reg *r)
         fprintf(stderr, "[audio] AudioFileOpenURL %s fd=%d\n", name ? name : "(null)", fd);
     free(name);
     if (fd < 0) { r[0] = -43; return; }
-    struct stat st;
     struct audio_file *f = calloc(1, sizeof *f);
-    if (f && !fstat(fd,&st) && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= UINT32_MAX) {
-        f->size = st.st_size;
-        f->data = mmap(NULL,f->size,PROT_READ,MAP_PRIVATE,fd,0);
-        if (f->data == MAP_FAILED) f->data = NULL;
+    if (f) {
+        f->size = audio_file_size(fd, UINT32_MAX);
+        f->data = audio_map(fd, f->size);
     }
     close(fd);
     if (!f || !f->data || !file_index_mp3(f)) {
@@ -710,7 +1031,7 @@ static void file_property(ios_reg *r, int info)
     struct audio_file *f = file_for(r[0]);
     if (!f) { r[0] = -38; return; }
     uint32_t value[10] = {0}, size = 4;
-    uint64_t bytes = f->offset[f->count] - f->offset[0];
+    uint64_t bytes = packet_offset(f, f->count) - f->first;
     uint64_t packets = f->count;
     double rate = f->rate, duration = (double)packets*f->frames/rate;
     if (getenv("LUNARIA_TRACE_IOS_AUDIO"))
@@ -723,7 +1044,7 @@ static void file_property(ios_reg *r, int info)
     case 0x70737a65: case 0x706b7562: value[0] = f->max_packet; break;
     case 0x70636e74: size = 8; memcpy(value,&packets,8); break;
     case 0x62636e74: size = 8; memcpy(value,&bytes,8); break;
-    case 0x646f6666: size = 8; value[0] = f->offset[0]; break;
+    case 0x646f6666: size = 8; value[0] = f->first; break;
     case 0x65647572: size = 8; memcpy(value,&duration,8); break;
     case 0x62726174: value[0] = (uint32_t)(bytes*8/duration); break;
     default: r[0] = 0x7074793f; return;
@@ -748,16 +1069,19 @@ static void file_packets(ios_reg *r, int bounded)
     uint32_t capacity = bounded && r[2] ? ios_rd32(r[2]) : UINT32_MAX;
     uint32_t n = 0, bytes = 0;
     if (!stack[1] && start < f->count) {
-        for (; n < count && n < f->count-start; n++) {
-            uint32_t len = f->offset[start+n+1] - f->offset[start+n];
-            if (len > capacity-bytes) break;
-            if (r[3]) {
-                uint32_t *d = gp(r[3]+16*n);
-                d[0] = bytes; d[1] = d[2] = 0; d[3] = len;
+        uint32_t base = packet_offset(f, start);
+        n = packet_count(f, start, count, capacity);
+        bytes = packet_offset(f, start + n) - base;
+        if (r[3]) {
+            uint32_t pos = 0;
+            for (uint32_t i = 0; i < n; ++i) {
+                uint32_t end = packet_offset(f, start + i + 1) - base;
+                uint32_t *d = gp(r[3]+16*i);
+                d[0] = pos; d[1] = d[2] = 0; d[3] = end - pos;
+                pos = end;
             }
-            bytes += len;
         }
-        memcpy(gp(stack[3]),f->data+f->offset[start],bytes);
+        memcpy(gp(stack[3]), f->data + base, bytes);
     }
     ios_wr32(stack[2],n);
     if (r[2]) ios_wr32(r[2],bytes);
@@ -766,10 +1090,59 @@ static void file_packets(ios_reg *r, int bounded)
 static void file_read(ios_reg *r) { file_packets(r,0); }
 static void file_read_data(ios_reg *r) { file_packets(r,1); }
 
+/* Layer III decoding on cats_mpeg_audio.h: S16 frames for the audio queue,
+ * and a gapless stream (encoder delay and padding trimmed) for the file player. */
+static int mp3_decode_s16(cats_mpeg_audio_mp3_decoder *dec, const uint8_t *packet, size_t bytes,
+                          int16_t *out, cats_mpeg_audio_mp3_info *info)
+{
+    double pcm[2 * 1152];
+    size_t written = 0;
+    if (cats_mpeg_audio_mp3_decode_frame(dec, packet, bytes, pcm, sizeof pcm / sizeof *pcm, &written, info))
+        return -1;
+    for (size_t i = 0; i < written; i++) out[i] = cats_mpeg_audio__mp3_stream_s16(pcm[i]);
+    return 0;
+}
+
+/* The decoder borrows its input until close. Map bundled tracks, but keep
+ * a snapshot of writable files that may be truncated during playback. */
+struct mp3_file {
+    uint8_t *data;
+    size_t mapped_size;
+    cats_mpeg_audio_mp3_stream *stream;
+};
+static void mp3_file_close(struct mp3_file *m)
+{
+    if (!m) return;
+    cats_mpeg_audio_mp3_stream_close(m->stream);
+    if (m->mapped_size) munmap(m->data, m->mapped_size);
+    else free(m->data);
+    free(m);
+}
+static struct mp3_file *mp3_file_open(const char *path, int bundled)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    size_t size = audio_file_size(fileno(f), (1u << 29) - 1);
+    struct mp3_file *m = size ? calloc(1, sizeof *m) : NULL;
+    if (!m) { fclose(f); return NULL; }
+    if (bundled) m->data = audio_map(fileno(f), size);
+    if (m->data) m->mapped_size = size;
+    else {
+        m->data = malloc(size);
+        if (!m->data || fread(m->data, 1, size, f) != size) goto failed;
+    }
+    m->stream = cats_mpeg_audio_mp3_stream_open(m->data, size);
+    if (m->stream) { fclose(f); return m; }
+failed:
+    fclose(f);
+    mp3_file_close(m);
+    return NULL;
+}
+
 /* One maximum-sized MPEG Layer III packet, including padding. */
 #define MP3_PACKET_MAX 1441
 struct mp3_feed {
-    drmp3dec decoder;
+    cats_mpeg_audio_mp3_decoder decoder;
     size_t pending, tag_remaining;
     uint8_t tail[MP3_PACKET_MAX];
 };
@@ -796,14 +1169,16 @@ struct output_queue {
     float volume;
     struct mp3_feed *decoder;
     snd_pcm_format_t format;
-    uint8_t *scratch;
-    size_t capacity;
     snd_pcm_t *device;
     int running, draining;
 };
 static struct output_queue *queues;
 static int queue_runner;
 static uint32_t queue_call;
+/* The sole queue runner consumes each conversion with snd_pcm_writei
+ * before moving on to the next queue. */
+static uint8_t *queue_scratch;
+static size_t queue_capacity;
 
 static struct output_queue *queue_for(uint32_t ref)
 {
@@ -844,38 +1219,86 @@ static void queue_current_time(ios_reg *r)
     if (r[3]) *(uint8_t *)gp(r[3]) = 0;
     r[0] = 0;
 }
-static const void *queue_samples(struct output_queue *q, const uint8_t *src, size_t bytes)
+/* Match lrint(sample * (double)volume), including ties and the current
+ * rounding mode. PCM buffers can start at an unaligned guest address. */
+static void scale_s16(uint8_t *dst, const uint8_t *src, size_t bytes, double volume)
+{
+    size_t i = 0;
+#ifdef __SSE2__
+    const __m128d gain = _mm_set1_pd(volume);
+    for (; i + 8 <= bytes; i += 8) {
+        __m128i samples = _mm_loadl_epi64((const __m128i_u *)(src + i));
+        __m128i words = _mm_srai_epi32(_mm_unpacklo_epi16(samples, samples), 16);
+        __m128d lo = _mm_cvtepi32_pd(words);
+        __m128d hi = _mm_cvtepi32_pd(_mm_srli_si128(words, 8));
+        __m128i a = _mm_cvtpd_epi32(_mm_mul_pd(lo, gain));
+        __m128i b = _mm_cvtpd_epi32(_mm_mul_pd(hi, gain));
+        __m128i scaled = _mm_unpacklo_epi64(a, b);
+        _mm_storel_epi64((__m128i_u *)(dst + i), _mm_packs_epi32(scaled, scaled));
+    }
+#endif
+    for (; i < bytes; i += 2) {
+        int16_t sample;
+        memcpy(&sample, src + i, 2);
+        sample = (int16_t)lrint(sample * volume);
+        memcpy(dst + i, &sample, 2);
+    }
+}
+
+/* Nonblocking writes may consume only a prefix. Bound both the scratch
+ * buffer and the amount of work repeated after a short write. */
+static const void *queue_samples(struct output_queue *q, const uint8_t *src, uint32_t *frames)
 {
     if (q->volume == 1) return src;
-    if (bytes > q->capacity) {
-        uint8_t *data = realloc(q->scratch, bytes);
+    if (*frames > FRAMES) *frames = FRAMES;
+    size_t bytes = (size_t)*frames * q->stride;
+    /* All signed integer PCM formats encode silence as zero in either
+     * byte order. Keep floating-point scaling and unsigned bias separate. */
+    bool silent = q->volume == 0 && (q->format == SND_PCM_FORMAT_S16 ||
+                  (snd_pcm_format_float(q->format) == 0 && snd_pcm_format_signed(q->format) > 0));
+    if (silent && bytes <= sizeof pcm_silence) return pcm_silence;
+    if (bytes > queue_capacity) {
+        uint8_t *data = realloc(queue_scratch, bytes);
         if (!data) return NULL;
-        q->scratch = data;
-        q->capacity = bytes;
+        queue_scratch = data;
+        queue_capacity = bytes;
+    }
+    if (silent || (q->volume == 0 && q->format == SND_PCM_FORMAT_U8))
+        return memset(queue_scratch, silent ? 0 : 128, bytes);
+    if (q->format == SND_PCM_FORMAT_S16) {
+        scale_s16(queue_scratch, src, bytes, q->volume);
+        return queue_scratch;
+    }
+    if (snd_pcm_format_float(q->format) > 0) {
+        bool swap = q->format != SND_PCM_FORMAT_FLOAT;
+        for (size_t i = 0; i < bytes; i += 4) {
+            uint32_t word;
+            float sample;
+            memcpy(&word, src + i, 4);
+            if (swap) word = __builtin_bswap32(word);
+            memcpy(&sample, &word, 4);
+            sample *= q->volume;
+            memcpy(&word, &sample, 4);
+            if (swap) word = __builtin_bswap32(word);
+            memcpy(queue_scratch + i, &word, 4);
+        }
+        return queue_scratch;
     }
     unsigned width = snd_pcm_format_physical_width(q->format) / 8;
     unsigned bits = snd_pcm_format_width(q->format);
-    int big = snd_pcm_format_big_endian(q->format) > 0;
+    bool big = snd_pcm_format_big_endian(q->format) > 0;
+    uint32_t bias = UINT32_C(1) << (bits - 1);
+    uint32_t sign = snd_pcm_format_signed(q->format) > 0 ? bias : 0;
     for (size_t off = 0; off < bytes; off += width) {
         uint32_t value = 0;
         for (unsigned i = 0; i < width; i++)
             value |= (uint32_t)src[off+i] << (8*(big ? width-i-1 : i));
-        if (snd_pcm_format_float(q->format) > 0) {
-            float f;
-            memcpy(&f, &value, 4);
-            f *= q->volume;
-            memcpy(&value, &f, 4);
-        } else {
-            uint32_t bias = UINT32_C(1) << (bits-1);
-            if (snd_pcm_format_signed(q->format) > 0) value ^= bias;
-            int64_t sample = (int64_t)(value & (bias*2u-1)) - bias;
-            value = (uint32_t)(llrint(sample * (double)q->volume) + bias);
-            if (snd_pcm_format_signed(q->format) > 0) value ^= bias;
-        }
+        int64_t sample = (int64_t)((value ^ sign) & (bias*2u-1)) - bias;
+        value = (uint32_t)(llrint(sample * (double)q->volume) + bias) ^ sign;
         for (unsigned i = 0; i < width; i++)
-            q->scratch[off+i] = (uint8_t)(value >> (8*(big ? width-i-1 : i)));
+            queue_scratch[off+i] = (uint8_t)(value >> (8*(big ? width-i-1 : i)));
     }
-    return q->scratch;
+    return queue_scratch;
 }
 static void queue_parameter(ios_reg *r)
 {
@@ -904,7 +1327,8 @@ static void queue_next(ios_reg *r)
         uint32_t frames = (bytes - b->offset) / q->stride;
         snd_pcm_sframes_t n = frames;
         if (q->device && frames) {
-            const void *samples = queue_samples(q, (q->decoder ? b->decoded : (uint8_t *)gp(b->ref + 28)) + b->offset, bytes - b->offset);
+            const uint8_t *src = q->decoder ? b->decoded : gp(b->ref + 28);
+            const void *samples = queue_samples(q, src + b->offset, &frames);
             if (!samples) continue;
             n = snd_pcm_writei(q->device, samples, frames);
             if (n == -EAGAIN) continue;
@@ -948,7 +1372,9 @@ static void queue_new(ios_reg *r)
     if ((flags & 1) && bits == 32) format = flags & 2 ? SND_PCM_FORMAT_FLOAT_BE : SND_PCM_FORMAT_FLOAT_LE;
     int compressed = asbd[2] == 0x2e6d7033;
     if (compressed) { format = SND_PCM_FORMAT_S16; stride = 2 * channels; }
-    if ((!compressed && asbd[2] != 0x6c70636d) || !(rate > 0) || !channels || !stride || stride/channels > 4 || stride % channels || (flags & 32) || format == SND_PCM_FORMAT_UNKNOWN) {
+    if ((!compressed && asbd[2] != 0x6c70636d) || !(rate > 0) || !channels || !stride || stride/channels > 4 ||
+        stride % channels || (flags & 32) || format == SND_PCM_FORMAT_UNKNOWN ||
+        snd_pcm_format_physical_width(format) != (int)(stride / channels * 8)) {
         r[0] = 0x666d743f; return;
     }
     struct output_queue *q = calloc(1, sizeof *q);
@@ -959,7 +1385,7 @@ static void queue_new(ios_reg *r)
         }
         q->decoder = calloc(1, sizeof *q->decoder);
         if (!q->decoder) { ios_free(q->ref); free(q); r[0] = -108; return; }
-        drmp3dec_init(&q->decoder->decoder);
+        cats_mpeg_audio_mp3_decoder_init(&q->decoder->decoder);
     }
     q->volume = 1; q->format = format;
     q->callback = r[1]; q->user = r[2]; q->rate = rate; q->stride = stride; q->channels = channels;
@@ -1027,9 +1453,8 @@ static uint32_t queue_decode_mp3(struct output_queue *q, struct aq_buffer *b,
                 if (!data) return -108;
                 b->decoded = data; b->capacity = capacity;
             }
-            drmp3dec_frame_info info = {0};
-            int decoded = drmp3dec_decode_frame(&feed.decoder, packet, bytes, b->decoded + used, &info);
-            used += decoded * q->stride;
+            if (!mp3_decode_s16(&feed.decoder, packet, bytes, (int16_t *)(b->decoded + used), NULL))
+                used += needed;
             pos += bytes;
         }
         feed.pending -= pos;
@@ -1090,7 +1515,7 @@ static void queue_clear(struct output_queue *q)
     q->submitted = 0;
     q->head = q->tail = NULL;
     if (q->decoder) {
-        drmp3dec_init(&q->decoder->decoder);
+        cats_mpeg_audio_mp3_decoder_init(&q->decoder->decoder);
         q->decoder->pending = q->decoder->tag_remaining = 0;
     }
     if (q->device) { snd_pcm_drop(q->device); snd_pcm_prepare(q->device); }
@@ -1131,14 +1556,17 @@ static void queue_dispose(ios_reg *r)
         struct aq_buffer *b = q->buffers;
         q->buffers = b->owned; ios_free(b->ref); free(b->decoded); free(b);
     }
-    ios_free(q->ref); free(q->scratch); free(q); r[0] = 0;
+    if (!queues) {
+        free(queue_scratch);
+        queue_scratch = NULL;
+        queue_capacity = 0;
+    }
+    ios_free(q->ref); free(q); r[0] = 0;
 }
 struct player {
     struct player *next;
     uint32_t object, delegate, url;
-    drmp3 decoder;
-    uint64_t duration_frames;
-    int duration_known;
+    struct mp3_file *decoder;
     snd_pcm_t *pcm;
     long rate;
     int channels, playing, loops, remaining, prepared;
@@ -1159,11 +1587,18 @@ static void player_init(ios_reg *r)
     uint32_t path = ios_objc_send(r[2], "path", 0, 0, 0);
     char host[2048], *name = path ? ns_utf8(path) : NULL;
     struct player *p = calloc(1, sizeof *p);
-    if (!p || !name || !drmp3_init_file(&p->decoder, ios_host_path(name, host, sizeof host), NULL)) {
+    char absolute[1024];
+    if (p && name && !ios_host_absolute(name, absolute)) {
+        const char *bundle = ios_host_bundle_virtual();
+        size_t n = strlen(bundle);
+        int bundled = !strncmp(absolute, bundle, n) && absolute[n] == '/';
+        p->decoder = mp3_file_open(ios_host_path(absolute, host, sizeof host), bundled);
+    }
+    if (!p || !name || !p->decoder) {
         free(p); free(name); r[0] = 0; return;
     }
-    p->rate = p->decoder.sampleRate;
-    p->channels = p->decoder.channels;
+    p->rate = p->decoder->stream->rate;
+    p->channels = p->decoder->stream->channels;
     free(name);
     p->object = r[0]; p->url = ios_objc_retain(r[2]); p->volume = 1;
     p->next = players; players = p;
@@ -1207,7 +1642,7 @@ static void player_dealloc(ios_reg *r)
         struct player *p = *link;
         *link = p->next;
         if (p->pcm) snd_pcm_close(p->pcm);
-        drmp3_uninit(&p->decoder); ios_objc_release(NULL,p->url); free(p);
+        mp3_file_close(p->decoder); ios_objc_release(NULL,p->url); free(p);
     }
     ios_free(r[0]-8);
 }
@@ -1218,14 +1653,10 @@ static void player_time(ios_reg *r)
     if (p) {
         uint64_t frame;
         if (r[1] == ios_objc_sel("duration")) {
-            if (!p->duration_known) {
-                p->duration_frames = drmp3_get_pcm_frame_count(&p->decoder);
-                p->duration_known = 1;
-            }
-            frame = p->duration_frames;
+            frame = p->decoder->stream->total_frames;
         } else {
-            uint64_t skipped = p->decoder.delayInPCMFrames + (p->count - p->offset) / p->channels;
-            frame = p->decoder.currentPCMFrame > skipped ? p->decoder.currentPCMFrame - skipped : 0;
+            uint64_t queued = (p->count - p->offset) / p->channels;
+            frame = p->decoder->stream->position > queued ? p->decoder->stream->position - queued : 0;
         }
         t = (double)frame / p->rate;
     }
@@ -1237,9 +1668,9 @@ static void player_seek(ios_reg *r)
     double t;
     memcpy(&t,r+2,8);
     double target = p ? fmax(0, t) * p->rate : 0;
-    if (p && isfinite(t) && target < 0x1p64 && drmp3_seek_to_pcm_frame(&p->decoder, 0)) {
-        /* Read past encoder delay in the same way as normal playback. */
-        drmp3_read_pcm_frames_s16(&p->decoder, (uint64_t)target, NULL);
+    if (p && isfinite(t) && target < 0x1p64) {
+        /* Decode up to the target; the delay is dropped as in playback. */
+        cats_mpeg_audio_mp3_stream_seek(p->decoder->stream, (uint64_t)target);
         p->count = p->offset = 0; p->deadline = now_s();
         if (p->pcm) { snd_pcm_drop(p->pcm); snd_pcm_prepare(p->pcm); }
     }
@@ -1265,14 +1696,13 @@ void ios_audio_pump(void)
     for (struct player *p = players; p; p = p->next) {
         if (!p->playing || (!p->pcm && now < p->deadline)) continue;
         if (p->offset == p->count) {
-            size_t frames = drmp3_read_pcm_frames_s16(&p->decoder,
+            size_t frames = cats_mpeg_audio_mp3_stream_read_s16(p->decoder->stream,
                 sizeof p->samples / sizeof *p->samples / p->channels, p->samples);
             p->count = frames * p->channels; p->offset = 0;
             if (!frames) {
-                int finished = p->decoder.atEnd ||
-                    p->decoder.currentPCMFrame >= p->decoder.totalPCMFrameCount - p->decoder.paddingInPCMFrames;
-                int rewound = drmp3_seek_to_pcm_frame(&p->decoder, 0);
-                if (finished && rewound && p->remaining) {
+                int finished = p->decoder->stream->at_end;
+                cats_mpeg_audio_mp3_stream_rewind(p->decoder->stream);
+                if (finished && p->remaining) {
                     if (p->remaining > 0) p->remaining--;
                     continue;
                 }

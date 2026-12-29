@@ -80,7 +80,7 @@ static inline uint32_t luna_prng31_next(struct luna_prng31 *s)
 
 /* ---- OpenSL PCM queues --------------------------------------------------
  * Borrowed buffers remain queued until the host accepts their mixed frames.
- * Render a queue copy first, then advance the original by accepted frames.
+ * Preview with a local cursor, then advance by the accepted frame count.
  * NULL mix advances without copying; OpenSL results are 0, 2 and 7. */
 
 #define LUNA_PCM_BUFFERS 64
@@ -112,55 +112,72 @@ static inline int luna_pcm_enqueue(struct luna_pcm_queue *q, const void *data, u
   return 0;
 }
 
-static inline void luna_pcm_advance_source(struct luna_pcm_queue *q, unsigned output_rate)
+/* Preview and playback share the same resampling cursor. Only playback
+ * commits positions, including frames skipped across buffer boundaries. */
+static inline unsigned luna_pcm_render(struct luna_pcm_queue *q, int32_t *mix, unsigned frames,
+                                       unsigned output_rate, unsigned output_channels,
+                                       float volume, int commit)
 {
-  while (q->phase >= output_rate && q->count) {
-    struct luna_pcm_buffer *b = &q->buffers[q->head];
-    q->phase -= output_rate;
-    if (++b->position == b->frames) {
-      q->head = (q->head + 1) % LUNA_PCM_BUFFERS;
-      --q->count;
-      ++q->retired;
+  if (!output_rate || !output_channels || !q->rate || !q->channels) return 0;
+  unsigned produced = 0, phase = q->phase, head = q->head, count = q->count;
+  while (count) {
+    struct luna_pcm_buffer *b = &q->buffers[head];
+    unsigned pos = b->position;
+    while (pos < b->frames) {
+      if (phase >= output_rate) {
+        phase -= output_rate;
+        ++pos;
+        continue;
+      }
+      if (produced == frames) break;
+      if (!mix && q->rate == output_rate && !phase) {
+        unsigned n = b->frames - pos;
+        if (n > frames - produced) n = frames - produced;
+        produced += n;
+        pos += n;
+        continue;
+      }
+      if (mix) {
+        const uint8_t *src = b->data + (size_t)pos * q->channels * sizeof(int16_t);
+        for (unsigned c = 0; c < output_channels; ++c) {
+          int32_t sample = 0;
+          if (output_channels == 1 && q->channels > 1) {
+            for (unsigned j = 0; j < q->channels; ++j) {
+              int16_t v;
+              memcpy(&v, src + j * sizeof v, sizeof v);
+              sample += v;
+            }
+            sample /= (int32_t)q->channels;
+          } else {
+            int16_t v;
+            unsigned channel = c < q->channels ? c : c % q->channels;
+            memcpy(&v, src + channel * sizeof v, sizeof v);
+            sample = v;
+          }
+          mix[produced * output_channels + c] += (int32_t)(sample * volume);
+        }
+      }
+      ++produced;
+      phase += q->rate;
     }
+    if (commit) b->position = pos;
+    if (pos < b->frames) break;
+    head = (head + 1) % LUNA_PCM_BUFFERS;
+    --count;
   }
+  if (commit) {
+    q->retired += q->count - count;
+    q->count = count;
+    q->head = head;
+    q->phase = phase;
+  }
+  return produced;
 }
 
 static inline unsigned luna_pcm_mix(struct luna_pcm_queue *q, int32_t *mix, unsigned frames,
                                     unsigned output_rate, unsigned output_channels)
 {
-  if (!output_rate || !output_channels || !q->rate || !q->channels) return 0;
-  unsigned produced = 0;
-  /* Keep fractional phase across enqueue boundaries, including source
-   * frames skipped by the last accepted output frame of a downsample. */
-  luna_pcm_advance_source(q, output_rate);
-  while (produced < frames && q->count) {
-    struct luna_pcm_buffer *b = &q->buffers[q->head];
-    if (mix) {
-      const uint8_t *src = b->data + b->position * q->channels * sizeof(int16_t);
-      for (unsigned c = 0; c < output_channels; ++c) {
-        int32_t sample;
-        if (output_channels == 1 && q->channels > 1) {
-          sample = 0;
-          for (unsigned j = 0; j < q->channels; ++j) {
-            int16_t v;
-            memcpy(&v, src + j * sizeof v, sizeof v);
-            sample += v;
-          }
-          sample /= (int32_t)q->channels;
-        } else {
-          int16_t v;
-          unsigned channel = q->channels == 1 ? 0 : c % q->channels;
-          memcpy(&v, src + channel * sizeof v, sizeof v);
-          sample = v;
-        }
-        mix[produced * output_channels + c] += sample;
-      }
-    }
-    ++produced;
-    q->phase += q->rate;
-    luna_pcm_advance_source(q, output_rate);
-  }
-  return produced;
+  return luna_pcm_render(q, mix, frames, output_rate, output_channels, 1.0f, 1);
 }
 
 /* ---- guest RAM profile -------------------------------------------------- *
@@ -289,18 +306,6 @@ int arm_elf_is_arm32(const char *path);
  */
 int arm_exec_jni_onload(const char *path, struct jvm *jvm);
 
-/*
- * Call an ARM native method previously registered via RegisterNatives.
- * `fn_va` is the ARM virtual address of the function.
- * `args`  is the jvalue array (A-variant of the JNI call).
- * `ret`   receives the return value as a jvalue.
- *
- * The caller is responsible for marshalling the correct argument types.
- * Returns 0 on success, -1 if no ARM execution context is active.
- */
-int arm_exec_call_native(uint32_t fn_va, JNIEnv *env, jobject obj,
-                         const jvalue *args, int nargs, jvalue *ret);
-
 /* Look up the ARM virtual address of a native method registered via RegisterNatives.
  * Returns 0 if no ARM context is active or the method is not found. */
 uint32_t arm_exec_lookup_native(const char *klass, const char *method);
@@ -323,11 +328,6 @@ int arm_exec_call(uint32_t fn_va, uint32_t r0, uint32_t r1,
  * nativeResize(IIII) など、レジスタ 4 本に収まらないシグネチャ用。 */
 int arm_exec_call6(uint32_t fn_va, uint32_t r0, uint32_t r1,
                    uint32_t r2, uint32_t r3, uint32_t stk0, uint32_t stk1);
-
-/* 任意個数の 32bit 引数で ARM 関数を呼ぶ (AAPCS: r0-r3 + スタック)。
- * nativeSetGlobalActivity(ZZLjava/lang/String;Ljava/lang/String;ZLjava/lang/String;)
- * のように引数が 8 個ある JNI ネイティブ用。 */
-int arm_exec_calln(uint32_t fn_va, const uint32_t *args, int nargs);
 
 /* arm_exec_lookup_native と同じだが、オーバーロード時の long-form
  * (Java_Cls_method__SIG) 解決のために JNI シグネチャを渡せる。 */
@@ -372,7 +372,6 @@ uint32_t arm_exec_egl_create_pbuffer_config(uint32_t config, const int32_t *attr
 int      arm_exec_egl_choose_config(const int32_t *attribs, uint32_t *out,
                                     int max, int32_t *num);
 uint32_t arm_exec_egl_create_context(uint32_t share, const int32_t *attribs);
-uint32_t arm_exec_egl_create_pbuffer_surface(void);
 uint32_t arm_exec_egl_create_context_config(uint32_t config, uint32_t share, const int32_t *attribs);
 uint32_t arm_exec_egl_create_window_surface(uint32_t config, const int32_t *attribs);
 int      arm_exec_egl_make_current(uint32_t draw, uint32_t read, uint32_t ctx);
@@ -429,6 +428,9 @@ void     arm_exec_upload_texture_rgba(int tex, const uint8_t *rgba, int w, int h
  * APKs, OBB and the staged files tree. */
 void arm_exec_audio_service(void);
 unsigned char *arm_exec_asset_read(const char *name, size_t *len);
+/* Read a classpath resource from the package root.  Unlike the asset helper
+ * this does not prepend assets/ or search OBB/files trees. */
+unsigned char *arm_exec_class_resource_read(const char *name, size_t *len);
 /* Caller owns the descriptor. Compressed package members have no FD span. */
 int arm_exec_asset_open_fd(const char *name,int64_t *start,int64_t *length);
 /* Decode a whole Ogg Vorbis stream to interleaved 16-bit PCM.  On success
@@ -439,10 +441,18 @@ int arm_exec_vorbis_decode(const unsigned char *data, size_t len, int *channels,
 /* Immediate asset children (files and directories), sorted and deduplicated.
  * Both the array and its names are allocated with malloc; caller frees them. */
 char **arm_exec_asset_list(const char *name, size_t *count);
+/* The guest's mapped and resident memory in 4 KiB pages. */
+void arm_exec_guest_vm_pages(unsigned long long *size, unsigned long long *resident);
 /* Read a named member from a guest-visible zip/jar/apk.  Unlike the asset
  * helper this honours the archive argument and does not add assets/ prefixes. */
 unsigned char *arm_exec_zip_read(const char *archive, const char *name,
                                  size_t *len);
+
+/* The same member as a view. installed: the archive never changes, so a stored
+ * member is mapped instead of copied. Release it with luna_view_release(). */
+struct luna_view;
+bool arm_exec_zip_view(const char *archive, const char *name, bool installed,
+                       struct luna_view *view);
 
 /* Central-directory metadata, without inflating the member. Returns 1 if found. */
 struct arm_zip_metadata {
@@ -461,14 +471,12 @@ char **arm_exec_zip_entries(const char *archive, struct arm_zip_metadata **meta,
 /* The member names of a zip/jar/apk, malloc'd array of malloc'd strings. */
 char **arm_exec_zip_list(const char *archive, size_t *count);
 
-/* Dump current framebuffer to PPM.  path may be NULL → /tmp/lunaria_NNNN.ppm.
- * Returns 1 on success.  Also: F12 in the window, or `touch /tmp/lunaria-shot`. */
-int arm_exec_screenshot(const char *path);
-
 /* Framebuffer / window size (LUNARIA_WIDTH / LUNARIA_HEIGHT, default 1024x768,
  * or the device panel scaled by LUNARIA_SCALE if that or LUNARIA_DEVICE_SCREEN_*
  * is set — see lunaria_screen() in src/jvm/jni_stubs.c). */
 int arm_exec_fb_width(void);
+/* The space arm_exec_touch_push() works in: the view the application asked for. */
+void arm_exec_view_size(int *w, int *h);
 /* NativeWindow buffer geometry can differ from the display's dimensions. */
 bool arm_exec_native_window_size(uint64_t window, int *width, int *height);
 void arm_exec_native_window_ref(uint64_t window, int delta);
@@ -523,6 +531,8 @@ void arm_exec_alooper_mark_current_prepared(void);
 /* Nonblocking native FD delivery for Java Looper turns; call without GIL. */
 int arm_exec_alooper_dispatch_main(void);
 int arm_exec_alooper_dispatch_current(void);
+/* A VM wait inside JNI occupies the worker until its Java frame returns. */
+void arm_exec_worker_wait(int entering);
 void arm_exec_alooper_watch_current(uintptr_t channel);
 void arm_exec_alooper_unwatch_current(void);
 
@@ -566,6 +576,7 @@ int arm_exec_java_child(int tid, int terminate);
 int arm_exec_local_connect(const char *path);
 #endif
 int arm_exec_guest_tid(void);
+int arm_exec_thread_priority(int set, int tid, int nice);
 int arm_exec_guest_is_64bit(void);
 int arm_exec_guest_uid(void);
 /* Bounded C11 reader for ResTable_map_entry. No allocation or aligned reads. */
@@ -586,6 +597,7 @@ struct arsc_entry_view {
   const uint8_t *entry;
   size_t available;
   int score;
+  uint16_t density;
 };
 /* One RES_TABLE_TYPE chunk: pick the entry for `id` (when this chunk holds its
  * type) and keep it if its configuration scores at least as well as the best
@@ -630,6 +642,7 @@ static inline int arsc_type_chunk(const uint8_t *b, size_t j, uint32_t ts, uint1
       out->entry=e;
       out->available=available;
       out->score=score;
+      out->density=th>=36 ? arsc_u16(b+j+20+14) : 0;
     }
   }
   return 0;
@@ -794,6 +807,10 @@ int arm_exec_apk_resource_name(uint32_t id, char *type, size_t type_cap,
 /* Value lookup returns the Res_value type, 'L' for a borrowed UTF-8 string,
  * or 0 if absent.  Preserve the type: dimensions are not integer literals. */
 int arm_exec_apk_resource_value(uint32_t id, int32_t *iv, const char **sv);
+/* Density bucket (dpi) of the resource entry selected for `id`, or 0 when the
+ * entry is unqualified/anydpi/absent.  BitmapFactory scales by this, which
+ * cannot be recovered from obfuscated APK paths ("res/-2.webp"). */
+int arm_exec_apk_resource_density(uint32_t id);
 /* Compiled string style, inclusive UTF-16 bounds. tag is borrowed; 1 span,
  * 0 end/unstyled, -1 malformed. No text or APK modification. */
 int arm_exec_apk_resource_span(uint32_t id, size_t index, const char **tag,
@@ -835,11 +852,6 @@ int       arm_exec_java_key_next(int *action, int *keycode, int *meta, int *repe
  * keys and the sticks as joystick motion, for dvm_ui_dispatch_pad().  A
  * NativeActivity reads them from its AInputQueue instead.  0 when empty. */
 int       arm_exec_pad_next(luna_pad_event *out);
-int       arm_exec_touch_action(void);
-float     arm_exec_touch_x(void);
-float     arm_exec_touch_y(void);
-long long arm_exec_touch_time(void);
-long long arm_exec_touch_down_time(void);
 void      arm_exec_touch_push(int action, float x, float y);
 /* Host pointer buttons: 0=left, 1=middle, 2=right; surface coordinates. */
 void      arm_exec_pointer_button(int button, int down, float x, float y);
@@ -867,6 +879,11 @@ void arm_exec_request_quit(void);
 void arm_exec_request_screenshot(const char *path);
 void arm_exec_toggle_fullscreen(void);
 int  arm_exec_is_fullscreen(void);
+/* The orientation the app asks for while in full screen; `any` when it takes
+ * whatever the screen has, `landscape` then being the one its window returns to. */
+void arm_exec_fullscreen_orientation(bool landscape, bool any);
+/* Full screen with a display smaller than the screen: true, and its size. */
+bool arm_exec_display_inset(int win_w, int win_h, int *w, int *h);
 unsigned arm_exec_engine_count(void); /* engines in use; resolves "automatic" */
 /* An Android key press (down then up), as a hardware key would send it. */
 void arm_exec_android_key(int keycode);
@@ -893,9 +910,6 @@ void arm_exec_run_pending_threads(void);
 uint64_t arm_exec_sched_ticks(void);
 /* Pre-create Mono generic JIT trampolines before initJni maps mscorlib. */
 void arm_exec_ensure_mono_trampolines(void);
-
-/* Alias: trampolines only (no host mono_jit_init_version). */
-void arm_exec_ensure_mono_jit_init(void);
 
 /* Register libunity machine.config + mono etc paths before mjiv. */
 void arm_exec_prepare_mono_config(void);
@@ -992,11 +1006,6 @@ uint32_t arm_exec_native_activity_create(uint32_t clazz_handle);
 /* Ensure a fake ANativeWindow exists; return its guest VA (for onNativeWindowCreated). */
 uint32_t arm_exec_native_window_va(void);
 
-/* True if ANDROID_APK_FILE — the package path handed to the guest — contains
- * this zip entry.  Answers "is the expansion file inside the APK?" without
- * guessing from which env vars happen to be set. */
-int arm_exec_apk_has_entry(const char *name);
-
 /* The host path of that entry when the package was unpacked to a directory,
  * else NULL.  The widget layer resolves a drawable resource to an entry name
  * and needs a file the overlay's image loader can open.  Static buffer, valid
@@ -1015,6 +1024,8 @@ int arm64_elf_is_arm64(const char *path);
 /* Initialize the ARM64 execution context (JNI tables, stack, heap).
  * Must be called before arm64_exec_load_library or arm64_exec_jni_onload. */
 int arm64_exec_context_init(struct jvm *jvm);
+int arm64_exec_zygote_init(struct jvm *jvm);     /* package-independent part only; see arm64_exec_zygote_specialize */
+int arm64_exec_zygote_specialize(void);          /* in the forked child, after its env names the package */
 
 /* Load an additional ARM64 ELF shared library into the current A64 context.
  * `base_addr` == 0 → auto-place after previously loaded libraries. */
@@ -1029,7 +1040,6 @@ int arm64_exec_map_interpreter(void);
  * library, from LUNARIA_SYSLIB_DIR.  Implemented by the loader (loader.c);
  * arm64_exec_load_library runs it for every load — the main library,
  * System.loadLibrary, System.load and dlopen alike. */
-void arm64_loader_load_needed(const char *path);
 bool arm_loader_load_needed(const char *path, bool elf64);
 /* Dynamic-linker load: constructors, without Java's JNI_OnLoad notification. */
 int arm_exec_link_library(const char *path);
@@ -1050,22 +1060,6 @@ int arm_exec_system_load(const char *path);
 /* Load an ARM64 ELF and call JNI_OnLoad. Returns JNI version or -1. */
 int arm64_exec_jni_onload(const char *path, struct jvm *jvm);
 
-/* Call an ARM64 function with up to 4 register arguments (x0-x3). */
-int64_t arm64_exec_call(uint64_t fn_va, uint64_t x0, uint64_t x1,
-                        uint64_t x2, uint64_t x3);
-
-/* A64: nativeResize etc. — first 8 args in x0–x7 (no stack needed for 6). */
-int64_t arm64_exec_call6(uint64_t fn_va, uint64_t x0, uint64_t x1,
-                         uint64_t x2, uint64_t x3, uint64_t x4, uint64_t x5);
-
-/* AArch64 call with up to eight integer arguments (x0..x7).  UE4's
- * GameActivity natives take more than the six arm64_exec_call6 carries. */
-int64_t arm64_exec_call8(uint64_t fn_va, const uint64_t *x, int n);
-
-/* Like arm64_exec_call but with no tick limit. */
-int64_t arm64_exec_call_unlimited(uint64_t fn_va, uint64_t x0, uint64_t x1,
-                                  uint64_t x2, uint64_t x3);
-
 /* Look up an exported symbol VA by name. Returns 0 if not found. */
 uint64_t arm64_exec_lookup_export(const char *sym);
 
@@ -1075,15 +1069,9 @@ uint64_t arm64_exec_lookup_native(const char *klass, const char *method);
  * (UE) or only its idle worker pool does (Unity).  See a64_thread_slice(). */
 void arm64_exec_threads_run_engine(int on);
 
-/* Like arm64_exec_lookup_native but also fills sig_out. */
-uint64_t arm64_exec_lookup_native_sig(const char *klass, const char *method,
-                                      char *sig_out, int sig_max);
 /* Resolve the exact descriptor, including JNI's long overload name. */
 uint64_t arm64_exec_lookup_native_isig(const char *klass, const char *method,
                                       const char *sig);
-
-/* Return the A64 JNIEnv* guest VA (ENV_SLOT64_BASE). */
-uint64_t arm64_exec_env_va(void);
 
 /* Build and return an ANativeActivity guest struct for UE NativeActivity. */
 uint64_t arm64_exec_native_activity_create(uint64_t clazz_handle);
@@ -1092,46 +1080,18 @@ uint64_t arm64_exec_native_activity_create(uint64_t clazz_handle);
 uint64_t arm64_exec_native_window_va(void);
 
 /* Read / write guest memory (64-bit addresses). */
-uint32_t arm64_exec_read32(uint64_t va);
 uint64_t arm64_exec_read64(uint64_t va);
-void     arm64_exec_write32(uint64_t va, uint32_t val);
-void     arm64_exec_write64(uint64_t va, uint64_t val);
-
-/* True when read_fd/write_fd are the two ends of a pipe created for the
- * guest.  Pipe endpoints do not share an inode on every host (Darwin is one),
- * so NativeActivity lifecycle delivery must not infer this with fstat(). */
-int arm_exec_guest_pipe_pair(int read_fd, int write_fd);
-
-/* Allocate `size` bytes in the A64 guest heap. Returns guest VA or 0. */
-uint64_t arm64_exec_malloc(uint64_t size);
-
-/* Copy a host C string into A64 guest memory. Returns VA or 0. */
-uint64_t arm64_exec_strdup(const char *s);
 
 /* Initialize host EGL+GLES2 context (shared with A32 path). */
 int arm64_exec_host_egl_init(void);
 
-/* Poll GLFW events. */
-void arm64_exec_glfw_poll(void);
-
 /* Present host EGL surface. */
 void arm64_exec_egl_swap(void);
 
-/* Dump framebuffer to PPM. */
-int arm64_exec_screenshot(const char *path);
-
 /* Window dimensions. */
-int arm64_exec_fb_width(void);
-int arm64_exec_fb_height(void);
-
-/* Touch input. */
-void arm64_exec_touch_push(int action, float x, float y);
 
 /* Run queued guest threads (cooperative scheduler). */
 void arm64_exec_run_pending_threads(void);
-
-/* GLFW window close requested? */
-int arm64_exec_glfw_should_close(void);
 
 /* Dump recent SVC ring for diagnostics. */
 void arm64_exec_svc_ring_dump(void);

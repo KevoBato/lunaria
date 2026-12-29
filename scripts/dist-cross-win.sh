@@ -23,14 +23,16 @@ if ! { command -v "${cross}gcc" >/dev/null && command -v "${cross}objdump" >/dev
         ucrt_ok && break
     done
 fi
-for tool in "${cross}gcc" "${cross}g++" "${cross}objdump" cmake ninja python3 zip curl bunzip2; do
+# Host ar may not understand x86_64 COFF (e.g. on ARM Linux), leaving
+# libluna_tls.a without a usable symbol index for lld.
+for tool in "${cross}gcc" "${cross}g++" "${cross}ar" "${cross}objdump" cmake ninja zip curl bunzip2; do
     command -v "$tool" >/dev/null || fail "missing $tool"
 done
 deps=${WIN_DEPS:-/tmp/lunaria-windows-deps}
 if [ -z "${WIN_DEPS:-}" ] && { [ ! -f "$deps/.ready" ] || [ ! -f "$deps/include/elf.h" ]; }; then
     command -v curl >/dev/null || fail 'missing curl'
     command -v tar >/dev/null || fail 'missing tar (with zstd support)'
-    python3 scripts/fetch-windows-deps.py "$deps"
+    sh scripts/fetch-windows-deps.sh "$deps"
 fi
 deps=$(cd "$deps" && pwd)
 angle=${WIN_ANGLE:-$deps}
@@ -68,13 +70,13 @@ fi
 rm -rf "$crt_probe"
 export OBJDUMP="${cross}objdump"
 # Make variables are not always in the recipe environment; export so
-# bundle-windows.py can locate the same cross toolchain that linked the exe.
+# bundle-windows.sh can locate the same cross toolchain that linked the exe.
 export CC="${cross}gcc"
 export CXX="${cross}g++"
 # llvm-mingw ships libc++.dll / libunwind.dll under $prefix/x86_64-w64-mingw32/bin
 # (and sometimes copies them into $prefix/bin). GCC MinGW puts libstdc++-6.dll
 # next to the cross compiler or in the sys-root. Without these on
-# WINDOWS_DLL_DIRS, bundle-windows.py fails with "missing libc++.dll".
+# WINDOWS_DLL_DIRS, bundle-windows.sh fails with "missing libc++.dll".
 toolchain_dll_dirs=
 cross_cxx=$(command -v "${cross}g++" || true)
 if [ -n "$cross_cxx" ]; then
@@ -117,7 +119,7 @@ fi
 cxx_flags="${crt_flags:+$crt_flags }-DFMT_CONSTEVAL="
 exec "${1:-make}" dist \
     LUNA_OS_NAME=MINGW64 DIST_OS=windows DIST_ARCH=x86_64 \
-    CC="${cross}gcc" CXX="${cross}g++" \
+    CC="${cross}gcc" CXX="${cross}g++" AR="${cross}ar" \
     WINDOWS_CRT_FLAGS="$crt_flags" \
     BUILD_DIR="$work" LUNARIA_BIN="$work/lunaria.exe" \
     OPENH264_SO="$work/runtime/openh264.dll" SYSLIB_DIR="$SYSLIB_DIR" \
@@ -125,6 +127,6 @@ exec "${1:-make}" dist \
     HOST_CPPFLAGS="-I$angle/include -I$deps/include -I$boost" \
     HOST_WINDOW_LIBS="$glfw" \
     HOST_GL_LIBS="-L$angle/lib -lEGL -lGLESv2" \
-    HOST_CRYPTO_LIBS="-L$angle/lib -L$deps/lib -lssl -lcrypto" \
+    HOST_CRYPTO_LIBS="\$(LUNA_TLS_LIB)" \
     HOST_Z_LIBS="-L$angle/lib -L$deps/lib -lz" \
     DYNARMIC_CMAKE_FLAGS="-G Ninja -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=AMD64 -DCMAKE_C_COMPILER=${cross}gcc -DCMAKE_CXX_COMPILER=${cross}g++ -DCMAKE_C_FLAGS=\"$crt_flags\" -DCMAKE_CXX_FLAGS=\"$cxx_flags\" -DBoost_INCLUDE_DIR=$boost -DBoost_NO_BOOST_CMAKE=ON -DDYNARMIC_USE_LLVM=OFF"

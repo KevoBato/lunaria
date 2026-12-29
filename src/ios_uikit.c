@@ -13,13 +13,12 @@
  *
  * View state lives in the guest object itself, after the isa, so an app
  * subclass (whose ivars the runtime slides past the host class's size) and
- * the host agree on one object:
- *   +4 frame {x,y,w,h}  +20 superview  +24 layer  +28 scale  +32 subviews
- *   +36 hidden/flags    +40 tag
+ * the host agree on one object.
  */
 
 #define _GNU_SOURCE
 #include <stdint.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,8 +29,6 @@
 
 #include "ios_host.h"
 #include "ios_objc.h"
-#include "ios_foundation.h"
-#include <plist/plist.h>
 #include <glib.h>
 void ios_audio_init(void);
 void ios_audio_pump(void);
@@ -107,16 +104,43 @@ static ios_va singleton(ios_va *slot, const char *cls)
  * other guest thread run. */
 struct pending { ios_va fn, a0, a1, a2, a3, ticket; };
 static struct pending *calls;
-static ios_va call_head, call_tail, call_cap, call_desc;
+static size_t call_head, call_tail, call_cap;
+static ios_va call_desc;
+static int quit_requested;
 
-static void defer_call(ios_va fn, ios_va a0, ios_va a1, ios_va a2, ios_va a3)
+/* Logical positions also mark application activation. Only the storage
+ * wraps, so enqueuing callbacks cannot move the activation boundary. */
+static int grow_calls(void)
 {
-    if (call_tail == call_cap) {
-        if (call_head) { memmove(calls, calls + call_head, (call_tail - call_head) * sizeof *calls); call_tail -= call_head; call_head = 0; }
-        if (call_tail == call_cap) { call_cap = call_cap ? call_cap * 2 : 64; calls = realloc(calls, call_cap * sizeof *calls); }
-    }
-    calls[call_tail++] = (struct pending){ fn, a0, a1, a2, a3, 0 };
+    size_t cap = call_cap ? call_cap * 2 : 8;
+    if (cap > SIZE_MAX / sizeof *calls) return 0;
+    struct pending *next = malloc(cap * sizeof *next);
+    if (!next) return 0;
+    for (size_t i = call_head; i != call_tail; ++i)
+        next[i & (cap - 1)] = calls[i & (call_cap - 1)];
+    free(calls);
+    calls = next;
+    call_cap = cap;
+    return 1;
 }
+
+static inline struct pending *defer_call(ios_va fn, ios_va a0, ios_va a1, ios_va a2, ios_va a3)
+{
+    if (call_tail - call_head == call_cap && !grow_calls()) {
+        quit_requested = 1;
+        return NULL;
+    }
+    struct pending *call = &calls[call_tail++ & (call_cap - 1)];
+    *call = (struct pending){fn, a0, a1, a2, a3, 0};
+    return call;
+}
+
+static struct pending *take_call(void)
+{
+    if (call_head == call_tail) return NULL;
+    return &calls[call_head++ & (call_cap - 1)];
+}
+
 /* Send a message: a guest method is queued for the main thread, a host method runs now. */
 static void defer_send_sel(ios_va obj, ios_va sel, ios_va a, ios_va b)
 {
@@ -200,9 +224,12 @@ static void perform_on_main(ios_reg *r)
         ios_host_jump(msg_send);
         return;
     }
-    defer_call(msg_send, ios_objc_retain(r[0]), r[2], ios_objc_retain(r[3]), 0);
+    struct pending *call = defer_call(msg_send, r[0], r[2], r[3], 0);
+    if (!call) return;
+    call->a0 = ios_objc_retain(r[0]);
+    call->a2 = ios_objc_retain(r[3]);
     if (!++next_ticket) ++next_ticket;
-    calls[call_tail - 1].ticket = next_ticket;
+    call->ticket = next_ticket;
     if (wait) {
         if (!wait_stub) wait_stub = ios_host_make_stub(wait_for_selector);
         r[0] = next_ticket;
@@ -213,8 +240,8 @@ static void perform_on_main(ios_reg *r)
 /* ---- UIApplication --------------------------------------------------------------- */
 
 static ios_va the_app, the_delegate, the_window;
-static int quit_requested;
-static int application_state = 1, activation_index;
+static int application_state = 1;
+static size_t activation_index;
 static void app_state(ios_reg *r) { r[0] = application_state; }
 static int supports_shake_to_edit = 1;
 static void app_set_shake_to_edit(ios_reg *r) { supports_shake_to_edit = (int8_t)r[2] != 0; }
@@ -349,8 +376,9 @@ static void str_compare_options(ios_reg *r)           /* compare:options: numeri
 struct view_state {
     double x, y, w, h, scale;
     ios_va superview, layer, subviews;
-    uint32_t flags, mask;
-    int autoresizes;
+    uint8_t flags, autoresizes;
+    uint32_t mask;
+    ios_va next_layout;
 };
 #define VS(v) ((struct view_state *)gp((v) + STATE_AT))
 #define VIEW_SIZE (STATE_AT + sizeof(struct view_state))
@@ -408,7 +436,20 @@ static void resize_axis(double old, double size, ios_va mask, double *pos, doubl
     if (mask & 1) *pos += delta * (total ? lengths[0] / total : 1.0 / count);
     if (mask & 2) *extent += delta * (total ? lengths[1] / total : 1.0 / count);
 }
-static void queue_layout(ios_va view);
+/* Circular FIFO: a queued view always has a successor, even when alone. */
+static ios_va layout_tail;
+static void queue_layout(ios_va view)
+{
+    if (!view) return;
+    struct view_state *s = VS(view);
+    if (s->next_layout) return;
+    if (layout_tail) {
+        struct view_state *tail = VS(layout_tail);
+        s->next_layout = tail->next_layout;
+        tail->next_layout = view;
+    } else s->next_layout = view;
+    layout_tail = ios_objc_retain(view);
+}
 
 static void resize_frame(ios_va view, double x, double y, double w, double h)
 {
@@ -740,18 +781,6 @@ static void layer_class_eagl(ios_reg *r) { r[0] = ios_objc_class("CAEAGLLayer");
 
 
 /* ---- layout: a view added to a visible window is laid out before the next frame ------------------------------- */
-static ios_va *layout_queue;
-static ios_va layout_count, layout_cap;
-static void queue_layout(ios_va view)
-{
-    if (!view) return;
-    for (ios_va i = 0; i < layout_count; i++) if (layout_queue[i] == view) return;
-    if (layout_count == layout_cap) {
-        layout_cap = layout_cap ? layout_cap * 2 : 16;
-        layout_queue = realloc(layout_queue, layout_cap * sizeof *layout_queue);
-    }
-    layout_queue[layout_count++] = ios_objc_retain(view);
-}
 static int attached_to_window(ios_va view)
 {
     for (int depth = 0; view && depth < 64; depth++) {
@@ -768,9 +797,13 @@ static void queue_tree(ios_va view)
 }
 static void run_layout(void)
 {
-    while (layout_count) {
-        ios_va view = layout_queue[0];
-        memmove(layout_queue, layout_queue + 1, --layout_count * sizeof *layout_queue);
+    while (layout_tail) {
+        struct view_state *tail = VS(layout_tail);
+        ios_va view = tail->next_layout;
+        struct view_state *s = VS(view);
+        if (view == layout_tail) layout_tail = 0;
+        else tail->next_layout = s->next_layout;
+        s->next_layout = 0;  /* A callback may enqueue the same view again. */
         if (attached_to_window(view)) defer_send(view, "layoutSubviews", 0, 0);
         ios_objc_release(NULL, view);
     }
@@ -916,8 +949,7 @@ static ios_va bundle_value(plist_t value)
     case PLIST_REAL: {
         double number;
         plist_get_real_val(value, &number);
-        ios_va bits[2]; memcpy(bits, &number, sizeof bits);
-        return ios_objc_send(ios_objc_class("NSNumber"), "numberWithDouble:", bits[0], bits[1], 0);
+        return ns_number_double(number);
     }
     case PLIST_DATA: {
         uint64_t length;
@@ -1204,14 +1236,28 @@ static void center_remove(ios_reg *r)
 }
 static void center_deliver(ios_va center, ios_va name, ios_va sender, ios_va info)
 {
-    char *str = ns_utf8(name);
-    struct recipient { ios_va obj, sel, block; };
-    struct recipient *list = calloc(observer_count,sizeof *list);
-    size_t count = 0;
-    if (list) for (size_t i=0; i<observer_count; i++) {
-        struct observer *o = observers+i;
-        if (o->center == center && (!o->sender || o->sender == sender) && (!o->name || !strcmp(o->name,str)))
-            list[count++] = (struct recipient){ios_objc_retain(o->receiver),o->selector,o->block};
+    /* Snapshot matches before callbacks can change the observer table. */
+    struct recipient { ios_va obj, sel, block; } local[8], *list = local;
+    size_t count = 0, capacity = sizeof local / sizeof *local;
+    char *str = NULL;
+    for (size_t i=0; i<observer_count; i++) {
+        const struct observer *o = observers+i;
+        if (o->center != center || (o->sender && o->sender != sender)) continue;
+        if (o->name) {
+            if (!str) str = ns_utf8(name);
+            if (!str || strcmp(o->name,str)) continue;
+        }
+        if (count == capacity) {
+            capacity *= 2;
+            void *next = realloc(list == local ? NULL : list,capacity*sizeof *list);
+            if (!next) {
+                while (count) ios_objc_release(NULL,list[--count].obj);
+                break;
+            }
+            if (list == local) memcpy(next,local,sizeof local);
+            list = next;
+        }
+        list[count++] = (struct recipient){ios_objc_retain(o->receiver),o->selector,o->block};
     }
     free(str);
     if (count) {
@@ -1226,7 +1272,7 @@ static void center_deliver(ios_va center, ios_va name, ios_va sender, ios_va inf
         }
         ios_objc_release(NULL,note);
     }
-    free(list);
+    if (list != local) free(list);
 }
 static void center_post(ios_reg *r)
 {
@@ -1316,7 +1362,6 @@ static FILE *handle_of(ios_va obj)
 }
 static void fh_reading(ios_reg *r) { r[0] = handle_open(r[0], r[2], "rb"); }
 static void fh_updating(ios_reg *r) { r[0] = handle_open(r[0], r[2], "r+b"); }
-static void fh_writing(ios_reg *r) { r[0] = handle_open(r[0], r[2], "r+b"); }
 static void fh_close(ios_reg *r)
 {
     ios_va i = ios_rd32(r[0] + 4);
@@ -1324,20 +1369,11 @@ static void fh_close(ios_reg *r)
 }
 static void fh_read(ios_reg *r)                 /* readDataOfLength: */
 {
-    FILE *f = handle_of(r[0]);
-    uint8_t *buf = malloc(r[2] ? r[2] : 1);
-    size_t n = f ? fread(buf, 1, r[2], f) : 0;
-    r[0] = ns_data(buf, (ios_va)n);
-    free(buf);
+    r[0] = ns_data_read(handle_of(r[0]), r[2]);
 }
 static void fh_readToEnd(ios_reg *r)
 {
-    FILE *f = handle_of(r[0]);
-    long here = f ? ftell(f) : 0, end = 0;
-    if (f) { fseek(f, 0, SEEK_END); end = ftell(f); fseek(f, here, SEEK_SET); }
-    ios_reg a[3] = { r[0], 0, (ios_va)(end - here) };
-    fh_read(a);
-    r[0] = a[0];
+    r[0] = ns_data_read(handle_of(r[0]), UINT64_MAX);
 }
 static void fh_seek(ios_reg *r)                 /* seekToFileOffset: (unsigned long long in r2:r3) */
 {
@@ -1730,7 +1766,8 @@ static void cg_image_create(ios_reg *r)
         r[0] = 0; return;
     }
     if (getenv("LUNARIA_TRACE_IOS_DRAW"))
-        fprintf(stderr, "[cg] image %ux%u, component %u pixel %u stride %u bitmap %#x\n",
+        fprintf(stderr, "[cg] image %" PRIu64 "x%" PRIu64 ", component %" PRIu64 " pixel %" PRIu64
+                        " stride %" PRIu64 " bitmap %#" PRIx64 "\n",
                 r[0], r[1], r[2], r[3], stride, bitmap);
     ios_va obj = ios_objc_new_object(ios_objc_class("CGImage"), 0);
     if (obj) {
@@ -1904,44 +1941,13 @@ static void sys_audio_get_property(ios_reg *r)      /* AudioSessionGetProperty(i
 }
 static void sys_cc_md5(ios_reg *r)                  /* (data, len, md) */
 {
-    static const ios_va K[64] = {
-        0xd76aa478,0xe8c7b756,0x242070db,0xc1bdceee,0xf57c0faf,0x4787c62a,0xa8304613,0xfd469501,0x698098d8,0x8b44f7af,
-        0xffff5bb1,0x895cd7be,0x6b901122,0xfd987193,0xa679438e,0x49b40821,0xf61e2562,0xc040b340,0x265e5a51,0xe9b6c7aa,
-        0xd62f105d,0x02441453,0xd8a1e681,0xe7d3fbc8,0x21e1cde6,0xc33707d6,0xf4d50d87,0x455a14ed,0xa9e3e905,0xfcefa3f8,
-        0x676f02d9,0x8d2a4c8a,0xfffa3942,0x8771f681,0x6d9d6122,0xfde5380c,0xa4beea44,0x4bdecfa9,0xf6bb4b60,0xbebfbc70,
-        0x289b7ec6,0xeaa127fa,0xd4ef3085,0x04881d05,0xd9d4d039,0xe6db99e5,0x1fa27cf8,0xc4ac5665,0xf4292244,0x432aff97,
-        0xab9423a7,0xfc93a039,0x655b59c3,0x8f0ccc92,0xffeff47d,0x85845dd1,0x6fa87e4f,0xfe2ce6e0,0xa3014314,0x4e0811a1,
-        0xf7537e82,0xbd3af235,0x2ad7d2bb,0xeb86d391 };
-    static const uint8_t S[64] = { 7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22, 5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,
-                                   4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23, 6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21 };
-    ios_va len = r[1], out = r[2], ret = out;
-    const uint8_t *in = gp(r[0]);
-    size_t total = ((size_t)len + 8) / 64 * 64 + 64;
-    uint8_t *m = calloc(total, 1);
-    memcpy(m, in, len);
-    m[len] = 0x80;
-    uint64_t bits = (uint64_t)len * 8;
-    memcpy(m + total - 8, &bits, 8);
-    ios_va a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
-    for (size_t off = 0; off < total; off += 64) {
-        ios_va w[16], a = a0, b = b0, c = c0, d = d0;
-        memcpy(w, m + off, 64);
-        for (int i = 0; i < 64; i++) {
-            ios_va f, g;
-            if (i < 16) { f = (b & c) | (~b & d); g = (ios_va)i; }
-            else if (i < 32) { f = (d & b) | (~d & c); g = (5u * i + 1) & 15; }
-            else if (i < 48) { f = b ^ c ^ d; g = (3u * i + 5) & 15; }
-            else { f = c ^ (b | ~d); g = (7u * i) & 15; }
-            f += a + K[i] + w[g];
-            a = d; d = c; c = b;
-            b += (f << S[i]) | (f >> (32 - S[i]));
-        }
-        a0 += a; b0 += b; c0 += c; d0 += d;
-    }
-    free(m);
-    memcpy(gp(out), &a0, 4); memcpy((uint8_t *)gp(out) + 4, &b0, 4);
-    memcpy((uint8_t *)gp(out) + 8, &c0, 4); memcpy((uint8_t *)gp(out) + 12, &d0, 4);
-    r[0] = ret;
+    uint32_t length = (uint32_t)r[1];  /* CC_LONG is 32 bits on both ABIs. */
+    GChecksum *sum = g_checksum_new(G_CHECKSUM_MD5);
+    if (length) g_checksum_update(sum, gp(r[0]), length);
+    gsize size = 16;
+    g_checksum_get_digest(sum, gp(r[2]), &size);
+    g_checksum_free(sum);
+    r[0] = r[2];
 }
 
 /* ---- UIApplicationMain ---------------------------------------------------------------------------------------- */
@@ -1957,7 +1963,7 @@ struct touch_state { double x, y, prev_x, prev_y, timestamp; ios_va phase, tap_c
 struct event_state { ios_va touches; };
 #define TS(t) ((struct touch_state *)gp((t) + STATE_AT))
 #define ES(e) ((struct event_state *)gp((e) + STATE_AT))
-static ios_va the_touch, the_event, last_tap_ms_x, tap_count;
+static ios_va the_touch, the_event, tap_count;
 static double last_down_time;
 static float last_down_x, last_down_y;
 
@@ -1965,8 +1971,7 @@ static void touch_point(ios_reg *r, int previous)           /* -locationInView: 
 {
     struct touch_state *t = TS(r[0]);
     double x = previous ? t->prev_x : t->x, y = previous ? t->prev_y : t->y;
-    ios_va target = ios_guest64 ? r[2] : r[2];
-    for (ios_va view = target; view && view != the_window; view = VS(view)->superview) {
+    for (ios_va view = r[2]; view && view != the_window; view = VS(view)->superview) {
         x -= VS(view)->x; y -= VS(view)->y;
     }
     pair_ret(r, x, y);
@@ -2088,7 +2093,7 @@ static void dispatch_pointers(void)
     float x, y;
     int fw = 0, fh = 0;
     while (arm_exec_touch_poll(&action, &x, &y) || scripted_pointer(&action, &x, &y)) {
-        if (getenv("LUNARIA_TRACE_IOS_TOUCH")) fprintf(stderr,"[touch] action=%d x=%g y=%g window=%#x\n",action,x,y,the_window);
+        if (getenv("LUNARIA_TRACE_IOS_TOUCH")) fprintf(stderr,"[touch] action=%d x=%g y=%g window=%#" PRIx64 "\n",action,x,y,the_window);
         if (!the_window) continue;
         arm_exec_host_fb_size(&fw, &fh);
         float px = fw ? x * SCREEN_W / (float)fw : x, py = fh ? y * SCREEN_H / (float)fh : y;
@@ -2146,8 +2151,8 @@ static void ui_next(ios_reg *r)
     else if (getenv("LUNARIA_TRACE_IOS_CALLS") && last_fn) fprintf(stderr, "[defer] returned %#llx\n", (unsigned long long)ios_rdp(call_desc + 7 * W));
     for (;;) {
         if (application_state == 1 && call_head == activation_index) application_state = 0;
-        if (call_head < call_tail) {
-            struct pending *c = &calls[call_head++];
+        struct pending *c = take_call();
+        if (c) {
             last_fn = c->fn;
             if (c->ticket) active_selector = *c;
             ios_va words[7] = { c->fn, c->a0, c->a1, c->a2, c->a3, 0, 0 };
@@ -2171,7 +2176,7 @@ static void ui_next(ios_reg *r)
         layers_flush_display();
         double wait = fire_due();
         ios_audio_pump();
-        if (call_head < call_tail) continue;
+        if (call_head != call_tail) continue;
         if (wait > 0.002) usleep(200);
         arm_exec_a32_image_yield();
         r[0] = 0;
@@ -2195,7 +2200,6 @@ static void scene_get_b(ios_reg *r) { r[0] = scene_slot(r[0], SCENE_B); }
 static void scene_get_c(ios_reg *r) { r[0] = scene_slot(r[0], SCENE_C); }
 static void scene_get_d(ios_reg *r) { r[0] = scene_slot(r[0], SCENE_D); }
 static void scene_set_a(ios_reg *r) { scene_set(r[0], SCENE_A, r[2]); }
-static void scene_set_b(ios_reg *r) { scene_set(r[0], SCENE_B, r[2]); }
 static void scene_set_c(ios_reg *r) { scene_set(r[0], SCENE_C, r[2]); }
 static void scene_set_d(ios_reg *r) { scene_set(r[0], SCENE_D, r[2]); }
 static void scene_config_new(ios_reg *r)            /* +configurationWithName:sessionRole: */
@@ -2391,7 +2395,6 @@ static void connection_dealloc(ios_reg *r)
     ios_objc_release(NULL,c->request); ios_objc_release(NULL,c->delegate);
     ios_free(r[0]-8);
 }
-extern ios_va ns_date(double seconds);
 static void fm_attributes(ios_reg *r)             /* -attributesOfItemAtPath:error: */
 {
     char *path=ns_utf8(r[2]), host[2048];
@@ -2863,7 +2866,7 @@ static const struct ios_method methods[] = {
     { "NSFileManager", "-createDirectoryAtPath:withIntermediateDirectories:attributes:error:", fm_createDirectory },
     { "NSFileHandle", "+fileHandleForReadingAtPath:", fh_reading },
     { "NSFileHandle", "+fileHandleForUpdatingAtPath:", fh_updating },
-    { "NSFileHandle", "+fileHandleForWritingAtPath:", fh_writing },
+    { "NSFileHandle", "+fileHandleForWritingAtPath:", fh_updating },
     { "NSFileHandle", "-closeFile", fh_close },
     { "NSFileHandle", "-readDataOfLength:", fh_read },
     { "NSFileHandle", "-readDataToEndOfFile", fh_readToEnd },

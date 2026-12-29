@@ -23,11 +23,14 @@
 
 #define _GNU_SOURCE
 #include <stdint.h>
+#include <stdatomic.h>
 #include "lunaria_os.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <semaphore.h>
+#include <errno.h>
 #include <time.h>
 #include <ctype.h>
 #include <setjmp.h>
@@ -36,10 +39,13 @@
 #include <GLES3/gl32.h>
 #include <GLES2/gl2ext.h>
 
+#define IOS_GL_HELPERS
 #include "ios_metal.h"
+#define LUNA_GL_SNAPSHOT
+#include "luna_boot.h"
 
 /* The result of translating one MSL entry point (see the translator at the end of this file). */
-struct msl_tex { char name[48]; int index, sampler; GLenum target; };
+struct msl_tex { char name[48]; uint8_t index, sampler; uint16_t target; };
 struct msl_buf { int index; unsigned size; };
 struct msl_stage {
     char *glsl;
@@ -54,12 +60,9 @@ void msl_stage_free(struct msl_stage *stage);
 extern int arm_exec_host_egl_init(void);
 extern int arm_exec_host_egl_handles(void **display, void **config);
 extern void *arm_exec_a64_image_pointer(uint64_t address, size_t size, unsigned prot);
-extern bool luna_comp_active(void);
 extern void luna_touch_test_tick(int frame_count);
-extern bool luna_comp_submit_framebuffer(int w, int h, int swap_interval, unsigned int framebuffer, bool top_first);
-extern void luna_comp_submit_pixels(int w, int h, const void *pixels, int stride, bool bgra, int swap_interval);
 
-static int trace_enabled;
+static int trace_enabled, trace_sched;
 #define TRACE(...) do { if (trace_enabled) fprintf(stderr, "[metal-gl] " __VA_ARGS__); } while (0)
 
 /* ---- resources --------------------------------------------------------------------------------------- */
@@ -67,128 +70,158 @@ static int trace_enabled;
 struct texture {
     GLuint gl;
     GLenum target;
-    unsigned type, format, width, height, depth, mipmaps, samples, array;
+    unsigned format, width, height, samples;
     GLenum internal, pixel_format, pixel_type;
-    unsigned bytes_per_pixel;
-    int swap_rb;          /* BGRA formats are stored as RGBA; uploads and readbacks swap */
-    int is_depth, has_stencil, is_integer;
-    unsigned block_bytes; /* compressed formats: bytes per 4x4 block, 0 for none */
+    uint8_t bytes_per_pixel;
+    bool swap_rb;          /* Metal bytes are BGRA, storage is RGBA */
+    bool is_depth, has_stencil, is_integer;
+    uint8_t block_bytes; /* compressed formats: bytes per 4x4 block, 0 for none */
 };
 
-struct sampler { GLuint gl; };
 
-struct library { char *source; size_t length; };
+struct library { size_t length; char source[]; };
+
+/* Shader source and uniform names are needed only during linking. */
+struct texture_binding { uint8_t index, sampler; uint16_t target; };
+struct stage_bindings {
+    int ntex;
+    struct texture_binding tex[16];
+};
+
+struct vertex_input {
+    unsigned offset, stride, divisor;
+    uint16_t type;
+    uint8_t buffer, size : 3, normalized : 1, integer : 1;
+};
+
+/* These GL equations and factors all fit in 16 bits. */
+struct blend_state {
+    uint16_t rgb_op, alpha_op, src_rgb, dst_rgb, src_alpha, dst_alpha;
+    uint8_t write_mask, enabled;
+};
 
 struct pipeline {
     GLuint program;
-    struct msl_stage vertex, fragment;
-    struct ios_metal_pipeline desc;
-    GLint vertex_flip;    /* unused: the flip is compiled into the vertex shader */
+    unsigned vertex_buffers, instance_buffers;
+    uint16_t attributes;
+    uint16_t constant_slots;
+    unsigned constant_size[16];
+    struct stage_bindings vertex, fragment;
+    struct vertex_input input[16];
+    struct blend_state color[4];
+    bool depth, stencil, rasterization;
+    char vertex_name[64];
 };
 
-struct depthstencil { struct ios_metal_depthstencil desc; };
-
-struct resource {
-    int kind;
-    union {
-        struct texture *texture;
-        struct sampler *sampler;
-        struct library *library;
-        struct pipeline *pipeline;
-        struct depthstencil *depthstencil;
-    } u;
+struct stencil_face {
+    uint16_t compare, fail, depth_fail, depth_pass;
+    uint32_t read_mask, write_mask;
 };
 
-static struct resource *resources;
-static size_t resource_count;
+struct depthstencil {
+    uint16_t depth_func;
+    bool depth_write, stencil_enabled;
+    struct stencil_face face[]; /* Front and back only when stencil is enabled. */
+};
 
-static struct resource *resource_at(unsigned long id, int kind)
+union resource {
+    struct texture *texture;
+    GLuint sampler;
+    struct library *library;
+    struct pipeline *pipeline;
+    struct depthstencil *depthstencil;
+};
+
+/* Guest IDs increase even after release. Keep only pages with live
+ * objects, with direct indexing inside each group of consecutive IDs. */
+enum { PAGE_ITEMS = 128, PAGE_BUCKETS = 256 };
+struct resource_page {
+    struct resource_page *next;
+    unsigned long number;
+    unsigned live;
+    /* Separate tags avoid pointer-alignment padding in every slot. */
+    uint8_t kinds[PAGE_ITEMS];
+    union resource items[PAGE_ITEMS];
+};
+static struct resource_page *resource_pages[PAGE_BUCKETS];
+
+static struct resource_page **page_link(unsigned long id)
 {
-    if (!id || id >= resource_count || resources[id].kind != kind) return NULL;
-    return &resources[id];
+    unsigned long number = id / PAGE_ITEMS;
+    struct resource_page **link = &resource_pages[number % PAGE_BUCKETS];
+    while (*link && (*link)->number != number) link = &(*link)->next;
+    return link;
 }
 
-static struct resource *resource_new(unsigned long id, int kind)
+static union resource *resource_at(unsigned long id, unsigned long kind)
 {
-    if (id >= resource_count) {
-        size_t count = resource_count ? resource_count : 1024;
-        while (count <= id) count *= 2;
-        struct resource *grown = realloc(resources, count * sizeof *grown);
-        if (!grown) return NULL;
-        memset(grown + resource_count, 0, (count - resource_count) * sizeof *grown);
-        resources = grown;
-        resource_count = count;
+    if (!id || !kind) return NULL;
+    struct resource_page *page = *page_link(id);
+    if (!page) return NULL;
+    unsigned slot = id % PAGE_ITEMS;
+    return page->kinds[slot] == kind ? &page->items[slot] : NULL;
+}
+
+static union resource *resource_new(unsigned long id, int kind)
+{
+    if (!id || kind <= 0 || kind > UINT8_MAX) return NULL;
+    struct resource_page **link = page_link(id);
+    struct resource_page *page = *link;
+    if (!page) {
+        page = calloc(1, sizeof *page);
+        if (!page) return NULL;
+        page->number = id / PAGE_ITEMS;
+        *link = page;
     }
-    resources[id].kind = kind;
-    return &resources[id];
+    unsigned slot = id % PAGE_ITEMS;
+    if (page->kinds[slot]) return NULL;
+    ++page->live;
+    page->kinds[slot] = kind;
+    return &page->items[slot];
+}
+
+/* Detach in one lookup. The last removal also frees the page. */
+static bool resource_remove(unsigned long id, unsigned long kind, union resource *out)
+{
+    struct resource_page **link = page_link(id);
+    struct resource_page *page = *link;
+    unsigned slot = id % PAGE_ITEMS;
+    if (!page || !kind || page->kinds[slot] != kind) return false;
+    *out = page->items[slot];
+    page->kinds[slot] = 0;
+    page->items[slot] = (union resource){0};
+    if (!--page->live) {
+        *link = page->next;
+        free(page);
+    }
+    return true;
 }
 
 static struct texture *texture_of(unsigned long id)
 {
-    struct resource *r = resource_at(id, MTL_KIND_TEXTURE);
-    return r ? r->u.texture : NULL;
+    union resource *r = resource_at(id, MTL_KIND_TEXTURE);
+    return r ? r->texture : NULL;
 }
 
 /* ---- the GL thread ------------------------------------------------------------------------------------ */
 
-static pthread_t gl_thread;
-static pthread_mutex_t gl_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t gl_request_cv = PTHREAD_COND_INITIALIZER, gl_done_cv = PTHREAD_COND_INITIALIZER;
-static int (*gl_job)(void *);
-static void *gl_job_arg;
-static int gl_job_result, gl_job_done, gl_started, gl_failed;
-static pthread_mutex_t call_lock = PTHREAD_MUTEX_INITIALIZER;
+/* The caller owns its request until the GL thread signals completion. */
+struct gl_request {
+    int (*fn)(void *);
+    void *arg;
+    int result;
+    sem_t done;
+    struct gl_request *next;
+};
+static _Thread_local bool is_gl_thread;
+static pthread_once_t gl_once = PTHREAD_ONCE_INIT;
+static sem_t gl_pending;
+static _Atomic(struct gl_request *) gl_head;
+static bool gl_ready;
 
 static EGLDisplay egl_display;
 static EGLContext egl_context;
 
-static int gl_setup(void);
-
-static void *gl_main(void *unused)
-{
-    (void)unused;
-    pthread_mutex_lock(&gl_lock);
-    if (gl_setup()) gl_failed = 1;
-    gl_started = 1;
-    pthread_cond_broadcast(&gl_done_cv);
-    while (!gl_failed) {
-        while (!gl_job) pthread_cond_wait(&gl_request_cv, &gl_lock);
-        int (*job)(void *) = gl_job;
-        void *arg = gl_job_arg;
-        pthread_mutex_unlock(&gl_lock);
-        int result = job(arg);
-        pthread_mutex_lock(&gl_lock);
-        gl_job_result = result;
-        gl_job = NULL;
-        gl_job_done = 1;
-        pthread_cond_broadcast(&gl_done_cv);
-    }
-    pthread_mutex_unlock(&gl_lock);
-    return NULL;
-}
-
-static int on_gl(int (*fn)(void *), void *arg)
-{
-    pthread_mutex_lock(&call_lock);
-    pthread_mutex_lock(&gl_lock);
-    if (!gl_started && !gl_failed) {
-        trace_enabled = getenv("LUNARIA_TRACE_METAL") != NULL;
-        if (pthread_create(&gl_thread, NULL, gl_main, NULL)) gl_failed = 1;
-        else while (!gl_started) pthread_cond_wait(&gl_done_cv, &gl_lock);
-    }
-    int result = -1;
-    if (!gl_failed) {
-        gl_job = fn;
-        gl_job_arg = arg;
-        gl_job_done = 0;
-        pthread_cond_signal(&gl_request_cv);
-        while (!gl_job_done) pthread_cond_wait(&gl_done_cv, &gl_lock);
-        result = gl_job_result;
-    }
-    pthread_mutex_unlock(&gl_lock);
-    pthread_mutex_unlock(&call_lock);
-    return result;
-}
 
 /* ---- formats ------------------------------------------------------------------------------------------- */
 
@@ -246,10 +279,55 @@ static GLuint fbo, resolve_fbo_read, resolve_fbo_draw, vao, ring_buffer;
 /* GLES requires a common image when depth and stencil are both attached. */
 static GLuint packed_ds, aspect_fbo;
 static unsigned packed_width, packed_height, packed_samples;
-static size_t ring_size, ring_head;
-static unsigned commit_stamp;
+static size_t ring_size, ring_head, submission_bytes;
+static size_t storage_mask = 255;
+static unsigned enabled_attributes;
+static bool bgra_read;
 
-#define RING_BYTES (16u << 20)
+enum { RING_MIN = 64u << 10, RING_BYTES = 16u << 20 };
+
+static void ring_storage(size_t need)
+{
+    size_t size = RING_MIN;
+    while (size < need && size < RING_BYTES) size *= 2;
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, size, NULL, GL_STREAM_DRAW);
+    ring_size = size;
+    ring_head = 0;
+}
+
+/* A frame can span multiple submissions. Keep twice the peak demand after
+ * 60 consecutive lightly used frames to avoid resizing during short lulls. */
+static void finish_ring_submission(bool present)
+{
+    static size_t frame, peak;
+    static unsigned quiet;
+    if (frame < RING_BYTES) frame += submission_bytes;
+    if (!present) return;
+    if (ring_size <= RING_MIN || frame > ring_size / 4) {
+        quiet = peak = 0;
+    } else {
+        if (frame > peak) peak = frame;
+        if (++quiet == 60) {
+            ring_storage(2 * peak);
+            quiet = peak = 0;
+        }
+    }
+    frame = 0;
+}
+
+/* The private VAO retains its element buffer across storage changes. */
+static void setup_draw_buffers(void)
+{
+    /* GLES specifies a power-of-two SSBO offset alignment. Keep indices
+     * four-byte aligned even when storage offsets allow smaller steps. */
+    GLint alignment = 0;
+    glGetIntegerv(GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT, &alignment);
+    storage_mask = alignment > 4 ? (size_t)alignment - 1 : 3;
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &ring_buffer);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ring_buffer);
+}
 
 static int gl_setup(void)
 {
@@ -263,71 +341,206 @@ static int gl_setup(void)
     if (egl_context == EGL_NO_CONTEXT) { fprintf(stderr, "[metal-gl] eglCreateContext failed (0x%x)\n", eglGetError()); return -1; }
     if (!eglMakeCurrent(egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, egl_context)) {
         fprintf(stderr, "[metal-gl] surfaceless context unavailable (0x%x)\n", eglGetError());
+        eglDestroyContext(egl_display, egl_context);
+        egl_context = EGL_NO_CONTEXT;
         return -1;
     }
     fprintf(stderr, "[metal-gl] %s / %s\n", glGetString(GL_RENDERER), glGetString(GL_VERSION));
+    const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+    bgra_read = ext && strstr(ext, "GL_EXT_read_format_bgra");
     glGenFramebuffers(1, &aspect_fbo);
     glGenRenderbuffers(1, &packed_ds);
     glGenFramebuffers(1, &fbo);
     glGenFramebuffers(1, &resolve_fbo_read);
     glGenFramebuffers(1, &resolve_fbo_draw);
-    glGenVertexArrays(1, &vao);
-    glBindVertexArray(vao);
-    glGenBuffers(1, &ring_buffer);
-    glBindBuffer(GL_ARRAY_BUFFER, ring_buffer);
-    glBufferData(GL_ARRAY_BUFFER, RING_BYTES, NULL, GL_STREAM_DRAW);
-    ring_size = RING_BYTES;
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    setup_draw_buffers();
     return 0;
 }
 
-/* Copy bytes into the stream buffer at an aligned offset; returns the offset. */
-static size_t ring_put(const void *data, size_t size)
+static void wait_gl(sem_t *sem)
 {
-    size_t align = 256;
-    ring_head = (ring_head + align - 1) & ~(align - 1);
-    if (ring_head + size > ring_size) {
-        glBindBuffer(GL_ARRAY_BUFFER, ring_buffer);
-        glBufferData(GL_ARRAY_BUFFER, ring_size, NULL, GL_STREAM_DRAW); /* orphan */
-        ring_head = 0;
+    while (sem_wait(sem)) {
+        if (errno != EINTR) abort(); /* Never abandon a queued stack request. */
     }
-    size_t at = ring_head;
-    glBindBuffer(GL_ARRAY_BUFFER, ring_buffer);
-    if (size > ring_size) return (size_t)-1;
-    glBufferSubData(GL_ARRAY_BUFFER, at, size, data);
-    ring_head += size;
+}
+
+static void *gl_main(void *started)
+{
+    if (!sem_init(&gl_pending, 0, 0)) {
+        gl_ready = gl_setup() == 0;
+        if (!gl_ready) sem_destroy(&gl_pending);
+    }
+    is_gl_thread = gl_ready;
+    sem_post(started);
+    if (!gl_ready) return NULL;
+    for (;;) {
+        wait_gl(&gl_pending);
+        /* Producers prepend. Reverse the detached batch to restore FIFO order. */
+        struct gl_request *head = atomic_exchange_explicit(&gl_head, NULL, memory_order_acquire);
+        struct gl_request *batch = NULL;
+        while (head) {
+            struct gl_request *next = head->next;
+            head->next = batch;
+            batch = head;
+            head = next;
+        }
+        while (batch) {
+            struct gl_request *request = batch;
+            batch = request->next;
+            request->result = request->fn(request->arg);
+            sem_post(&request->done); /* Caller can now reclaim its stack. */
+        }
+    }
+}
+
+static void start_gl(void)
+{
+    trace_sched = getenv("LUNARIA_TRACE_SCHED") != NULL;
+    trace_enabled = getenv("LUNARIA_TRACE_METAL") != NULL;
+    sem_t started;
+    if (sem_init(&started, 0, 0)) return;
+    pthread_t thread;
+    if (!pthread_create(&thread, NULL, gl_main, &started)) {
+        pthread_detach(thread);
+        wait_gl(&started);
+    }
+    sem_destroy(&started);
+}
+
+static int on_gl(int (*fn)(void *), void *arg)
+{
+    if (is_gl_thread) return fn(arg);
+    pthread_once(&gl_once, start_gl);
+    if (!gl_ready) return -1;
+
+    struct gl_request request;
+    request.fn = fn;
+    request.arg = arg;
+    if (sem_init(&request.done, 0, 0)) return -1;
+    /* Producers only link pointers. The consumer acquires the entire
+     * release sequence before it reads any request in the batch. */
+    struct gl_request *head = atomic_load_explicit(&gl_head, memory_order_relaxed);
+    do {
+        request.next = head;
+    } while (!atomic_compare_exchange_weak_explicit(&gl_head, &head, &request,
+                                                    memory_order_release, memory_order_relaxed));
+    /* Only the first producer in a batch needs to wake the GL thread. */
+    if (!head) sem_post(&gl_pending);
+    wait_gl(&request.done);
+    sem_destroy(&request.done);
+    return request.result;
+}
+
+/* Reserve the whole draw before writing. Orphaning between two bindings
+ * would invalidate earlier SSBO ranges belonging to the same draw. */
+static size_t ring_reserve(size_t at, size_t bytes)
+{
+    /* Count the alignment gaps between draws when sizing the next store. */
+    if (submission_bytes < RING_BYTES) {
+        if (submission_bytes) submission_bytes += at - ring_head;
+        submission_bytes += bytes;
+    }
+    if (at + bytes > ring_size) {
+        ring_storage(submission_bytes > ring_size ? submission_bytes : ring_size);
+        at = 0;
+    }
+    ring_head = at + bytes;
     return at;
 }
 
-/* Large vertex and index buffers are uploaded once per commit and reused by every draw in it. */
-struct mirror { const void *contents; GLuint gl; size_t size, capacity; unsigned stamp; };
+/* Only addresses from the current submission identify uploaded data.
+ * Reuse GL names by upload order, even when the guest moves its buffers. */
+struct mirror { const void *contents; size_t size; GLuint gl; uint32_t next; };
 static struct mirror *mirrors;
-static size_t mirror_count;
+static size_t mirror_count, mirror_capacity, mirror_live, mirror_previous;
+/* One-based indices survive realloc. The link fits in the padding after gl. */
+static uint32_t mirror_heads[256];
 
-static struct mirror *mirror_for(const void *contents, size_t size)
+static unsigned mirror_bucket(const void *contents)
 {
-    struct mirror *m = NULL;
-    for (size_t i = 0; i < mirror_count; i++) if (mirrors[i].contents == contents) { m = &mirrors[i]; break; }
-    if (!m) {
-        struct mirror *grown = realloc(mirrors, (mirror_count + 1) * sizeof *grown);
-        if (!grown) return NULL;
-        mirrors = grown;
-        m = &mirrors[mirror_count++];
-        memset(m, 0, sizeof *m);
-        m->contents = contents;
-        glGenBuffers(1, &m->gl);
-    }
-    if (m->stamp != commit_stamp || m->size < size) {
-        glBindBuffer(GL_COPY_WRITE_BUFFER, m->gl);
-        if (m->capacity < size) {
-            glBufferData(GL_COPY_WRITE_BUFFER, size, contents, GL_STREAM_DRAW);
-            m->capacity = size;
-        } else {
-            glBufferSubData(GL_COPY_WRITE_BUFFER, 0, size, contents);
+    uintptr_t key = (uintptr_t)contents;
+    return ((key >> 4) ^ (key >> 12) ^ (key >> 20)) & 255;
+}
+
+static void finish_mirrors(void)
+{
+    /* A draw submission may alternate with a small blit submission. */
+    size_t keep = mirror_count > mirror_previous ? mirror_count : mirror_previous;
+    mirror_previous = mirror_count;
+    /* Even one unused name can retain a large vertex buffer. Keep it
+     * across short gaps, then release the entire idle pool. */
+    static unsigned idle;
+    if (mirror_count) idle = 0;
+    else if (!mirror_live) return;
+    else ++idle;
+    if (idle >= 60 || (mirror_live > 16 && keep < mirror_live / 2)) {
+        GLuint names[64];
+        while (mirror_live > keep) {
+            unsigned count = 0;
+            while (count < 64 && mirror_live > keep) {
+                struct mirror *m = &mirrors[--mirror_live];
+                names[count++] = m->gl;
+                m->gl = 0;
+            }
+            glDeleteBuffers(count, names);
         }
-        m->size = size;
-        m->stamp = commit_stamp;
     }
+    if (!mirror_live) {
+        free(mirrors);
+        mirrors = NULL;
+        mirror_capacity = 0;
+    } else if (mirror_capacity > 64 && keep <= mirror_capacity / 4) {
+        size_t cap = keep < 8 ? 16 : keep * 2;
+        struct mirror *smaller = realloc(mirrors, cap * sizeof *smaller);
+        if (smaller) {
+            mirrors = smaller;
+            mirror_capacity = cap;
+        }
+    }
+    if (mirror_count == 1) mirror_heads[mirror_bucket(mirrors[0].contents)] = 0;
+    else if (mirror_count) memset(mirror_heads, 0, sizeof mirror_heads);
+    mirror_count = 0;
+}
+
+static struct mirror *mirror_slot(const void *contents)
+{
+    /* Consecutive attributes usually share a vertex buffer. */
+    if (mirror_count && mirrors[mirror_count - 1].contents == contents)
+        return &mirrors[mirror_count - 1];
+    uint32_t *head = &mirror_heads[mirror_bucket(contents)];
+    for (uint32_t i = *head; i; i = mirrors[i - 1].next)
+        if (mirrors[i - 1].contents == contents) return &mirrors[i - 1];
+
+    if (mirror_count == UINT32_MAX) return NULL;
+    if (mirror_count == mirror_capacity) {
+        size_t cap = mirror_capacity ? mirror_capacity * 2 : 16;
+        struct mirror *grown = realloc(mirrors, cap * sizeof *grown);
+        if (!grown) return NULL;
+        memset(grown + mirror_capacity, 0, (cap - mirror_capacity) * sizeof *grown);
+        mirrors = grown;
+        mirror_capacity = cap;
+    }
+    struct mirror *m = &mirrors[mirror_count++];
+    m->next = *head;
+    *head = (uint32_t)mirror_count;
+    if (mirror_count > mirror_live) mirror_live = mirror_count;
+    m->contents = contents;
+    m->size = 0;
     return m;
+}
+
+static GLuint mirror_for(const void *contents, size_t size)
+{
+    struct mirror *m = mirror_slot(contents);
+    if (!m) return 0;
+    if (m->size >= size) return m->gl;
+    if (!m->gl) glGenBuffers(1, &m->gl);
+    glBindBuffer(GL_COPY_WRITE_BUFFER, m->gl);
+    glBufferData(GL_COPY_WRITE_BUFFER, size, contents, GL_STREAM_DRAW);
+    m->size = size;
+    return m->gl;
 }
 
 /* ---- texture, sampler, library, pipeline, depth-stencil creation --------------------------------------------- */
@@ -351,8 +564,7 @@ static int job_texture_create(void *p)
     struct create_texture_args *a = p;
     struct texture *t = calloc(1, sizeof *t);
     if (!t) return -1;
-    t->type = a->type; t->format = a->format; t->width = a->width; t->height = a->height;
-    t->depth = a->depth; t->mipmaps = a->mipmaps; t->samples = a->samples; t->array = a->array;
+    t->format = a->format; t->width = a->width; t->height = a->height; t->samples = a->samples;
     if (pixel_format_describe(a->format, t)) {
         fprintf(stderr, "[metal-gl] unsupported pixel format %lu (%lux%lu)\n", a->format, a->width, a->height);
         free(t);
@@ -363,17 +575,16 @@ static int job_texture_create(void *p)
     glBindTexture(t->target, t->gl);
     switch (t->target) {
     case GL_TEXTURE_2D:
-        glTexStorage2D(t->target, t->mipmaps, t->internal, t->width, t->height); break;
+    case GL_TEXTURE_CUBE_MAP:
+        glTexStorage2D(t->target, a->mipmaps, t->internal, t->width, t->height); break;
     case GL_TEXTURE_2D_MULTISAMPLE:
         glTexStorage2DMultisample(t->target, t->samples, t->internal, t->width, t->height, GL_TRUE); break;
-    case GL_TEXTURE_CUBE_MAP:
-        glTexStorage2D(t->target, t->mipmaps, t->internal, t->width, t->height); break;
     case GL_TEXTURE_2D_ARRAY:
-        glTexStorage3D(t->target, t->mipmaps, t->internal, t->width, t->height, t->array); break;
+        glTexStorage3D(t->target, a->mipmaps, t->internal, t->width, t->height, a->array); break;
     case GL_TEXTURE_3D:
-        glTexStorage3D(t->target, t->mipmaps, t->internal, t->width, t->height, t->depth); break;
+        glTexStorage3D(t->target, a->mipmaps, t->internal, t->width, t->height, a->depth); break;
     default:
-        glTexStorage3D(t->target, t->mipmaps, t->internal, t->width, t->height, t->array * 6); break;
+        glTexStorage3D(t->target, a->mipmaps, t->internal, t->width, t->height, a->array * 6); break;
     }
     if (t->format==253) glTexParameteri(t->target,GL_DEPTH_STENCIL_TEXTURE_MODE,GL_STENCIL_INDEX);
     if (a->format == 1) { /* A8Unorm: alpha only */
@@ -382,133 +593,16 @@ static int job_texture_create(void *p)
         glTexParameteri(t->target, GL_TEXTURE_SWIZZLE_B, GL_ZERO);
         glTexParameteri(t->target, GL_TEXTURE_SWIZZLE_A, GL_RED);
     }
-    struct resource *r = resource_new(a->id, MTL_KIND_TEXTURE);
+    union resource *r = resource_new(a->id, MTL_KIND_TEXTURE);
     if (!r) { glDeleteTextures(1, &t->gl); free(t); return -1; }
-    r->u.texture = t;
+    r->texture = t;
     return 0;
-}
-
-/* PVRTC1 4 bits per pixel to RGBA8. Each 8-byte block holds 32 bits of modulation (two bits per pixel)
- * and two 16-bit colours A and B. A and B are low resolution images with one sample per block, centred
- * in it; a pixel bilinearly interpolates both from the four nearest blocks and then mixes them by its
- * modulation. Blocks are stored in Morton order, wrapping at the edges. */
-static unsigned pvrtc_twiddle(unsigned ysize, unsigned xsize, unsigned y, unsigned x)
-{
-    unsigned min_dim = ysize < xsize ? ysize : xsize, max_value = ysize < xsize ? x : y;
-    unsigned twiddled = 0, src = 1, dst = 1, shift = 0;
-    while (src < min_dim) {
-        if (y & src) twiddled |= dst;
-        if (x & src) twiddled |= dst << 1;
-        src <<= 1; dst <<= 2; shift++;
-    }
-    return twiddled | ((max_value >> shift) << (2 * shift));
-}
-
-/* Decode endpoint colours once per word in their native 5:5:5:4 precision.
- * The bilinear interpolation takes place before expansion to eight bits. */
-struct pvrtc_block {
-    uint8_t endpoint[2][4], weight[32], mode;
-};
-
-static void pvrtc_endpoint(unsigned v, int second, uint8_t c[4])
-{
-    if (v & 0x8000) {
-        c[0] = v >> 10 & 31; c[1] = v >> 5 & 31;
-        c[2] = second ? v & 31 : (v & 30) | ((v >> 4) & 1);
-        c[3] = 15;
-    } else {
-        unsigned r = v >> 8 & 15, g = v >> 4 & 15, b = v & 15;
-        c[0] = r * 2 + (r >> 3); c[1] = g * 2 + (g >> 3);
-        c[2] = second ? b * 2 + (b >> 3) : (b & 14) * 2 + (b >> 2);
-        c[3] = (v >> 11) & 14;
-    }
-}
-
-static void pvrtc_unpack(struct pvrtc_block *block, const uint8_t *src, unsigned width)
-{
-    static const uint8_t weights[] = {0,3,5,8}, punch[] = {0,4,12,8};
-    uint32_t bits = (uint32_t)src[3]<<24 | src[2]<<16 | src[1]<<8 | src[0];
-    pvrtc_endpoint(src[4] | src[5]<<8, 0, block->endpoint[0]);
-    pvrtc_endpoint(src[6] | src[7]<<8, 1, block->endpoint[1]);
-    block->mode = src[4] & 1;
-    if (width == 4) {
-        const uint8_t *table = block->mode ? punch : weights;
-        for (unsigned i = 0; i < 16; i++, bits >>= 2) block->weight[i] = table[bits & 3];
-    } else if (!block->mode) {
-        for (unsigned i = 0; i < 32; i++, bits >>= 1) block->weight[i] = (bits & 1) * 8;
-    } else {
-        if (bits & 1) {
-            block->mode = 2 + ((bits >> 20) & 1);
-            bits = (bits & ~(1u<<20)) | ((bits >> 1) & (1u<<20));
-        }
-        bits = (bits & ~1u) | ((bits >> 1) & 1);
-        for (unsigned y = 0; y < 4; y++)
-            for (unsigned x = y & 1; x < 8; x += 2, bits >>= 2)
-                block->weight[y*8+x] = weights[bits & 3];
-    }
-}
-
-static unsigned pvrtc_sample(const struct pvrtc_block *blocks, unsigned nx, unsigned ny, unsigned x, unsigned y)
-{
-    return blocks[((y/4) & (ny-1))*nx + ((x/8) & (nx-1))].weight[(y&3)*8 + (x&7)];
-}
-
-int ios_pvrtc_decode(const uint8_t *data, unsigned w, unsigned h, unsigned width, unsigned channels, int opaque, uint8_t *out)
-{
-    if (!data || !out || !w || !h || (w & (w-1)) || (h & (h-1)) || (width != 4 && width != 8) || (channels != 3 && channels != 4)) return 0;
-    unsigned nx = w/width < 2 ? 2 : w/width, ny = h/4 < 2 ? 2 : h/4;
-    if ((size_t)nx > SIZE_MAX/ny/sizeof(struct pvrtc_block)) return 0;
-    struct pvrtc_block *blocks = malloc((size_t)nx*ny*sizeof *blocks);
-    if (!blocks) return 0;
-    for (unsigned y = 0; y < ny; y++)
-        for (unsigned x = 0; x < nx; x++)
-            pvrtc_unpack(&blocks[(size_t)y*nx+x],data+8ull*pvrtc_twiddle(ny,nx,y,x),width);
-    for (unsigned y = 0; y < h; y++) {
-        unsigned top = ((y-2)/4) & (ny-1), fy = (y-2) & 3;
-        for (unsigned x = 0; x < w; x++) {
-            unsigned left = ((x-width/2)/width) & (nx-1), fx = (x-width/2) & (width-1);
-            const struct pvrtc_block *p = blocks + top*nx, *q = blocks + ((top+1)&(ny-1))*nx;
-            const struct pvrtc_block *own = blocks + (y/4)*nx + x/width;
-            unsigned right = (left+1)&(nx-1), weight;
-            if (width == 8 && own->mode && ((x^y)&1)) {
-                unsigned sum = 0, count = 0;
-                if (own->mode != 3) { sum += pvrtc_sample(blocks,nx,ny,x-1,y) + pvrtc_sample(blocks,nx,ny,x+1,y); count += 2; }
-                if (own->mode != 2) { sum += pvrtc_sample(blocks,nx,ny,x,y-1) + pvrtc_sample(blocks,nx,ny,x,y+1); count += 2; }
-                weight = (sum + count/2)/count;
-            } else weight = own->weight[(y&3)*width + (x&(width-1))];
-            int transparent = weight == 12;
-            if (transparent) weight = 4;
-            uint8_t *pixel = out + channels*((size_t)y*w+x);
-            for (unsigned c = 0; c < channels; c++) {
-                unsigned v[2];
-                for (unsigned e = 0; e < 2; e++) {
-                    unsigned t = p[left].endpoint[e][c]*(width-fx) + p[right].endpoint[e][c]*fx;
-                    unsigned b = q[left].endpoint[e][c]*(width-fx) + q[right].endpoint[e][c]*fx;
-                    unsigned n = t*(4-fy) + b*fy;
-                    unsigned shift = (width == 8) + (c != 3);
-                    v[e] = (n >> shift) + (n >> (shift + (c == 3 ? 4 : 5)));
-                }
-                pixel[c] = (v[0]*(8-weight) + v[1]*weight)/8;
-            }
-            if (channels == 4 && (opaque || transparent)) pixel[3] = opaque ? 255 : 0;
-        }
-    }
-    free(blocks);
-    return 1;
 }
 
 struct io_args {
     unsigned long id, level, slice, x, y, z, w, h, d, row, image;
     uint8_t *data;
 };
-
-static void swap_rb_copy(uint8_t *to, const uint8_t *from, size_t pixels)
-{
-    for (size_t i = 0; i < pixels; i++) {
-        uint8_t r = from[4*i], g = from[4*i+1], b = from[4*i+2], a = from[4*i+3];
-        to[4*i] = b; to[4*i+1] = g; to[4*i+2] = r; to[4*i+3] = a;
-    }
-}
 
 static GLenum face_target(struct texture *t, unsigned long slice)
 {
@@ -546,56 +640,127 @@ static int upload_etc2(struct texture *t, const struct io_args *a)
     return 0;
 }
 
+static void upload_region(struct texture *t, const struct io_args *a, GLenum format,
+                          GLenum type, const void *data)
+{
+    if (t->target == GL_TEXTURE_2D || t->target == GL_TEXTURE_CUBE_MAP)
+        glTexSubImage2D(face_target(t, a->slice), a->level, a->x, a->y, a->w, a->h, format, type, data);
+    else {
+        bool volume = t->target == GL_TEXTURE_3D;
+        glTexSubImage3D(t->target, a->level, a->x, a->y, volume ? a->z : a->slice,
+                        a->w, a->h, volume && a->d ? a->d : 1, format, type, data);
+    }
+}
+
+struct pvrtc_region {
+    struct texture *texture;
+    struct io_args part;
+    unsigned long y;
+};
+
+static void upload_pvrtc_strip(void *ctx, unsigned y, unsigned rows, const uint8_t *pixels)
+{
+    struct pvrtc_region *r = ctx;
+    struct texture *t = r->texture;
+    r->part.y = r->y + y;
+    r->part.h = rows;
+    upload_region(t, &r->part, t->pixel_format, t->pixel_type, pixels);
+}
+
+static int upload_pvrtc(struct texture *t, const struct io_args *a)
+{
+    if (a->w > t->width || a->h > t->height ||
+        (t->target == GL_TEXTURE_3D && a->d > 1)) return -1;
+    struct pvrtc_region region = {t, *a, a->y};
+    return pvrtc_upload(a->data, a->w, a->h, 4, 4, t->format < 164,
+                        upload_pvrtc_strip, &region) ? 0 : -1;
+}
+
+static void convert_rows(uint8_t *dst, const uint8_t *src, size_t width, size_t rows,
+                         size_t stride, bool stencil)
+{
+    if (!stencil && stride == width * 4) {
+        luna_swap_rb(dst, src, width * rows);
+        return;
+    }
+    for (size_t y = 0; y < rows; ++y) {
+        const uint8_t *line = src + y * stride;
+        if (stencil) {
+            uint32_t *words = (uint32_t *)dst + y * width * 2;
+            for (size_t x = 0; x < width; ++x) {
+                words[2*x] = 0;
+                words[2*x+1] = line[x];
+            }
+        } else {
+            luna_swap_rb(dst + y * width * 4, line, width);
+        }
+    }
+}
+
+/* Convert only active pixels. Metal row and image padding need not be present
+ * after the last row, and need not be a whole number of pixels or rows. */
+static int upload_converted(struct texture *t, const struct io_args *a)
+{
+    const bool stencil = t->format == 253;
+    const size_t depth = t->target == GL_TEXTURE_3D && a->d ? a->d : 1;
+    if (!a->data || !a->w || !a->h || a->w > t->width || a->h > t->height ||
+        a->w > SIZE_MAX / 8) return -1;
+    size_t row = a->w * t->bytes_per_pixel;
+    size_t stride = a->row ? a->row : row;
+    if (stride < row || a->h > SIZE_MAX / stride) return -1;
+    size_t image = a->image ? a->image : stride * a->h;
+    if (depth > 1 && (image < (a->h - 1) * stride + row || depth > SIZE_MAX / image)) return -1;
+
+    size_t pitch = a->w * (stencil ? 8 : 4);
+    /* Batch whole slices when they fit, otherwise split a single slice into strips. */
+    size_t budget = stencil ? 256u << 10 : 64u << 10;
+    size_t rows = upload_rows(pitch, a->h, budget);
+    size_t slice = rows * pitch;
+    size_t layers = rows == a->h ? upload_rows(slice, depth, budget) : 1;
+    uint32_t local[256];
+    size_t bytes = layers * slice;
+    uint8_t *block = bytes <= sizeof local ? (uint8_t *)local : malloc(bytes);
+    if (!block) return -1;
+
+    struct io_args part = *a;
+    for (size_t z = 0; z < depth; z += layers) {
+        part.z = a->z + z;
+        part.d = depth - z < layers ? depth - z : layers;
+        for (size_t y = 0; y < a->h; y += rows) {
+            part.y = a->y + y;
+            part.h = a->h - y < rows ? a->h - y : rows;
+            for (size_t i = 0; i < part.d; ++i)
+                convert_rows(block + i * slice, a->data + (z + i) * image + y * stride,
+                             a->w, part.h, stride, stencil);
+            upload_region(t, &part, stencil ? GL_DEPTH_STENCIL : t->pixel_format,
+                          stencil ? GL_FLOAT_32_UNSIGNED_INT_24_8_REV : t->pixel_type, block);
+        }
+    }
+    if (bytes > sizeof local) free(block);
+    return 0;
+}
+
 static int job_texture_upload(void *p)
 {
     struct io_args *a = p;
     struct texture *t = texture_of(a->id);
     if (!t) return -1;
     if (t->block_bytes && !t->bytes_per_pixel) return upload_etc2(t, a);
-    size_t pixels = (size_t)a->w * a->h * (a->d ? a->d : 1);
-    uint8_t *swapped = NULL;
-    const uint8_t *data = a->data;
-    unsigned long row_pixels = t->bytes_per_pixel ? a->row / t->bytes_per_pixel : 0;
-    GLenum format=t->pixel_format, type=t->pixel_type;
-    if (t->format==253) {
-        if (pixels>SIZE_MAX/8) return -1;
-        swapped=calloc(pixels,8);
-        if (!swapped) return -1;
-        size_t stride=a->row ? a->row : a->w;
-        size_t image=a->image ? a->image : stride*a->h;
-        for (size_t z=0;z<(a->d?a->d:1);z++)
-            for (size_t y=0;y<a->h;y++)
-                for (size_t x=0;x<a->w;x++)
-                    ((uint32_t *)swapped)[2*((z*a->h+y)*a->w+x)+1]=data[z*image+y*stride+x];
-        data=swapped;
-        row_pixels=a->w;
-        format=GL_DEPTH_STENCIL;
-        type=GL_FLOAT_32_UNSIGNED_INT_24_8_REV;
-    } else if (t->block_bytes) {
-        swapped = malloc((size_t)a->w * a->h * 4 + 16);
-        if (!swapped) return -1;
-        if (!ios_pvrtc_decode(data, (unsigned)a->w, (unsigned)a->h, 4, 4, t->format < 164, swapped)) { free(swapped); return -1; }
-        data = swapped;
-        row_pixels = a->w;
-    } else if (t->swap_rb && t->bytes_per_pixel == 4) {
-        swapped = malloc(a->row * a->h * (a->d ? a->d : 1) + 16);
-        if (!swapped) return -1;
-        swap_rb_copy(swapped, data, (a->row / 4) * a->h * (a->d ? a->d : 1));
-        data = swapped;
-    }
     glBindTexture(t->target, t->gl);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)(row_pixels == a->w ? 0 : row_pixels));
-    glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, t->format!=253 && a->row && a->image ? (GLint)(a->image / a->row) : 0);
-    if (t->target == GL_TEXTURE_2D || t->target == GL_TEXTURE_CUBE_MAP)
-        glTexSubImage2D(face_target(t, a->slice), a->level, a->x, a->y, a->w, a->h, format, type, data);
-    else if (t->target == GL_TEXTURE_3D)
-        glTexSubImage3D(t->target, a->level, a->x, a->y, a->z, a->w, a->h, a->d ? a->d : 1, format, type, data);
-    else
-        glTexSubImage3D(t->target, a->level, a->x, a->y, a->slice, a->w, a->h, 1, format, type, data);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-    glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, 0);
-    free(swapped);
+    if (t->block_bytes) return upload_pvrtc(t, a);
+    if (t->format == 253 || t->swap_rb) return upload_converted(t, a);
+
+    /* This context is private. Only padded transfers need to override
+     * the default row and image lengths, and we reset them below. */
+    size_t row = a->row / t->bytes_per_pixel;
+    size_t height = t->target == GL_TEXTURE_3D && a->row ? a->image / a->row : 0;
+    if (row == a->w) row = 0;
+    if (height == a->h) height = 0;
+    if (row) glPixelStorei(GL_UNPACK_ROW_LENGTH, row);
+    if (height) glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, height);
+    upload_region(t, a, t->pixel_format, t->pixel_type, a->data);
+    if (row) glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    if (height) glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, 0);
     return 0;
 }
 
@@ -616,13 +781,25 @@ static int job_texture_read(void *p)
     struct io_args *a = p;
     struct texture *t = texture_of(a->id);
     if (!t || t->is_depth || t->has_stencil || t->block_bytes || t->target == GL_TEXTURE_3D) return -1;
+    if (t->swap_rb && (a->w > t->width || a->h > t->height ||
+                       (a->row && (a->row % 4 || a->row / 4 < a->w)))) return -1;
     glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
     attach_texture(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, t, (unsigned)a->level, (unsigned)a->slice);
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glPixelStorei(GL_PACK_ROW_LENGTH, t->bytes_per_pixel ? (GLint)(a->row / t->bytes_per_pixel) : 0);
-    glReadPixels(a->x, a->y, a->w, a->h, t->pixel_format, t->pixel_type, a->data);
-    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
-    if (t->swap_rb && t->bytes_per_pixel == 4) swap_rb_copy(a->data, a->data, (a->row / 4) * a->h);
+    /* BGRA8Unorm is backed by RGBA8. Keep the explicit swap for sRGB. */
+    bool direct_bgra = t->format == 80 && bgra_read;
+    size_t row_length = a->row / t->bytes_per_pixel;
+    if (row_length == a->w) row_length = 0;
+    if (row_length) glPixelStorei(GL_PACK_ROW_LENGTH, row_length);
+    glReadPixels(a->x, a->y, a->w, a->h, direct_bgra ? GL_BGRA_EXT : t->pixel_format,
+                 t->pixel_type, a->data);
+    if (row_length) glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    if (t->swap_rb && !direct_bgra) {
+        if (!row_length) luna_swap_rb(a->data, a->data, a->w * a->h);
+        else for (size_t y = 0; y < a->h; ++y) {
+            uint8_t *row = a->data + y * a->row;
+            luna_swap_rb(row, row, a->w);
+        }
+    }
     return 0;
 }
 
@@ -647,26 +824,26 @@ struct sampler_args { unsigned long id; struct ios_metal_sampler d; };
 static int job_sampler_create(void *p)
 {
     struct sampler_args *a = p;
-    struct sampler *s = calloc(1, sizeof *s);
-    if (!s) return -1;
-    glGenSamplers(1, &s->gl);
+    GLuint sampler = 0;
+    glGenSamplers(1, &sampler);
+    if (!sampler) return -1;
     const struct ios_metal_sampler *d = &a->d;
     GLenum minf;
     if (d->mip_filter == 0) minf = d->min_filter ? GL_LINEAR : GL_NEAREST;
     else if (d->mip_filter == 1) minf = d->min_filter ? GL_LINEAR_MIPMAP_NEAREST : GL_NEAREST_MIPMAP_NEAREST;
     else minf = d->min_filter ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_LINEAR;
-    glSamplerParameteri(s->gl, GL_TEXTURE_MIN_FILTER, minf);
-    glSamplerParameteri(s->gl, GL_TEXTURE_MAG_FILTER, d->mag_filter ? GL_LINEAR : GL_NEAREST);
-    glSamplerParameteri(s->gl, GL_TEXTURE_WRAP_S, wrap_mode(d->address_s));
-    glSamplerParameteri(s->gl, GL_TEXTURE_WRAP_T, wrap_mode(d->address_t));
-    glSamplerParameteri(s->gl, GL_TEXTURE_WRAP_R, wrap_mode(d->address_r));
-    glSamplerParameterf(s->gl, GL_TEXTURE_MIN_LOD, d->lod_min);
-    glSamplerParameterf(s->gl, GL_TEXTURE_MAX_LOD, d->lod_max > 0 ? d->lod_max : 1000.0f);
-    glSamplerParameteri(s->gl, GL_TEXTURE_COMPARE_MODE, d->compare ? GL_COMPARE_REF_TO_TEXTURE : GL_NONE);
-    glSamplerParameteri(s->gl, GL_TEXTURE_COMPARE_FUNC, compare_func(d->compare));
-    struct resource *r = resource_new(a->id, MTL_KIND_SAMPLER);
-    if (!r) { glDeleteSamplers(1, &s->gl); free(s); return -1; }
-    r->u.sampler = s;
+    glSamplerParameteri(sampler, GL_TEXTURE_MIN_FILTER, minf);
+    glSamplerParameteri(sampler, GL_TEXTURE_MAG_FILTER, d->mag_filter ? GL_LINEAR : GL_NEAREST);
+    glSamplerParameteri(sampler, GL_TEXTURE_WRAP_S, wrap_mode(d->address_s));
+    glSamplerParameteri(sampler, GL_TEXTURE_WRAP_T, wrap_mode(d->address_t));
+    glSamplerParameteri(sampler, GL_TEXTURE_WRAP_R, wrap_mode(d->address_r));
+    glSamplerParameterf(sampler, GL_TEXTURE_MIN_LOD, d->lod_min);
+    glSamplerParameterf(sampler, GL_TEXTURE_MAX_LOD, d->lod_max > 0 ? d->lod_max : 1000.0f);
+    glSamplerParameteri(sampler, GL_TEXTURE_COMPARE_MODE, d->compare ? GL_COMPARE_REF_TO_TEXTURE : GL_NONE);
+    glSamplerParameteri(sampler, GL_TEXTURE_COMPARE_FUNC, compare_func(d->compare));
+    union resource *r = resource_new(a->id, MTL_KIND_SAMPLER);
+    if (!r) { glDeleteSamplers(1, &sampler); return -1; }
+    r->sampler = sampler;
     return 0;
 }
 
@@ -675,16 +852,15 @@ struct library_args { unsigned long id; const char *source; size_t length; };
 static int job_library_create(void *p)
 {
     struct library_args *a = p;
-    struct library *l = calloc(1, sizeof *l);
+    if (a->length > SIZE_MAX - sizeof(struct library) - 1) return -1;
+    struct library *l = malloc(sizeof *l + a->length + 1);
     if (!l) return -1;
-    l->source = malloc(a->length + 1);
-    if (!l->source) { free(l); return -1; }
     memcpy(l->source, a->source, a->length);
     l->source[a->length] = 0;
     l->length = a->length;
-    struct resource *r = resource_new(a->id, MTL_KIND_LIBRARY);
-    if (!r) { free(l->source); free(l); return -1; }
-    r->u.library = l;
+    union resource *r = resource_new(a->id, MTL_KIND_LIBRARY);
+    if (!r) { free(l); return -1; }
+    r->library = l;
     return 0;
 }
 
@@ -709,38 +885,111 @@ static GLuint compile_shader(GLenum type, const char *source, const char *name)
 static int translate_library(struct library *, struct ios_metal_air, const char *, int,
                              struct msl_stage *, char *, size_t, struct ios_metal_pipeline *);
 
+/* Metal formats 1..27 are groups of two, three and four components.
+ * A zero stride in the decoded input denotes a constant attribute. */
+static struct vertex_input vertex_input(const struct ios_metal_vertex_attribute *attr,
+                                        const struct ios_metal_vertex_layout *layout)
+{
+    unsigned f = attr->format, bytes = 4;
+    struct vertex_input v = {.buffer=attr->buffer, .offset=attr->offset};
+    if (f >= 1 && f <= 27) {
+        static const GLenum types[] = {GL_UNSIGNED_BYTE, GL_BYTE, GL_UNSIGNED_BYTE, GL_BYTE,
+            GL_UNSIGNED_SHORT, GL_SHORT, GL_UNSIGNED_SHORT, GL_SHORT, GL_HALF_FLOAT};
+        v.type = types[(f-1)/3];
+        v.size = 2 + (f-1)%3;
+        v.normalized = (f >= 7 && f <= 12) || (f >= 19 && f <= 24);
+        bytes = v.size * (f <= 12 ? 1 : 2);
+    } else if (f == 40 || f == 41) {
+        v.type = f == 40 ? GL_INT_2_10_10_10_REV : GL_UNSIGNED_INT_2_10_10_10_REV;
+        v.size = 4;
+        v.normalized = true;
+    } else {
+        if (f < 28 || f > 39) f = 31;
+        v.type = f < 32 ? GL_FLOAT : f < 36 ? GL_INT : GL_UNSIGNED_INT;
+        v.integer = f >= 32;
+        v.size = 1 + f%4;
+        bytes = v.size * 4;
+    }
+    if (layout->step_function) v.stride = layout->stride ? layout->stride : bytes;
+    if (layout->step_function == 2) v.divisor = layout->step_rate ? layout->step_rate : 1;
+    return v;
+}
+
+static uint16_t blend_factor(unsigned f)
+{
+    static const uint16_t map[] = {GL_ZERO, GL_ONE, GL_SRC_COLOR, GL_ONE_MINUS_SRC_COLOR, GL_SRC_ALPHA,
+        GL_ONE_MINUS_SRC_ALPHA, GL_DST_COLOR, GL_ONE_MINUS_DST_COLOR, GL_DST_ALPHA, GL_ONE_MINUS_DST_ALPHA,
+        GL_SRC_ALPHA_SATURATE, GL_CONSTANT_COLOR, GL_ONE_MINUS_CONSTANT_COLOR, GL_CONSTANT_ALPHA,
+        GL_ONE_MINUS_CONSTANT_ALPHA};
+    return f < sizeof map / sizeof *map ? map[f] : GL_ONE;
+}
+
+static uint16_t blend_op(unsigned o)
+{
+    static const uint16_t map[] = {GL_FUNC_ADD, GL_FUNC_SUBTRACT, GL_FUNC_REVERSE_SUBTRACT, GL_MIN, GL_MAX};
+    return o < 5 ? map[o] : GL_FUNC_ADD;
+}
+
+/* Keep only draw-time state after translation, including any blend
+ * changes made by the AIR translator. */
+static void prepare_pipeline(struct pipeline *pl, const struct ios_metal_pipeline *desc)
+{
+    pl->depth = desc->depth_format != 0;
+    pl->stencil = desc->stencil_format != 0;
+    pl->rasterization = desc->rasterization != 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        const struct ios_metal_attachment_blend *b = &desc->color[i];
+        struct blend_state *state = &pl->color[i];
+        *state = (struct blend_state){.write_mask = b->write_mask & 15, .enabled = !!b->blending};
+        if (!state->enabled) continue;
+        state->rgb_op = blend_op(b->rgb_op);
+        state->alpha_op = blend_op(b->alpha_op);
+        state->src_rgb = blend_factor(b->src_rgb);
+        state->dst_rgb = blend_factor(b->dst_rgb);
+        state->src_alpha = blend_factor(b->src_alpha);
+        state->dst_alpha = blend_factor(b->dst_alpha);
+    }
+    memcpy(pl->vertex_name, desc->vertex_name, sizeof pl->vertex_name);
+    pl->instance_buffers = 0;
+    pl->attributes = 0;
+    pl->vertex_buffers = 0;
+    for (unsigned i = 0; i < 16; ++i) {
+        const struct ios_metal_vertex_attribute *attr = &desc->attribute[i];
+        if (!attr->format || attr->buffer >= 31) continue;
+        pl->input[i] = vertex_input(attr, &desc->layout[attr->buffer]);
+        if (pl->input[i].divisor) pl->instance_buffers |= 1u << attr->buffer;
+        pl->attributes |= 1u << i;
+        pl->vertex_buffers |= 1u << attr->buffer;
+    }
+}
+
 struct pipeline_args { unsigned long id; const struct ios_metal_pipeline *desc; };
 
 static int job_pipeline_create(void *p)
 {
     struct pipeline_args *a = p;
-    struct resource *vl = resource_at(a->desc->vertex_library, MTL_KIND_LIBRARY);
-    struct resource *fl = a->desc->fragment_library ? resource_at(a->desc->fragment_library, MTL_KIND_LIBRARY) : NULL;
+    union resource *vl = resource_at(a->desc->vertex_library, MTL_KIND_LIBRARY);
+    union resource *fl = a->desc->fragment_library ? resource_at(a->desc->fragment_library, MTL_KIND_LIBRARY) : NULL;
     if (!vl) { fprintf(stderr, "[metal-gl] pipeline: vertex library %llu is unknown (fragment %llu)\n", (unsigned long long)a->desc->vertex_library, (unsigned long long)a->desc->fragment_library); return -1; }
     struct pipeline *pl = calloc(1, sizeof *pl);
     if (!pl) return -1;
-    pl->desc = *a->desc;
+    struct ios_metal_pipeline desc = *a->desc;
+    struct msl_stage stages[2] = {0};
     char error[256] = "";
-    if (translate_library(vl->u.library, a->desc->vertex_air, a->desc->vertex_name, 1, &pl->vertex, error, sizeof error, &pl->desc) ||
-        (fl && translate_library(fl->u.library, a->desc->fragment_air, a->desc->fragment_name, 0, &pl->fragment, error, sizeof error, &pl->desc))) {
+    if (translate_library(vl->library, a->desc->vertex_air, a->desc->vertex_name, 1, &stages[0], error, sizeof error, &desc) ||
+        (fl && translate_library(fl->library, a->desc->fragment_air, a->desc->fragment_name, 0, &stages[1], error, sizeof error, &desc))) {
         fprintf(stderr, "[metal-gl] shader translation of %s/%s failed: %s\n", a->desc->vertex_name,
                 a->desc->fragment_name, error);
-        if (getenv("LUNARIA_TRACE_METAL")) fprintf(stderr, "---- vertex library\n%s\n---- fragment library\n%s\n----\n", vl->u.library->source, fl ? fl->u.library->source : "");
-        msl_stage_free(&pl->vertex);
-        msl_stage_free(&pl->fragment);
-        free(pl);
-        return -1;
+        if (getenv("LUNARIA_TRACE_METAL")) fprintf(stderr, "---- vertex library\n%s\n---- fragment library\n%s\n----\n", vl->library->source, fl ? fl->library->source : "");
+        goto fail;
     }
-    GLuint vs = compile_shader(GL_VERTEX_SHADER, pl->vertex.glsl, a->desc->vertex_name);
-    GLuint fs = fl ? compile_shader(GL_FRAGMENT_SHADER, pl->fragment.glsl, a->desc->fragment_name) :
+    GLuint vs = compile_shader(GL_VERTEX_SHADER, stages[0].glsl, a->desc->vertex_name);
+    GLuint fs = fl ? compile_shader(GL_FRAGMENT_SHADER, stages[1].glsl, a->desc->fragment_name) :
                      compile_shader(GL_FRAGMENT_SHADER, "#version 320 es\nprecision mediump float;\nvoid main(){}\n", "empty");
     if (!vs || !fs) {
         if (vs) glDeleteShader(vs);
         if (fs) glDeleteShader(fs);
-        msl_stage_free(&pl->vertex);
-        msl_stage_free(&pl->fragment);
-        free(pl);
-        return -1;
+        goto fail;
     }
     pl->program = glCreateProgram();
     glAttachShader(pl->program, vs);
@@ -748,32 +997,55 @@ static int job_pipeline_create(void *p)
     glLinkProgram(pl->program);
     GLint ok = 0;
     glGetProgramiv(pl->program, GL_LINK_STATUS, &ok);
+    glDetachShader(pl->program, vs);
+    glDetachShader(pl->program, fs);
     glDeleteShader(vs);
     glDeleteShader(fs);
     if (!ok) {
         char log[2048];
         glGetProgramInfoLog(pl->program, sizeof log, NULL, log);
         fprintf(stderr, "[metal-gl] link of %s/%s failed:\n%s\n", a->desc->vertex_name, a->desc->fragment_name, log);
-        glDeleteProgram(pl->program);
-        msl_stage_free(&pl->vertex);
-        msl_stage_free(&pl->fragment);
-        free(pl);
-        return -1;
+        goto fail;
     }
     /* Texture units are fixed by the translation: sampler uniforms are set once. */
     glUseProgram(pl->program);
     for (int s = 0; s < 2; s++) {
-        struct msl_stage *st = s ? &pl->fragment : &pl->vertex;
+        const struct msl_stage *st = &stages[s];
+        struct stage_bindings *bindings = s ? &pl->fragment : &pl->vertex;
+        for (int i = 0; i < st->nbuf; ++i) {
+            unsigned slot = s * 8 + st->buf[i].index;
+            pl->constant_slots |= 1u << slot;
+            pl->constant_size[slot] = st->buf[i].size;
+        }
         for (int i = 0; i < st->ntex; i++) {
-            GLint loc = glGetUniformLocation(pl->program, st->tex[i].name);
-            if (loc >= 0) glUniform1i(loc, s * 16 + st->tex[i].index);
+            const struct msl_tex *t = &st->tex[i];
+            GLint loc = glGetUniformLocation(pl->program, t->name);
+            if (loc < 0) continue;
+            glUniform1i(loc, s * 16 + t->index);
+            bindings->tex[bindings->ntex++] = (struct texture_binding){t->index, t->sampler, t->target};
         }
     }
-    struct resource *r = resource_new(a->id, MTL_KIND_PIPELINE);
-    if (!r) { glDeleteProgram(pl->program); free(pl); return -1; }
-    r->u.pipeline = pl;
+    prepare_pipeline(pl, &desc);
+    union resource *r = resource_new(a->id, MTL_KIND_PIPELINE);
+    if (!r) goto fail;
+    free(stages[0].glsl);
+    free(stages[1].glsl);
+    r->pipeline = pl;
     TRACE("pipeline %lu %s/%s ok\n", a->id, a->desc->vertex_name, a->desc->fragment_name);
     return 0;
+
+fail:
+    if (pl->program) glDeleteProgram(pl->program);
+    free(stages[0].glsl);
+    free(stages[1].glsl);
+    free(pl);
+    return -1;
+}
+
+static uint16_t stencil_op(unsigned o)
+{
+    static const uint16_t map[] = {GL_KEEP, GL_ZERO, GL_REPLACE, GL_INCR, GL_DECR, GL_INVERT, GL_INCR_WRAP, GL_DECR_WRAP};
+    return o < 8 ? map[o] : GL_KEEP;
 }
 
 struct depthstencil_args { unsigned long id; const struct ios_metal_depthstencil *desc; };
@@ -781,12 +1053,23 @@ struct depthstencil_args { unsigned long id; const struct ios_metal_depthstencil
 static int job_depthstencil_create(void *p)
 {
     struct depthstencil_args *a = p;
-    struct depthstencil *d = calloc(1, sizeof *d);
+    const struct ios_metal_depthstencil *desc = a->desc;
+    unsigned faces = desc->stencil_enabled ? 2 : 0;
+    struct depthstencil *d = malloc(sizeof *d + faces * sizeof *d->face);
     if (!d) return -1;
-    d->desc = *a->desc;
-    struct resource *r = resource_new(a->id, MTL_KIND_DEPTHSTENCIL);
+    d->depth_write = desc->depth_write != 0;
+    d->depth_func = desc->depth_compare == 7 && !d->depth_write ? 0 : compare_func(desc->depth_compare);
+    d->stencil_enabled = faces != 0;
+    for (unsigned i = 0; i < faces; ++i) {
+        const struct ios_metal_stencil *f = i ? &desc->back : &desc->front;
+        d->face[i] = (struct stencil_face){
+            compare_func(f->compare), stencil_op(f->fail), stencil_op(f->depth_fail),
+            stencil_op(f->depth_pass), f->read_mask, f->write_mask
+        };
+    }
+    union resource *r = resource_new(a->id, MTL_KIND_DEPTHSTENCIL);
     if (!r) { free(d); return -1; }
-    r->u.depthstencil = d;
+    r->depthstencil = d;
     return 0;
 }
 
@@ -795,68 +1078,52 @@ struct release_args { unsigned long kind, id; };
 static int job_release(void *p)
 {
     struct release_args *a = p;
-    struct resource *r = resource_at(a->id, (int)a->kind);
-    if (!r) return 0;
-    switch (r->kind) {
-    case MTL_KIND_TEXTURE: glDeleteTextures(1, &r->u.texture->gl); free(r->u.texture); break;
-    case MTL_KIND_SAMPLER: glDeleteSamplers(1, &r->u.sampler->gl); free(r->u.sampler); break;
-    case MTL_KIND_LIBRARY: free(r->u.library->source); free(r->u.library); break;
+    union resource r;
+    if (!resource_remove(a->id, a->kind, &r)) return 0;
+    switch (a->kind) {
+    case MTL_KIND_TEXTURE: glDeleteTextures(1, &r.texture->gl); free(r.texture); break;
+    case MTL_KIND_SAMPLER: glDeleteSamplers(1, &r.sampler); break;
+    case MTL_KIND_LIBRARY: free(r.library); break;
     case MTL_KIND_PIPELINE:
-        glDeleteProgram(r->u.pipeline->program);
-        msl_stage_free(&r->u.pipeline->vertex);
-        msl_stage_free(&r->u.pipeline->fragment);
-        free(r->u.pipeline);
+        glDeleteProgram(r.pipeline->program);
+        free(r.pipeline);
         break;
-    case MTL_KIND_DEPTHSTENCIL: free(r->u.depthstencil); break;
+    case MTL_KIND_DEPTHSTENCIL: free(r.depthstencil); break;
     }
-    r->kind = 0;
     return 0;
 }
 
 /* ---- command execution --------------------------------------------------------------------------------------- */
 
-struct vertex_binding { const void *contents; size_t offset, length; };
-struct stage_buffer { const void *contents; size_t offset, length; const uint8_t *bytes; };
+/* Inline bytes live in the command stream. Guest buffer contents remain mutable. */
+struct stage_buffer {
+    const void *contents;
+    size_t offset;
+    uint64_t length : 63, inline_bytes : 1;
+};
+
+/* Vertex slots occupy bits 0..15, fragment slots 16..31. */
+struct binding_set {
+    unsigned long id[32];
+    uint32_t valid;
+};
 
 static struct {
     struct pipeline *pipeline;
     struct depthstencil *depthstencil;
-    struct vertex_binding vertex[31];
     struct stage_buffer buffer[2][31];
-    unsigned long texture[2][16], sampler[2][16];
-    int has_viewport;
-    double viewport[6];
-    unsigned long scissor[4];
-    int has_scissor;
-    unsigned cull, winding;
+    struct binding_set texture, sampler;
+    const struct pipeline *applied_pipeline;
+    uint16_t valid_constants;
+    bool depth_applied, vertices_applied;
+    uint8_t changed_refs;
+    unsigned base_instance, vertex_limit, instance_limit;
+    bool scissor_enabled;
     unsigned stencil_ref[2];
-    int in_pass, separate_aspects;
-    unsigned pass_width, pass_height;
-    unsigned color_count;
-    struct ios_metal_pass pass;
-    struct texture *color_texture[4];
+    bool separate_aspects;
+    unsigned colors;
+    const struct ios_metal_pass *pass, *attachments;
 } cs;
-
-static GLenum blend_factor(unsigned f)
-{
-    static const GLenum map[] = {GL_ZERO, GL_ONE, GL_SRC_COLOR, GL_ONE_MINUS_SRC_COLOR, GL_SRC_ALPHA,
-        GL_ONE_MINUS_SRC_ALPHA, GL_DST_COLOR, GL_ONE_MINUS_DST_COLOR, GL_DST_ALPHA, GL_ONE_MINUS_DST_ALPHA,
-        GL_SRC_ALPHA_SATURATE, GL_CONSTANT_COLOR, GL_ONE_MINUS_CONSTANT_COLOR, GL_CONSTANT_ALPHA,
-        GL_ONE_MINUS_CONSTANT_ALPHA};
-    return f < sizeof map / sizeof *map ? map[f] : GL_ONE;
-}
-
-static GLenum blend_op(unsigned o)
-{
-    static const GLenum map[] = {GL_FUNC_ADD, GL_FUNC_SUBTRACT, GL_FUNC_REVERSE_SUBTRACT, GL_MIN, GL_MAX};
-    return o < 5 ? map[o] : GL_FUNC_ADD;
-}
-
-static GLenum stencil_op(unsigned o)
-{
-    static const GLenum map[] = {GL_KEEP, GL_ZERO, GL_REPLACE, GL_INCR, GL_DECR, GL_INVERT, GL_INCR_WRAP, GL_DECR_WRAP};
-    return o < 8 ? map[o] : GL_KEEP;
-}
 
 static double bits_double(uint64_t w) { double d; memcpy(&d, &w, 8); return d; }
 
@@ -878,31 +1145,47 @@ static void copy_pass_aspect(struct texture *t, GLenum mask, int store)
 
 static void pass_begin(const struct ios_metal_pass *pass)
 {
-    cs.pass = *pass;
-    cs.in_pass = 1;
-    cs.has_viewport = cs.has_scissor = 0;
+    /* Command words remain valid until the synchronous submission ends. */
+    cs.pass = pass;
+    cs.scissor_enabled = false;
     cs.pipeline = NULL;
+    cs.applied_pipeline = NULL; /* The pass resets color masks before clearing. */
     cs.depthstencil = NULL;
-    cs.cull = 0;
-    cs.winding = 0;
-    cs.pass_width = cs.pass_height = 0;
+    cs.stencil_ref[0] = cs.stencil_ref[1] = 0;
+    unsigned pass_width = 0, pass_height = 0, colors = 0, integers = 0;
+    /* Resources cannot be replaced during this synchronous command list. */
+    const struct ios_metal_pass *previous = cs.attachments;
+    cs.attachments = pass;
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     GLenum draws[4] = {GL_NONE, GL_NONE, GL_NONE, GL_NONE};
-    cs.color_count = 0;
-    for (int i = 0; i < 4; i++) {
+    for (unsigned i = 0; i < 4; i++) {
         const struct ios_metal_pass_color *c = &pass->color[i];
+        const struct ios_metal_pass_color *old = previous ? &previous->color[i] : NULL;
         struct texture *t = texture_of(c->texture);
-        cs.color_texture[i] = t;
-        if (!t) { glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D, 0, 0); continue; }
-        attach_texture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, t, (unsigned)c->level, (unsigned)c->slice);
+        if (!t) {
+            if (!old || (cs.colors & (1u << i)))
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D, 0, 0);
+            continue;
+        }
+        if (!old || old->texture != c->texture || old->level != c->level || old->slice != c->slice)
+            attach_texture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, t, (unsigned)c->level, (unsigned)c->slice);
         draws[i] = GL_COLOR_ATTACHMENT0 + i;
-        cs.color_count = i + 1;
-        if (!cs.pass_width) { cs.pass_width = t->width >> c->level ? t->width >> c->level : 1; cs.pass_height = t->height >> c->level ? t->height >> c->level : 1; }
+        colors |= 1u << i;
+        if (t->is_integer) integers |= 1u << i;
+        if (!pass_width) {
+            pass_width = t->width >> c->level;
+            pass_height = t->height >> c->level;
+            if (!pass_width) pass_width = 1;
+            if (!pass_height) pass_height = 1;
+        }
     }
-    glDrawBuffers(4, draws);
+    if (!previous || colors != cs.colors) glDrawBuffers(4, draws);
+    cs.colors = colors;
     struct texture *dt = texture_of(pass->depth_texture), *st = texture_of(pass->stencil_texture);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
-    cs.separate_aspects=dt && st && dt!=st;
+    bool changed = !previous || previous->depth_texture != pass->depth_texture ||
+                   previous->stencil_texture != pass->stencil_texture;
+    if (changed) glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+    cs.separate_aspects = dt && st && dt != st;
     if (cs.separate_aspects) {
         unsigned width=dt->width<st->width ? dt->width : st->width;
         unsigned height=dt->height<st->height ? dt->height : st->height;
@@ -913,30 +1196,34 @@ static void pass_begin(const struct ios_metal_pass *pass)
             else glRenderbufferStorage(GL_RENDERBUFFER,GL_DEPTH32F_STENCIL8,width,height);
             packed_width=width; packed_height=height; packed_samples=dt->samples;
         }
-        glFramebufferRenderbuffer(GL_FRAMEBUFFER,GL_DEPTH_STENCIL_ATTACHMENT,GL_RENDERBUFFER,packed_ds);
+        if (changed) glFramebufferRenderbuffer(GL_FRAMEBUFFER,GL_DEPTH_STENCIL_ATTACHMENT,GL_RENDERBUFFER,packed_ds);
         if (pass->depth_load==1) copy_pass_aspect(dt,GL_DEPTH_BUFFER_BIT,0);
         if (pass->stencil_load==1) copy_pass_aspect(st,GL_STENCIL_BUFFER_BIT,0);
-        if (!cs.pass_width) { cs.pass_width=width; cs.pass_height=height; }
+        if (!pass_width) { pass_width=width; pass_height=height; }
     } else if (dt) {
-        attach_texture(GL_FRAMEBUFFER, dt->has_stencil ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT, dt, 0, 0);
-        if (!cs.pass_width) { cs.pass_width = dt->width; cs.pass_height = dt->height; }
+        if (changed) attach_texture(GL_FRAMEBUFFER, dt->has_stencil ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT, dt, 0, 0);
+        if (!pass_width) { pass_width = dt->width; pass_height = dt->height; }
     }
     if (st && !dt) {
-        attach_texture(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, st, 0, 0);
-        if (!cs.pass_width) { cs.pass_width = st->width; cs.pass_height = st->height; }
+        if (changed) attach_texture(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, st, 0, 0);
+        if (!pass_width) { pass_width = st->width; pass_height = st->height; }
     }
     TRACE("pass color %llu depth %llu stencil %llu %ux%u status %#x\n",
           (unsigned long long)pass->color[0].texture,(unsigned long long)pass->depth_texture,
-          (unsigned long long)pass->stencil_texture,cs.pass_width,cs.pass_height,glCheckFramebufferStatus(GL_FRAMEBUFFER));
+          (unsigned long long)pass->stencil_texture,pass_width,pass_height,glCheckFramebufferStatus(GL_FRAMEBUFFER));
     glDisable(GL_SCISSOR_TEST);
-    glViewport(0, 0, cs.pass_width, cs.pass_height);
+    glViewport(0, 0, pass_width, pass_height);
+    glDepthRangef(0, 1);
+    glDisable(GL_CULL_FACE);
+    /* Metal defaults to clockwise, with Y flipped by the vertex shader. */
+    glFrontFace(GL_CCW);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glDepthMask(GL_TRUE);
     glStencilMask(0xff);
     for (int i = 0; i < 4; i++) {
         const struct ios_metal_pass_color *c = &pass->color[i];
-        if (!cs.color_texture[i] || c->load != 2) continue;
-        if (cs.color_texture[i]->is_integer) {
+        if (!(colors & (1u << i)) || c->load != 2) continue;
+        if (integers & (1u << i)) {
             GLuint v[4] = {(GLuint)c->clear[0], (GLuint)c->clear[1], (GLuint)c->clear[2], (GLuint)c->clear[3]};
             glClearBufferuiv(GL_COLOR, i, v);
         } else {
@@ -954,26 +1241,34 @@ static void pass_begin(const struct ios_metal_pass *pass)
     }
 }
 
+/* Both private FBOs keep the default colour attachment zero selected. */
+static void bind_blit_targets(struct texture *src, unsigned level, unsigned slice,
+                              struct texture *dst, unsigned dst_level, unsigned dst_slice)
+{
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, resolve_fbo_read);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, resolve_fbo_draw);
+    attach_texture(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, src, level, slice);
+    attach_texture(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, dst, dst_level, dst_slice);
+    glDisable(GL_SCISSOR_TEST);
+}
+
 static void pass_end(void)
 {
-    if (!cs.in_pass) return;
-    cs.in_pass = 0;
+    const struct ios_metal_pass *pass = cs.pass;
+    if (!pass) return;
+    cs.pass = NULL;
     if (cs.separate_aspects) {
-        if (cs.pass.depth_store==1 || cs.pass.depth_store==3)
-            copy_pass_aspect(texture_of(cs.pass.depth_texture),GL_DEPTH_BUFFER_BIT,1);
-        if (cs.pass.stencil_store==1 || cs.pass.stencil_store==3)
-            copy_pass_aspect(texture_of(cs.pass.stencil_texture),GL_STENCIL_BUFFER_BIT,1);
+        if (pass->depth_store==1 || pass->depth_store==3)
+            copy_pass_aspect(texture_of(pass->depth_texture),GL_DEPTH_BUFFER_BIT,1);
+        if (pass->stencil_store==1 || pass->stencil_store==3)
+            copy_pass_aspect(texture_of(pass->stencil_texture),GL_STENCIL_BUFFER_BIT,1);
     }
     for (int i = 0; i < 4; i++) {
-        const struct ios_metal_pass_color *c = &cs.pass.color[i];
-        struct texture *src = cs.color_texture[i], *dst = texture_of(c->resolve);
-        if (!src || !dst || c->resolve == c->texture) continue;
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, resolve_fbo_read);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, resolve_fbo_draw);
-        attach_texture(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, src, (unsigned)c->level, (unsigned)c->slice);
-        attach_texture(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, dst, 0, 0);
-        glReadBuffer(GL_COLOR_ATTACHMENT0);
-        glDisable(GL_SCISSOR_TEST);
+        const struct ios_metal_pass_color *c = &pass->color[i];
+        if (!c->resolve || c->resolve == c->texture) continue;
+        struct texture *src = texture_of(c->texture), *dst = texture_of(c->resolve);
+        if (!src || !dst) continue;
+        bind_blit_targets(src, c->level, c->slice, dst, 0, 0);
         glBlitFramebuffer(0, 0, src->width, src->height, 0, 0, dst->width, dst->height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     }
 }
@@ -984,207 +1279,318 @@ static GLenum primitive(unsigned p)
     return p < 5 ? map[p] : GL_TRIANGLES;
 }
 
-static void apply_fixed_state(struct pipeline *pl)
+static void apply_pipeline(const struct pipeline *pl)
 {
-    const struct ios_metal_pipeline *d = &pl->desc;
-    for (unsigned i = 0; i < 4; i++) {
-        const struct ios_metal_attachment_blend *b = &d->color[i];
-        if (!cs.color_texture[i]) continue;
-        glColorMaski(i, !!(b->write_mask & 8), !!(b->write_mask & 4), !!(b->write_mask & 2), !!(b->write_mask & 1));
-        if (b->blending) {
-            glEnablei(GL_BLEND, i);
-            glBlendEquationSeparatei(i, blend_op(b->rgb_op), blend_op(b->alpha_op));
-            glBlendFuncSeparatei(i, blend_factor(b->src_rgb), blend_factor(b->dst_rgb),
-                                 blend_factor(b->src_alpha), blend_factor(b->dst_alpha));
-        } else glDisablei(GL_BLEND, i);
-    }
-}
-
-static void apply_draw_state(struct pipeline *pl)
-{
-    apply_fixed_state(pl);
+    const struct pipeline *prev = cs.applied_pipeline;
+    if (prev == pl) return;
+    if (!prev || prev->depth != pl->depth || prev->stencil != pl->stencil) cs.depth_applied = false;
     glUseProgram(pl->program);
-    /* Metal's front face is clockwise by default and y is flipped in the vertex shader. */
-    glFrontFace(cs.winding == 0 ? GL_CCW : GL_CW);
-    if (cs.cull == 0) glDisable(GL_CULL_FACE);
-    else { glEnable(GL_CULL_FACE); glCullFace(cs.cull == 1 ? GL_FRONT : GL_BACK); }
-    if (cs.has_viewport) {
-        glViewport((GLint)cs.viewport[0], (GLint)cs.viewport[1], (GLsizei)cs.viewport[2], (GLsizei)cs.viewport[3]);
-        glDepthRangef((float)cs.viewport[4], (float)cs.viewport[5]);
+    for (unsigned mask = cs.colors; mask; mask &= mask - 1) {
+        unsigned i = __builtin_ctz(mask);
+        const struct blend_state *b = &pl->color[i];
+        const struct blend_state *old = prev ? &prev->color[i] : NULL;
+        if (old && !memcmp(old, b, sizeof *b)) continue;
+        if (!old || old->write_mask != b->write_mask)
+            glColorMaski(i, !!(b->write_mask & 8), !!(b->write_mask & 4), !!(b->write_mask & 2), !!(b->write_mask & 1));
+        if (!old || old->enabled != b->enabled) {
+            if (b->enabled) glEnablei(GL_BLEND, i);
+            else glDisablei(GL_BLEND, i);
+        }
+        if (b->enabled) {
+            glBlendEquationSeparatei(i, b->rgb_op, b->alpha_op);
+            glBlendFuncSeparatei(i, b->src_rgb, b->dst_rgb, b->src_alpha, b->dst_alpha);
+        }
     }
-    if (cs.has_scissor) {
-        glEnable(GL_SCISSOR_TEST);
-        glScissor((GLint)cs.scissor[0], (GLint)cs.scissor[1], (GLsizei)cs.scissor[2], (GLsizei)cs.scissor[3]);
-    } else glDisable(GL_SCISSOR_TEST);
-    if (cs.depthstencil) {
-        const struct ios_metal_depthstencil *d = &cs.depthstencil->desc;
-        int has_depth = pl->desc.depth_format != 0;
-        if (has_depth && (d->depth_compare != 7 || d->depth_write)) {
+    cs.applied_pipeline = pl;
+}
+
+static void set_stencil_refs(const uint64_t *w)
+{
+    for (unsigned i = 0; i < 2; ++i) {
+        if (cs.stencil_ref[i] == (unsigned)w[i]) continue;
+        cs.stencil_ref[i] = (unsigned)w[i];
+        cs.changed_refs |= 1u << i;
+    }
+}
+
+static void apply_depth_stencil(const struct pipeline *pl)
+{
+    const struct depthstencil *d = cs.depthstencil;
+    bool stencil = d && d->stencil_enabled && pl->stencil;
+    if (!cs.depth_applied) {
+        if (d && d->depth_func && pl->depth) {
             glEnable(GL_DEPTH_TEST);
-            glDepthFunc(compare_func(d->depth_compare));
+            glDepthFunc(d->depth_func);
         } else glDisable(GL_DEPTH_TEST);
-        glDepthMask(d->depth_write && has_depth);
-        if (d->stencil_enabled && pl->desc.stencil_format) {
-            glEnable(GL_STENCIL_TEST);
-            glStencilFuncSeparate(GL_FRONT, compare_func(d->front.compare), cs.stencil_ref[0], d->front.read_mask);
-            glStencilOpSeparate(GL_FRONT, stencil_op(d->front.fail), stencil_op(d->front.depth_fail), stencil_op(d->front.depth_pass));
-            glStencilMaskSeparate(GL_FRONT, d->front.write_mask);
-            glStencilFuncSeparate(GL_BACK, compare_func(d->back.compare), cs.stencil_ref[1], d->back.read_mask);
-            glStencilOpSeparate(GL_BACK, stencil_op(d->back.fail), stencil_op(d->back.depth_fail), stencil_op(d->back.depth_pass));
-            glStencilMaskSeparate(GL_BACK, d->back.write_mask);
-        } else glDisable(GL_STENCIL_TEST);
-    } else {
-        glDisable(GL_DEPTH_TEST);
-        glDepthMask(GL_FALSE);
-        glDisable(GL_STENCIL_TEST);
+        glDepthMask(d && d->depth_write && pl->depth);
+        if (stencil) glEnable(GL_STENCIL_TEST);
+        else glDisable(GL_STENCIL_TEST);
     }
-}
-
-/* Constant buffers are bound as SSBOs over a copy in the stream buffer. */
-static void bind_stage_buffers(struct pipeline *pl)
-{
-    for (int s = 0; s < 2; s++) {
-        struct msl_stage *st = s ? &pl->fragment : &pl->vertex;
-        for (int i = 0; i < st->nbuf; i++) {
-            const struct stage_buffer *b = &cs.buffer[s][st->buf[i].index];
-            size_t size = st->buf[i].size;
-            if (!size) { /* a pointer parameter: the whole bound range, up to 1 MiB */
-                const struct stage_buffer *sb = &cs.buffer[s][st->buf[i].index];
-                size = sb->bytes ? sb->length : (sb->length > sb->offset ? sb->length - sb->offset : 0);
-                if (size > (1u << 20)) size = 1u << 20;
-                size = (size + 15) & ~(size_t)15;
-                if (!size) size = 16;
+    if (stencil) {
+        for (unsigned i = 0; i < 2; ++i) {
+            GLenum side = i ? GL_BACK : GL_FRONT;
+            const struct stencil_face *f = &d->face[i];
+            if (!cs.depth_applied) {
+                glStencilOpSeparate(side, f->fail, f->depth_fail, f->depth_pass);
+                glStencilMaskSeparate(side, f->write_mask);
             }
-            const void *data = b->bytes ? (const void *)b->bytes : (b->contents ? (const uint8_t *)b->contents + b->offset : NULL);
-            size_t available = b->bytes ? b->length : (b->length > b->offset ? b->length - b->offset : 0);
-            uint8_t scratch[1024];
-            if (!data) { memset(scratch, 0, sizeof scratch); data = scratch; available = size < sizeof scratch ? size : sizeof scratch; }
-            uint8_t *copy = NULL;
-            if (available < size) {
-                copy = calloc(1, size);
-                if (!copy) continue;
-                memcpy(copy, data, available);
-                data = copy;
-            }
-            size_t at = ring_put(data, size);
-            free(copy);
-            if (at == (size_t)-1) continue;
-            glBindBufferRange(GL_SHADER_STORAGE_BUFFER, s * 8 + st->buf[i].index, ring_buffer, at, size);
+            if (!cs.depth_applied || (cs.changed_refs & (1u << i)))
+                glStencilFuncSeparate(side, f->compare, cs.stencil_ref[i], f->read_mask);
         }
     }
+    cs.changed_refs = 0;
+    cs.depth_applied = true;
 }
 
-static void bind_textures(struct pipeline *pl)
+struct draw_binding {
+    const uint8_t *data;
+    uint32_t available, size, offset, slots; /* All ranges fit in RING_BYTES. */
+};
+
+/* Both translators emit read-only SSBOs. Share identical ranges only
+ * within this draw, including the length of any zero-filled tail. */
+static bool pack_binding(struct draw_binding *bindings, unsigned *count, size_t *total,
+                         const struct stage_buffer *b, size_t size, unsigned slot)
 {
+    const uint8_t *data = b->contents;
+    size_t offset = b->inline_bytes ? 0 : b->offset;
+    size_t available = data && offset < b->length ? b->length - offset : 0;
+    if (!size) {
+        /* Pointer parameters cover the bound range, capped at 1 MiB. */
+        size = available > (1u << 20) ? 1u << 20 : available;
+        size = size ? (size + 15) & ~(size_t)15 : 16;
+    }
+    if (available > size) available = size;
+    data = available ? data + offset : NULL;
+    for (unsigned i = 0; i < *count; ++i) {
+        struct draw_binding *prev = &bindings[i];
+        if (prev->data == data && prev->size == size && prev->available == available) {
+            prev->slots |= 1u << slot;
+            return true;
+        }
+    }
+    size_t at = (*total + storage_mask) & ~storage_mask;
+    if (at > RING_BYTES || size > RING_BYTES - at) return false;
+    bindings[(*count)++] = (struct draw_binding){data, available, size, at, 1u << slot};
+    *total = at + size;
+    return true;
+}
+
+/* Pack both shader stages and optional indices into one GL transfer. */
+static size_t upload_draw(struct pipeline *pl, const void *indices, size_t index_bytes)
+{
+    if (index_bytes > RING_BYTES || (index_bytes && !indices)) return SIZE_MAX;
+    if (cs.valid_constants == pl->constant_slots && !index_bytes) return 0;
+    struct draw_binding bindings[16];
+    unsigned count, reusable;
+    size_t next, total, bytes;
+    for (;;) {
+        count = total = 0;
+        reusable = cs.valid_constants;
+        /* Slots 0..7 are vertex constants, 8..15 are fragment constants.
+         * Guest memory can change between draws. Inline command bytes cannot. */
+        for (unsigned pending = pl->constant_slots & ~cs.valid_constants; pending; pending &= pending - 1) {
+            unsigned slot = __builtin_ctz(pending);
+            const struct stage_buffer *b = &cs.buffer[slot / 8][slot % 8];
+            if (!b->contents || b->inline_bytes) reusable |= 1u << slot;
+            if (!pack_binding(bindings, &count, &total, b, pl->constant_size[slot], slot))
+                return SIZE_MAX;
+        }
+        if (index_bytes) total = (total + 3) & ~(size_t)3;
+        if (index_bytes > RING_BYTES - total) return SIZE_MAX;
+        bytes = total + index_bytes;
+        size_t mask = count ? storage_mask : 3;
+        next = (ring_head + mask) & ~mask;
+        if (!cs.valid_constants || next + bytes <= ring_size) break;
+        /* Orphaning discards every cached range. Repack once with all slots. */
+        cs.valid_constants = 0;
+    }
+    size_t at = ring_reserve(next, bytes);
+    if (!count) {
+        glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, at, index_bytes, indices);
+        return at;
+    }
+    uint8_t *dst = glMapBufferRange(GL_ELEMENT_ARRAY_BUFFER, at, bytes,
+                                   GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
+    if (!dst) return SIZE_MAX;
+    for (unsigned i = 0; i < count; ++i) {
+        const struct draw_binding *b = &bindings[i];
+        uint8_t *out = dst + b->offset;
+        if (b->available) memcpy(out, b->data, b->available);
+        if (b->available < b->size) memset(out + b->available, 0, b->size - b->available);
+        for (unsigned slots = b->slots; slots; slots &= slots - 1)
+            glBindBufferRange(GL_SHADER_STORAGE_BUFFER, __builtin_ctz(slots), ring_buffer,
+                              at + b->offset, b->size);
+    }
+    if (index_bytes) memcpy(dst + total, indices, index_bytes);
+    if (!glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER)) {
+        cs.valid_constants = 0;
+        return SIZE_MAX;
+    }
+    cs.valid_constants = reusable;
+    return at + total;
+}
+
+static void set_texture_binding(struct binding_set *set, unsigned slot, unsigned long id)
+{
+    if (set->id[slot] == id) return;
+    set->id[slot] = id;
+    set->valid &= ~(1u << slot);
+}
+
+static void bind_textures(const struct pipeline *pl)
+{
+    if ((cs.texture.valid & cs.sampler.valid) == UINT32_MAX) return;
     for (int s = 0; s < 2; s++) {
-        struct msl_stage *st = s ? &pl->fragment : &pl->vertex;
+        const struct stage_bindings *st = s ? &pl->fragment : &pl->vertex;
         for (int i = 0; i < st->ntex; i++) {
-            unsigned unit = s * 16 + st->tex[i].index;
-            struct texture *t = texture_of(cs.texture[s][st->tex[i].index]);
-            glActiveTexture(GL_TEXTURE0 + unit);
-            if (t) glBindTexture(t->target, t->gl); else glBindTexture(st->tex[i].target, 0);
-            struct resource *sr = resource_at(cs.sampler[s][st->tex[i].sampler], MTL_KIND_SAMPLER);
-            glBindSampler(unit, sr ? sr->u.sampler->gl : 0);
+            const struct texture_binding *binding = &st->tex[i];
+            unsigned unit = s * 16 + binding->index;
+            unsigned sampler = s * 16 + binding->sampler;
+            if (!(cs.texture.valid & (1u << unit))) {
+                struct texture *t = texture_of(cs.texture.id[unit]);
+                glActiveTexture(GL_TEXTURE0 + unit);
+                glBindTexture(t ? t->target : binding->target, t ? t->gl : 0);
+            }
+            if (!(cs.sampler.valid & (1u << sampler))) {
+                union resource *sr = resource_at(cs.sampler.id[sampler], MTL_KIND_SAMPLER);
+                glBindSampler(unit, sr ? sr->sampler : 0);
+            }
         }
     }
+    /* One sampler may feed several units. Mark it valid only after visiting all of them. */
+    cs.texture.valid = cs.sampler.valid = UINT32_MAX;
 }
 
-static GLenum vertex_type(unsigned format, int *size, int *normalized, int *integer)
+enum { VERTEX_CHUNK = 64u << 10 };
+
+/* Only scan small index streams when a large vertex buffer could benefit.
+ * A full upload remains valid for every subsequent range in this submission. */
+static unsigned indexed_vertex_end(const struct pipeline *pl, const uint8_t *indices,
+                                   size_t bytes, unsigned width, int32_t base)
 {
-    *normalized = *integer = 0;
-    if (format >= 1 && format <= 3)   { *size = format + 1; return GL_UNSIGNED_BYTE; }
-    if (format >= 4 && format <= 6)   { *size = format - 2; return GL_BYTE; }
-    if (format >= 7 && format <= 9)   { *size = format - 5; *normalized = 1; return GL_UNSIGNED_BYTE; }
-    if (format >= 10 && format <= 12) { *size = format - 8; *normalized = 1; return GL_BYTE; }
-    if (format >= 13 && format <= 15) { *size = format - 11; return GL_UNSIGNED_SHORT; }
-    if (format >= 16 && format <= 18) { *size = format - 14; return GL_SHORT; }
-    if (format >= 19 && format <= 21) { *size = format - 17; *normalized = 1; return GL_UNSIGNED_SHORT; }
-    if (format >= 22 && format <= 24) { *size = format - 20; *normalized = 1; return GL_SHORT; }
-    if (format >= 25 && format <= 27) { *size = format - 23; return GL_HALF_FLOAT; }
-    if (format >= 28 && format <= 31) { *size = format - 27; return GL_FLOAT; }
-    if (format >= 32 && format <= 35) { *size = format - 31; *integer = 1; return GL_INT; }
-    if (format >= 36 && format <= 39) { *size = format - 35; *integer = 1; return GL_UNSIGNED_INT; }
-    if (format == 40) { *size = 4; *normalized = 1; return GL_INT_2_10_10_10_REV; }
-    if (format == 41) { *size = 4; *normalized = 1; return GL_UNSIGNED_INT_2_10_10_10_REV; }
-    *size = 4;
-    return GL_FLOAT;
+    if (bytes > VERTEX_CHUNK || (cs.vertices_applied && cs.vertex_limit == UINT32_MAX))
+        return UINT32_MAX;
+    for (unsigned mask = pl->vertex_buffers & ~pl->instance_buffers; mask; mask &= mask - 1) {
+        const struct stage_buffer *vb = &cs.buffer[0][__builtin_ctz(mask)];
+        if (vb->length <= VERTEX_CHUNK) continue;
+        uint32_t low, high;
+        if (!ios_index_bounds(indices, bytes / width, width, &low, &high)) break;
+        int64_t last = (int64_t)high + base;
+        if ((int64_t)low + base < 0 || last >= UINT32_MAX - 1) break;
+        return (unsigned)last + 1;
+    }
+    return UINT32_MAX;
 }
 
-static unsigned vertex_format_bytes(unsigned format)
+/* Preserve guest offsets and gl_VertexID. Grow the uploaded prefix geometrically
+ * so successive draws do not re-upload the buffer for every additional vertex.
+ * Instance attributes advance once per divisor instances. */
+static size_t vertex_prefix(const struct vertex_input *attr, size_t offset, size_t length, unsigned count)
 {
-    int size, n, i;
-    GLenum t = vertex_type(format, &size, &n, &i);
-    unsigned each = (t == GL_UNSIGNED_BYTE || t == GL_BYTE) ? 1 : (t == GL_UNSIGNED_SHORT || t == GL_SHORT || t == GL_HALF_FLOAT) ? 2 : 4;
-    return (t == GL_INT_2_10_10_10_REV || t == GL_UNSIGNED_INT_2_10_10_10_REV) ? 4 : each * size;
+    if (length <= VERTEX_CHUNK || count == UINT32_MAX || !count || offset >= length) return length;
+    size_t last = count - 1;
+    if (attr->divisor) last /= attr->divisor;
+    /* A float4 covers the largest supported attribute, even with overlapping strides. */
+    size_t available = length - offset;
+    if (available < 16 || last > (available - 16) / attr->stride) return length;
+    size_t need = offset + last * attr->stride + 16;
+    size_t size = VERTEX_CHUNK;
+    while (size < need) size *= 2;
+    if (size >= length) return length;
+    size_t records = 1 + (size - offset - 16) / attr->stride;
+    unsigned *limit = attr->divisor ? &cs.instance_limit : &cs.vertex_limit;
+    /* UINT32_MAX requests the full buffer for unknown index ranges. */
+    if (records >= UINT32_MAX) records = UINT32_MAX - 1;
+    size_t covered = attr->divisor ? records * attr->divisor : records;
+    if (covered < *limit) *limit = covered;
+    return size;
 }
 
-static void bind_vertices(struct pipeline *pl, unsigned base_instance, unsigned long vertex_extent)
+static void bind_vertices(struct pipeline *pl, unsigned base_instance, unsigned end, unsigned instances)
 {
-    (void)vertex_extent;
-    const struct ios_metal_pipeline *d = &pl->desc;
-    glBindVertexArray(vao);
-    for (unsigned a = 0; a < 16; a++) {
-        const struct ios_metal_vertex_attribute *attr = &d->attribute[a];
-        if (!attr->format) { glDisableVertexAttribArray(a); continue; }
-        const struct ios_metal_vertex_layout *lay = &d->layout[attr->buffer];
-        const struct vertex_binding *vb = &cs.vertex[attr->buffer];
-        if (!vb->contents) { glDisableVertexAttribArray(a); glVertexAttrib4f(a, 0, 0, 0, 1); continue; }
-        int size, normalized, integer;
-        GLenum type = vertex_type(attr->format, &size, &normalized, &integer);
+    if (cs.vertices_applied && end <= cs.vertex_limit &&
+        (!pl->instance_buffers || (cs.base_instance == base_instance && instances <= cs.instance_limit))) return;
+    cs.vertex_limit = cs.instance_limit = UINT32_MAX;
+    cs.base_instance = base_instance;
+    cs.vertices_applied = true;
+    GLuint bound = 0;
+    unsigned enabled = 0;
+    for (unsigned mask = pl->attributes; mask; mask &= mask - 1) {
+        unsigned a = __builtin_ctz(mask);
+        const struct vertex_input *attr = &pl->input[a];
+        const struct stage_buffer *vb = &cs.buffer[0][attr->buffer];
+        const uint8_t *contents = vb->contents;
+        if (!contents) { glVertexAttrib4f(a, 0, 0, 0, 1); continue; }
         size_t length = vb->length > vb->offset ? vb->length - vb->offset : 0;
-        struct mirror *m = mirror_for(vb->contents, vb->length);
-        if (!m || !length) { glDisableVertexAttribArray(a); continue; }
-        glBindBuffer(GL_ARRAY_BUFFER, m->gl);
+        if (attr->offset >= length) continue;
         size_t offset = vb->offset + attr->offset;
-        glEnableVertexAttribArray(a);
-        if (lay->step_function == 0) { /* constant: the first element for every vertex */
-            glDisableVertexAttribArray(a);
-            const uint8_t *p = (const uint8_t *)vb->contents + offset;
+        if (!attr->stride) {
+            /* Constant attributes in guest memory are read on every draw. */
+            if (!vb->inline_bytes) cs.vertices_applied = false;
             float v[4] = {0, 0, 0, 1};
-            if (type == GL_FLOAT) for (int k = 0; k < size && k < 4; k++) memcpy(&v[k], p + 4*k, 4);
+            size_t bytes = attr->size * sizeof(float);
+            if (attr->type == GL_FLOAT && bytes <= length - attr->offset)
+                memcpy(v, contents + offset, bytes);
             glVertexAttrib4fv(a, v);
             continue;
         }
-        unsigned stride = lay->stride ? lay->stride : vertex_format_bytes(attr->format);
-        if (lay->step_function == 2) {
-            unsigned rate = lay->step_rate ? lay->step_rate : 1;
-            offset += (size_t)(base_instance / rate) * stride;
-            glVertexAttribDivisor(a, rate);
-        } else glVertexAttribDivisor(a, 0);
-        if (integer) glVertexAttribIPointer(a, size, type, stride, (const void *)offset);
-        else glVertexAttribPointer(a, size, type, normalized, stride, (const void *)offset);
+        if (attr->divisor) offset += (size_t)(base_instance / attr->divisor) * attr->stride;
+        size_t bytes = vertex_prefix(attr, offset, vb->length, attr->divisor ? instances : end);
+        GLuint buffer = mirror_for(contents, bytes);
+        if (!buffer) { cs.vertices_applied = false; continue; }
+        if (bound != buffer) {
+            glBindBuffer(GL_ARRAY_BUFFER, buffer);
+            bound = buffer;
+        }
+        enabled |= 1u << a;
+        glVertexAttribDivisor(a, attr->divisor);
+        if (attr->integer) glVertexAttribIPointer(a, attr->size, attr->type, attr->stride, (const void *)offset);
+        else glVertexAttribPointer(a, attr->size, attr->type, attr->normalized, attr->stride, (const void *)offset);
     }
+    /* This VAO belongs exclusively to the Metal context. */
+    for (unsigned changed = enabled ^ enabled_attributes; changed; changed &= changed - 1) {
+        unsigned a = __builtin_ctz(changed);
+        if (enabled & (1u << a)) glEnableVertexAttribArray(a);
+        else glDisableVertexAttribArray(a);
+    }
+    enabled_attributes = enabled;
 }
 
-static void exec_draw(const uint64_t *w)
+static void exec_draw(const uint64_t *w, bool indexed)
 {
     struct pipeline *pl = cs.pipeline;
-    if (!pl || !cs.in_pass || !pl->desc.rasterization) return;
-    apply_draw_state(pl);
-    bind_stage_buffers(pl);
+    if (!pl || !cs.pass || !pl->rasterization) return;
+    unsigned instances = (unsigned)w[indexed ? 5 : 3];
+    unsigned base_instance = (unsigned)w[indexed ? 7 : 4];
+    if (!instances || !w[indexed ? 1 : 2]) return;
+    size_t bytes = 0;
+    const uint8_t *indices = NULL;
+    unsigned end;
+    if (indexed) {
+        unsigned width = w[2] ? 4 : 2;
+        if (w[1] > RING_BYTES / width || !w[3]) return;
+        bytes = width * w[1];
+        indices = (const uint8_t *)w[3] + w[4];
+        end = indexed_vertex_end(pl, indices, bytes, width, (int32_t)w[6]);
+    } else {
+        end = w[1] > INT32_MAX || w[2] > INT32_MAX ? UINT32_MAX : (unsigned)(w[1] + w[2]);
+    }
+    size_t at = upload_draw(pl, indices, bytes);
+    if (at == SIZE_MAX) return;
+    apply_pipeline(pl);
+    if (!cs.depth_applied || cs.changed_refs) apply_depth_stencil(pl);
     bind_textures(pl);
-    bind_vertices(pl, (unsigned)w[4], 0);
-    if (w[3] > 1 || w[4]) glDrawArraysInstanced(primitive((unsigned)w[0]), (GLint)w[1], (GLsizei)w[2], (GLsizei)w[3]);
-    else glDrawArrays(primitive((unsigned)w[0]), (GLint)w[1], (GLsizei)w[2]);
-}
-
-static void exec_draw_indexed(const uint64_t *w)
-{
-    struct pipeline *pl = cs.pipeline;
-    if (!pl || !cs.in_pass || !pl->desc.rasterization) return;
-    apply_draw_state(pl);
-    bind_stage_buffers(pl);
-    bind_textures(pl);
-    bind_vertices(pl, (unsigned)w[7], 0);
-    size_t index_bytes = w[2] ? 4 : 2;
-    const uint8_t *indices = (const uint8_t *)w[3] + w[4];
-    size_t at = ring_put(indices, index_bytes * w[1]);
-    if (at == (size_t)-1) return;
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ring_buffer);
+    bind_vertices(pl, base_instance, end, instances);
+    if (!indexed) {
+        if (instances > 1 || base_instance) glDrawArraysInstanced(primitive((unsigned)w[0]), (GLint)w[1], (GLsizei)w[2], instances);
+        else glDrawArrays(primitive((unsigned)w[0]), (GLint)w[1], (GLsizei)w[2]);
+        return;
+    }
     GLenum type = w[2] ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
     glDrawElementsInstancedBaseVertex(primitive((unsigned)w[0]), (GLsizei)w[1], type, (const void *)at,
-                                      (GLsizei)w[5], (GLint)(int64_t)w[6]);
-    TRACE("indexed %s count %llu instances %llu GL error %#x\n",pl->desc.vertex_name,
+                                      instances, (GLint)(int64_t)w[6]);
+    TRACE("indexed %s count %llu instances %llu GL error %#x\n",pl->vertex_name,
           (unsigned long long)w[1],(unsigned long long)w[5],glGetError());
 }
 
@@ -1192,7 +1598,10 @@ static void exec_blit_texture(const uint64_t *w)
 {
     struct texture *src = texture_of(w[0]), *dst = texture_of(w[9]);
     if (!src || !dst) return;
-    if (src->block_bytes && !src->bytes_per_pixel && dst->block_bytes && !dst->bytes_per_pixel) {
+    /* Matching storage needs no conversion and copies all volume slices
+     * without attaching either texture to a framebuffer. */
+    if ((src->internal == dst->internal && src->samples == dst->samples) ||
+        (src->block_bytes && !src->bytes_per_pixel && dst->block_bytes && !dst->bytes_per_pixel)) {
         glCopyImageSubData(src->gl, src->target, w[1], w[3], w[4],
                            src->target == GL_TEXTURE_3D ? w[5] : w[2],
                            dst->gl, dst->target, w[10], w[12], w[13],
@@ -1200,17 +1609,14 @@ static void exec_blit_texture(const uint64_t *w)
                            w[6], w[7], w[8]);
         return;
     }
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, resolve_fbo_read);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, resolve_fbo_draw);
-    attach_texture(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, src, (unsigned)w[1], (unsigned)w[2]);
-    attach_texture(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, dst, (unsigned)w[10], (unsigned)w[11]);
-    glReadBuffer(GL_COLOR_ATTACHMENT0);
-    GLenum draw = GL_COLOR_ATTACHMENT0;
-    glDrawBuffers(1, &draw);
-    glDisable(GL_SCISSOR_TEST);
+    bind_blit_targets(src, w[1], w[2], dst, w[10], w[11]);
     glBlitFramebuffer((GLint)w[3], (GLint)w[4], (GLint)(w[3] + w[6]), (GLint)(w[4] + w[7]),
                       (GLint)w[12], (GLint)w[13], (GLint)(w[12] + w[6]), (GLint)(w[13] + w[7]),
                       GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    if (cs.pass) {
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        if (cs.scissor_enabled) glEnable(GL_SCISSOR_TEST);
+    }
 }
 
 static void exec_blit_buffer_to_texture(const uint64_t *w)
@@ -1237,10 +1643,29 @@ static void exec_generate_mipmaps(const uint64_t *w)
 
 struct submit_args { const uint64_t *words; size_t count; unsigned long present; };
 
-static int job_submit(void *p)
+static void set_buffer(unsigned op, const uint64_t *w)
 {
-    struct submit_args *a = p;
-    commit_stamp++;
+    if (w[1] >= 31) return;
+    unsigned stage = w[0] & 1;
+    unsigned bit = 1u << w[1];
+    struct stage_buffer *slot = &cs.buffer[stage][w[1]];
+    if (op == MC_BUFFER_OFFSET) {
+        if (slot->offset == w[2]) return;
+        slot->offset = w[2];
+    } else if (op == MC_BYTES) {
+        *slot = (struct stage_buffer){.contents = w + 3, .length = w[2], .inline_bytes = true};
+    } else {
+        const void *data = (const void *)w[2];
+        if (!slot->inline_bytes && slot->contents == data && slot->offset == w[3] && slot->length == w[4]) return;
+        *slot = (struct stage_buffer){.contents = data, .offset = w[3], .length = w[4]};
+    }
+    if (w[1] < 8) cs.valid_constants &= ~(bit << (stage * 8));
+    if (!stage && cs.pipeline && (cs.pipeline->vertex_buffers & bit)) cs.vertices_applied = false;
+}
+
+static int execute_commands(const struct submit_args *a)
+{
+    submission_bytes = 0;
     memset(&cs, 0, sizeof cs);
     TRACE("submit: %zu words, present texture %lu\n", a->count, a->present);
     for (size_t i = 0; i < a->count;) {
@@ -1248,33 +1673,66 @@ static int job_submit(void *p)
         switch (a->words[i]) {
         case MC_PASS_BEGIN: pass_begin((const struct ios_metal_pass *)w); i += 1 + IOS_METAL_PASS_WORDS; continue;
         case MC_PASS_END: pass_end(); i += 2; continue;
-        case MC_PIPELINE: { struct resource *r = resource_at(w[0], MTL_KIND_PIPELINE); cs.pipeline = r ? r->u.pipeline : NULL; i += 2; continue; }
-        case MC_DEPTHSTENCIL: { struct resource *r = resource_at(w[0], MTL_KIND_DEPTHSTENCIL); cs.depthstencil = r ? r->u.depthstencil : NULL; i += 2; continue; }
-        case MC_BUFFER:
-            if (w[1] < 31) {
-                if (w[0] == 0) { cs.vertex[w[1]].contents = (const void *)w[2]; cs.vertex[w[1]].offset = w[3]; cs.vertex[w[1]].length = w[4]; }
-                struct stage_buffer *b = &cs.buffer[w[0] & 1][w[1]];
-                b->contents = (const void *)w[2]; b->offset = w[3]; b->length = w[4]; b->bytes = NULL;
-                if (w[0] == 0) { /* a vertex buffer may also be a constant buffer of the same index */ }
+        case MC_PIPELINE: {
+            union resource *r = resource_at(w[0], MTL_KIND_PIPELINE);
+            struct pipeline *pl = r ? r->pipeline : NULL;
+            if (cs.pipeline != pl) {
+                cs.pipeline = pl;
+                cs.texture.valid = cs.sampler.valid = 0;
+                cs.valid_constants = 0;
+                cs.vertices_applied = false;
             }
-            i += 6; continue;
-        case MC_BYTES: {
-            size_t length = w[2], words = (length + 7) / 8;
-            if (w[1] < 31) {
-                struct stage_buffer *b = &cs.buffer[w[0] & 1][w[1]];
-                b->contents = NULL; b->offset = 0; b->length = length; b->bytes = (const uint8_t *)(w + 3);
-                if (w[0] == 0) { cs.vertex[w[1]].contents = w + 3; cs.vertex[w[1]].offset = 0; cs.vertex[w[1]].length = length; }
-            }
-            i += 4 + words; continue;
+            i += 2; continue;
         }
-        case MC_TEXTURE: if (w[1] < 16) cs.texture[w[0] & 1][w[1]] = w[2]; i += 4; continue;
-        case MC_SAMPLER: if (w[1] < 16) cs.sampler[w[0] & 1][w[1]] = w[2]; i += 4; continue;
+        case MC_DEPTHSTENCIL: {
+            union resource *r = resource_at(w[0], MTL_KIND_DEPTHSTENCIL);
+            struct depthstencil *ds = r ? r->depthstencil : NULL;
+            if (cs.depthstencil != ds) {
+                cs.depthstencil = ds;
+                cs.depth_applied = false;
+            }
+            i += 2; continue;
+        }
+        case MC_BUFFER:
+            if (a->count - i < 6 || w[4] > INT64_MAX) goto bad_command;
+            set_buffer(MC_BUFFER, w);
+            i += 6; continue;
+        case MC_BUFFER_OFFSET:
+            if (a->count - i < 4) goto bad_command;
+            set_buffer(MC_BUFFER_OFFSET, w);
+            i += 4; continue;
+        case MC_BYTES:
+            if (a->count - i < 4 || w[2] > INT64_MAX || (w[2] + 7) / 8 > a->count - i - 4) goto bad_command;
+            set_buffer(MC_BYTES, w);
+            i += 4 + (w[2] + 7) / 8; continue;
+        case MC_TEXTURE:
+        case MC_SAMPLER:
+            if (w[1] < 16) {
+                struct binding_set *set = a->words[i] == MC_TEXTURE ? &cs.texture : &cs.sampler;
+                set_texture_binding(set, (w[0] & 1) * 16 + w[1], w[2]);
+            }
+            i += 4; continue;
+        /* These states are independent of the linked program and blend state. */
         case MC_VIEWPORT:
-            for (int k = 0; k < 6; k++) cs.viewport[k] = bits_double(w[k]);
-            cs.has_viewport = 1; i += 7; continue;
-        case MC_SCISSOR: for (int k = 0; k < 4; k++) cs.scissor[k] = w[k]; cs.has_scissor = 1; i += 5; continue;
-        case MC_CULL: cs.cull = (unsigned)w[0]; i += 2; continue;
-        case MC_WINDING: cs.winding = (unsigned)w[0]; i += 2; continue;
+            glViewport((GLint)bits_double(w[0]), (GLint)bits_double(w[1]),
+                       (GLsizei)bits_double(w[2]), (GLsizei)bits_double(w[3]));
+            glDepthRangef((float)bits_double(w[4]), (float)bits_double(w[5]));
+            i += 7; continue;
+        case MC_SCISSOR:
+            if (!cs.scissor_enabled) glEnable(GL_SCISSOR_TEST);
+            cs.scissor_enabled = true;
+            glScissor((GLint)w[0], (GLint)w[1], (GLsizei)w[2], (GLsizei)w[3]);
+            i += 5; continue;
+        case MC_CULL:
+            if (!w[0]) glDisable(GL_CULL_FACE);
+            else {
+                glEnable(GL_CULL_FACE);
+                glCullFace(w[0] == 1 ? GL_FRONT : GL_BACK);
+            }
+            i += 2; continue;
+        case MC_WINDING:
+            glFrontFace(w[0] ? GL_CW : GL_CCW);
+            i += 2; continue;
         case MC_FILL: i += 2; continue;
         case MC_DEPTH_BIAS:
             if (bits_double(w[0]) != 0 || bits_double(w[1]) != 0) {
@@ -1282,32 +1740,42 @@ static int job_submit(void *p)
                 glPolygonOffset((float)bits_double(w[1]), (float)bits_double(w[0]));
             } else glDisable(GL_POLYGON_OFFSET_FILL);
             i += 4; continue;
-        case MC_STENCIL_REF: cs.stencil_ref[0] = (unsigned)w[0]; cs.stencil_ref[1] = (unsigned)w[1]; i += 3; continue;
+        case MC_STENCIL_REF:
+            set_stencil_refs(w);
+            i += 3; continue;
         case MC_BLEND_COLOR: glBlendColor((float)bits_double(w[0]), (float)bits_double(w[1]), (float)bits_double(w[2]), (float)bits_double(w[3])); i += 5; continue;
-        case MC_DRAW: TRACE("draw prim %llu start %llu count %llu inst %llu pipeline %p\n", (unsigned long long)w[0], (unsigned long long)w[1], (unsigned long long)w[2], (unsigned long long)w[3], (void *)cs.pipeline); exec_draw(w); i += 6; continue;
-        case MC_DRAW_INDEXED: exec_draw_indexed(w); i += 9; continue;
-        case MC_BLIT_TEXTURE: exec_blit_texture(w); i += 16; continue;
-        case MC_BLIT_BUFFER_TO_TEXTURE: exec_blit_buffer_to_texture(w); i += 14; continue;
-        case MC_BLIT_TEXTURE_TO_BUFFER: exec_blit_texture_to_buffer(w); i += 14; continue;
-        case MC_BLIT_GENERATE_MIPMAPS: exec_generate_mipmaps(w); i += 2; continue;
-        case MC_BUFFER_OFFSET:
-            if (w[1] < 31) {
-                cs.buffer[w[0] & 1][w[1]].offset = w[2];
-                if (w[0] == 0) cs.vertex[w[1]].offset = w[2];
-            }
-            i += 4; continue;
+        case MC_DRAW: TRACE("draw prim %llu start %llu count %llu inst %llu pipeline %p\n", (unsigned long long)w[0], (unsigned long long)w[1], (unsigned long long)w[2], (unsigned long long)w[3], (void *)cs.pipeline); exec_draw(w, false); i += 6; continue;
+        case MC_DRAW_INDEXED: exec_draw(w, true); i += 9; continue;
+        case MC_BLIT_TEXTURE:
+            exec_blit_texture(w);
+            i += 16; continue;
+        case MC_BLIT_BUFFER_TO_TEXTURE: cs.texture.valid = 0; exec_blit_buffer_to_texture(w); i += 14; continue;
+        case MC_BLIT_TEXTURE_TO_BUFFER:
+            exec_blit_texture_to_buffer(w);
+            cs.attachments = NULL; /* Readback replaces color attachment zero. */
+            i += 14; continue;
+        case MC_BLIT_GENERATE_MIPMAPS: cs.texture.valid = 0; exec_generate_mipmaps(w); i += 2; continue;
         default:
+        bad_command:
+            finish_mirrors();
             fprintf(stderr, "[metal-gl] bad command %llu at %zu\n", (unsigned long long)a->words[i], i);
             return -1;
         }
     }
     pass_end();
+    finish_mirrors();
+    return 0;
+}
+
+static int job_submit(void *p)
+{
+    const struct submit_args *a = p;
+    if (execute_commands(a)) return -1;
+    finish_ring_submission(a->present != 0);
     if (a->present) {
         struct texture *t = texture_of(a->present);
         if (t) {
             size_t bytes = (size_t)t->width * t->height * 4;
-            static uint8_t *pixels;
-            static size_t capacity;
             if (bytes) {
                 static int frames;
                 static long every = -1;
@@ -1318,44 +1786,42 @@ static int job_submit(void *p)
                 bool snapshot = every > 0 && frames % every == 0;
                 glBindFramebuffer(GL_READ_FRAMEBUFFER, resolve_fbo_read);
                 attach_texture(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, t, 0, 0);
-                glReadBuffer(GL_COLOR_ATTACHMENT0);
-                bool shared = luna_comp_submit_framebuffer(t->width, t->height, 1, resolve_fbo_read, true);
-                if (!shared || trace_enabled || snapshot) {
-                    if (bytes > capacity) {
-                        uint8_t *next = realloc(pixels, bytes);
-                        if (!next) return -1;
-                        pixels = next;
-                        capacity = bytes;
-                    }
-                    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                bool shared = luna_comp_submit_metal(t->width, t->height, resolve_fbo_read);
+                uint8_t *frame = shared ? NULL : luna_comp_begin_readback(t->width, t->height, 1);
+                /* Only tracing needs a CPU copy when the shared texture is available. */
+                uint8_t *pixels = frame;
+                if (!pixels && trace_enabled) {
+                    pixels = malloc(bytes);
+                    if (!pixels) return -1;
+                }
+                if (pixels) {
                     glReadPixels(0, 0, t->width, t->height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-                    if (!shared)
-                        luna_comp_submit_pixels(t->width, t->height, pixels, t->width * 4, false, 1);
                     if (trace_enabled) {
                         size_t lit = 0;
                         for (size_t k = 0; k < bytes; k += 4) lit += pixels[k] | pixels[k+1] | pixels[k+2];
                         fprintf(stderr, "[metal-gl] present %ux%u, pixel sum %zu, compositor %d\n", t->width, t->height, lit, (int)luna_comp_active());
                     }
-                    if (snapshot) {
-                        const char *dir = getenv("LUNARIA_DUMP_DIR");
-                        char path[1024];
-                        snprintf(path, sizeof path, "%s/ios_%06d.ppm", dir && *dir ? dir : "/tmp", frames);
-                        FILE *f = fopen(path, "wb");
-                        if (f) {
-                            fprintf(f, "P6\n%u %u\n255\n", t->width, t->height);
-                            for (size_t k = 0; k < bytes; k += 4) fwrite(pixels + k, 1, 3, f);
-                            fclose(f);
-                        }
-                    }
                 }
-                static struct timespec report;
-                struct timespec now_ts;
-                clock_gettime(CLOCK_MONOTONIC, &now_ts);
-                if (getenv("LUNARIA_TRACE_SCHED") && now_ts.tv_sec - report.tv_sec >= 5) {
+                if (snapshot) {
+                    const char *dir = getenv("LUNARIA_DUMP_DIR");
+                    char path[1024];
+                    snprintf(path, sizeof path, "%s/ios_%06d.ppm", dir && *dir ? dir : "/tmp", frames);
+                    /* Metal stores the top row at GL y=0. Reuse a CPU frame only if already read. */
+                    luna_snapshot_write(t->width, t->height, pixels, false, path, NULL);
+                }
+                if (frame) luna_comp_end_readback(t->width, t->height, frame, true);
+                else free(pixels);
+                if (trace_sched) {
+                    static struct timespec report;
                     static int last_frames;
-                    fprintf(stderr, "[sched] presented %d frames in the last %ld s\n", frames - last_frames, (long)(now_ts.tv_sec - report.tv_sec));
-                    last_frames = frames;
-                    report = now_ts;
+                    struct timespec now;
+                    clock_gettime(CLOCK_MONOTONIC, &now);
+                    long elapsed = now.tv_sec - report.tv_sec;
+                    if (elapsed >= 5) {
+                        fprintf(stderr, "[sched] presented %d frames in the last %ld s\n", frames - last_frames, elapsed);
+                        last_frames = frames;
+                        report = now;
+                    }
                 }
                 luna_touch_test_tick(++frames); /* LUNARIA_TOUCH_TEST / _FRAME / _HOLD / _GAP, shared with Android */
             }
@@ -1368,20 +1834,18 @@ static int job_submit(void *p)
 
 int64_t ios_metal_call(uint64_t op, uint64_t block)
 {
-    const uint64_t *w = arm_exec_a64_image_pointer(block, 8 * 3, 1);
+    size_t count = op == MTL_TEXTURE_CREATE ? 10 :
+                   (op == MTL_TEXTURE_UPLOAD || op == MTL_TEXTURE_READ) ? 12 : 3;
+    const uint64_t *w = arm_exec_a64_image_pointer(block, count * sizeof *w, 1);
     if (getenv("LUNARIA_TRACE_METAL")) fprintf(stderr, "[metal-gl] call %llu block %#llx\n", (unsigned long long)op, (unsigned long long)block);
     if (!w) return -1;
     switch (op) {
     case MTL_TEXTURE_CREATE: {
-        const uint64_t *b = arm_exec_a64_image_pointer(block, 8 * 10, 1);
-        if (!b) return -1;
-        struct create_texture_args a = {b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9]};
+        struct create_texture_args a = {w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9]};
         return on_gl(job_texture_create, &a);
     }
     case MTL_TEXTURE_UPLOAD: case MTL_TEXTURE_READ: {
-        const uint64_t *b = arm_exec_a64_image_pointer(block, 8 * 12, 1);
-        if (!b) return -1;
-        struct io_args a = {b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], (uint8_t *)b[11]};
+        struct io_args a = {w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], (uint8_t *)w[11]};
         return on_gl(op == MTL_TEXTURE_UPLOAD ? job_texture_upload : job_texture_read, &a);
     }
     case MTL_SAMPLER_CREATE: {
@@ -1415,6 +1879,7 @@ int64_t ios_metal_call(uint64_t op, uint64_t block)
         return on_gl(job_submit, &a);
     }
     case MTL_RELEASE: {
+        if (!w[0] || !w[1]) return 0;
         struct release_args a = {w[0], w[1]};
         return on_gl(job_release, &a);
     }
@@ -1467,32 +1932,90 @@ static void sb_printf(struct sb *b, const char *fmt, ...)
 
 /* ---- tokens ---- */
 enum { TK_END, TK_ID, TK_NUM, TK_PUNCT };
-struct tok { int kind; char *s; };
+struct tok { int kind; const char *s; };
 
 struct lexer { struct tok *t; size_t n, cap; };
 
-static void lex_push(struct lexer *l, int kind, const char *s, size_t n)
-{
-    if (l->n == l->cap) {
-        l->cap = l->cap ? l->cap * 2 : 1024;
-        l->t = realloc(l->t, l->cap * sizeof *l->t);
-    }
-    l->t[l->n].kind = kind;
-    l->t[l->n].s = strndup(s, n);
-    l->n++;
-}
-
-struct macro { char *name; struct lexer body; };
+/* Macro expansions and expressions keep stable pointers until translation ends. */
+struct string_block { struct string_block *next; size_t used, size; char data[]; };
+enum { NAME_BUCKETS = 64 };
+struct macro {
+    struct macro *next;
+    struct lexer body;
+    size_t length;
+    char name[];
+};
 struct pp {
-    struct macro *m; size_t nm;
+    struct macro *macros[NAME_BUCKETS];
     int stack[32], depth;   /* 1 = active, 0 = skipping this branch, 2 = branch already taken */
+    struct string_block *strings;
+    jmp_buf jb;
 };
 
-static struct macro *macro_find(struct pp *pp, const char *name, size_t n)
+static char *string_space(struct pp *pp, size_t n)
 {
-    for (size_t i = 0; i < pp->nm; i++)
-        if (strlen(pp->m[i].name) == n && !memcmp(pp->m[i].name, name, n)) return &pp->m[i];
-    return NULL;
+    struct string_block *b = pp->strings;
+    if (!b || n > b->size - b->used) {
+        size_t size = n > 4096 ? n : 4096;
+        if (size > SIZE_MAX - sizeof *b || !(b = malloc(sizeof *b + size))) longjmp(pp->jb, 2);
+        b->next = pp->strings;
+        b->size = size;
+        b->used = 0;
+        pp->strings = b;
+    }
+    char *start = b->data + b->used;
+    b->used += n;
+    return start;
+}
+
+static char *save_text(struct pp *pp, const char *s, size_t n)
+{
+    char *text = string_space(pp, n + 1);
+    memcpy(text, s, n);
+    text[n] = 0;
+    return text;
+}
+
+/* Leave the old allocation owned by the translator on a parse failure. */
+static void *grow_array(struct pp *pp, void *data, size_t count, size_t width)
+{
+    if (!count || count > SIZE_MAX / width) longjmp(pp->jb, 2);
+    void *grown = realloc(data, count * width);
+    if (!grown) longjmp(pp->jb, 2);
+    return grown;
+}
+
+static void lex_push(struct pp *pp, struct lexer *l, struct tok token)
+{
+    if (l->n == l->cap) {
+        l->cap = l->cap ? l->cap * 2 : 1;
+        l->t = grow_array(pp, l->t, l->cap, sizeof *l->t);
+    }
+    l->t[l->n++] = token;
+}
+
+static unsigned name_bucket(const char *name, size_t n)
+{
+    unsigned hash = 0;
+    for (size_t i = 0; i < n; ++i) hash = hash * 31 + (unsigned char)name[i];
+    return hash % NAME_BUCKETS;
+}
+
+/* Names are slices of the input, not necessarily NUL-terminated. */
+static struct macro **macro_slot(struct pp *pp, const char *name, size_t n)
+{
+    struct macro **slot = &pp->macros[name_bucket(name, n)];
+    while (*slot && ((*slot)->length != n || memcmp((*slot)->name, name, n)))
+        slot = &(*slot)->next;
+    return slot;
+}
+
+static void macro_remove(struct macro **slot)
+{
+    struct macro *m = *slot;
+    *slot = m->next;
+    free(m->body.t);
+    free(m);
 }
 
 static int pp_active(struct pp *pp)
@@ -1524,12 +2047,12 @@ static long cond_primary(struct cond *c)
             cond_ws(c);
             const char *t = c->p;
             while (isalnum((unsigned char)*c->p) || *c->p == '_') c->p++;
-            long v = macro_find(c->pp, t, c->p - t) != NULL;
+            long v = *macro_slot(c->pp, t, c->p - t) != NULL;
             cond_ws(c);
             if (paren && *c->p == ')') c->p++;
             return v;
         }
-        struct macro *m = macro_find(c->pp, s, n);
+        struct macro *m = *macro_slot(c->pp, s, n);
         if (m && m->body.n) return strtol(m->body.t[0].s, NULL, 0);
         return 0;
     }
@@ -1565,7 +2088,7 @@ static long cond_or(struct cond *c)
 
 static void lex_text(struct lexer *l, const char *text, size_t length, struct pp *pp, int expand);
 
-static void pp_directive(struct lexer *l, struct pp *pp, const char *line, size_t n)
+static void pp_directive(struct pp *pp, const char *line, size_t n)
 {
     char buf[1024];
     if (n >= sizeof buf) n = sizeof buf - 1;
@@ -1584,7 +2107,7 @@ static void pp_directive(struct lexer *l, struct pp *pp, const char *line, size_
         else {
             const char *t = p;
             while (isalnum((unsigned char)*p) || *p == '_') p++;
-            value = macro_find(pp, t, p - t) != NULL;
+            value = *macro_slot(pp, t, p - t) != NULL;
             if (IS("ifndef")) value = !value;
         }
         if (pp->depth < 32) pp->stack[pp->depth++] = value ? 1 : 0;
@@ -1603,26 +2126,42 @@ static void pp_directive(struct lexer *l, struct pp *pp, const char *line, size_
         while (isalnum((unsigned char)*p) || *p == '_') p++;
         size_t nn = p - t;
         if (*p == '(') return; /* function-like macros are not used by the generated shaders */
-        struct macro *m = macro_find(pp, t, nn);
+        struct macro **slot = macro_slot(pp, t, nn);
+        struct macro *m = *slot;
         if (!m) {
-            pp->m = realloc(pp->m, (pp->nm + 1) * sizeof *pp->m);
-            m = &pp->m[pp->nm++];
-            m->name = strndup(t, nn);
-        } else { for (size_t i = 0; i < m->body.n; i++) free(m->body.t[i].s); free(m->body.t); }
-        memset(&m->body, 0, sizeof m->body);
+            m = calloc(1, sizeof *m + nn);
+            if (!m) longjmp(pp->jb, 2);
+            m->length = nn;
+            memcpy(m->name, t, nn);
+            *slot = m;
+        } else m->body.n = 0;
         lex_text(&m->body, p, strlen(p), pp, 0);
     } else if (pp_active(pp) && IS("undef")) {
         const char *t = p;
         while (isalnum((unsigned char)*p) || *p == '_') p++;
-        struct macro *m = macro_find(pp, t, p - t);
-        if (m) m->name[0] = '!'; /* hidden */
+        struct macro **slot = macro_slot(pp, t, p - t);
+        if (*slot) macro_remove(slot);
     }
     #undef IS
-    (void)l;
 }
 
-static const char *const puncts[] = {"<<=", ">>=", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "++", "--",
-    "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "::", "->", NULL};
+/* Punctuation is immutable and shared across all tokens. */
+static const char *punctuation(const char *p, size_t left)
+{
+    static const char single[128][2] = {
+        ['(']="(", [')']=")", ['[']="[", [']']="]", ['{']="{", ['}']="}", [';']=";", [',']=",", ['.']=".", ['?']="?", [':']=":",
+        ['+']="+", ['-']="-", ['*']="*", ['/']="/", ['%']="%", ['<']="<", ['>']=">", ['=']="=", ['!']="!", ['&']="&", ['|']="|", ['^']="^", ['~']="~"
+    };
+    if (left >= 2 && strchr("<>=!&|+-*/%^:", *p)) {
+        static const char ops[][4] = {"<<=", ">>=", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||",
+                                "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "::", "->"};
+        for (size_t i = 0; i < sizeof ops / sizeof *ops; ++i)
+            if (p[0] == ops[i][0] && p[1] == ops[i][1] &&
+                (!ops[i][2] || (left >= 3 && p[2] == ops[i][2]))) return ops[i];
+    }
+    unsigned c = (unsigned char)*p;
+    return c < 128 && single[c][0] ? single[c] : NULL;
+}
 
 static void lex_text(struct lexer *l, const char *text, size_t length, struct pp *pp, int expand)
 {
@@ -1639,7 +2178,7 @@ static void lex_text(struct lexer *l, const char *text, size_t length, struct pp
                 if (*e == '\\' && e + 1 < end && e[1] == '\n') e++;
                 e++;
             }
-            if (expand) pp_directive(l, pp, p, e - p);
+            if (expand) pp_directive(pp, p, e - p);
             p = e;
             continue;
         }
@@ -1649,15 +2188,18 @@ static void lex_text(struct lexer *l, const char *text, size_t length, struct pp
             const char *s = p;
             while (p < end && (isalnum((unsigned char)*p) || *p == '_')) p++;
             size_t n = p - s;
-            struct macro *m = expand ? macro_find(pp, s, n) : NULL;
-            if (m) { for (size_t i = 0; i < m->body.n; i++) lex_push(l, m->body.t[i].kind, m->body.t[i].s, strlen(m->body.t[i].s)); continue; }
+            struct macro *m = expand ? *macro_slot(pp, s, n) : NULL;
+            if (m) {
+                for (size_t i = 0; i < m->body.n; i++) lex_push(pp, l, m->body.t[i]);
+                continue;
+            }
             /* Namespaces are dropped: metal::, fast::, precise::. */
             if ((n == 5 && !memcmp(s, "metal", 5)) || (n == 4 && !memcmp(s, "fast", 4)) || (n == 7 && !memcmp(s, "precise", 7))) {
                 const char *q = p;
                 while (q < end && (*q == ' ' || *q == '\t')) q++;
                 if (q + 1 < end && q[0] == ':' && q[1] == ':') { p = q + 2; continue; }
             }
-            lex_push(l, TK_ID, s, n);
+            lex_push(pp, l, (struct tok){TK_ID, save_text(pp, s, n)});
             continue;
         }
         if (isdigit((unsigned char)*p) || (*p == '.' && p + 1 < end && isdigit((unsigned char)p[1]))) {
@@ -1668,17 +2210,12 @@ static void lex_text(struct lexer *l, const char *text, size_t length, struct pp
                 if (p < end && (*p == 'e' || *p == 'E')) { p++; if (p < end && (*p == '+' || *p == '-')) p++; while (p < end && isdigit((unsigned char)*p)) p++; }
             }
             while (p < end && (*p == 'f' || *p == 'h' || *p == 'u' || *p == 'U' || *p == 'F' || *p == 'H')) p++;
-            lex_push(l, TK_NUM, s, p - s);
+            lex_push(pp, l, (struct tok){TK_NUM, save_text(pp, s, p - s)});
             continue;
         }
-        int matched = 0;
-        for (int i = 0; puncts[i]; i++) {
-            size_t pn = strlen(puncts[i]);
-            if ((size_t)(end - p) >= pn && !memcmp(p, puncts[i], pn)) { lex_push(l, TK_PUNCT, p, pn); p += pn; matched = 1; break; }
-        }
-        if (matched) continue;
-        lex_push(l, TK_PUNCT, p, 1);
-        p++;
+        const char *op = punctuation(p, end - p);
+        lex_push(pp, l, (struct tok){TK_PUNCT, op ? op : save_text(pp, p, 1)});
+        p += op ? strlen(op) : 1;
     }
 }
 
@@ -1700,14 +2237,15 @@ struct member { char name[64]; struct ty t; int attr, flat; long value; char use
 enum { A_NONE, A_ATTRIBUTE, A_USER, A_POSITION, A_COLOR, A_DEPTH, A_POINT_SIZE, A_CLIP, A_VERTEX_ID, A_INSTANCE_ID,
        A_FRONT_FACING, A_BUFFER, A_TEXTURE, A_SAMPLER, A_STAGE_IN, A_BASE_INSTANCE, A_BASE_VERTEX, A_SAMPLE_ID };
 
-struct sdef { char name[64]; struct member m[96]; int count; unsigned size, align; };
+enum { MSL_MAX_MEMBERS = 96 };
+struct sdef { char name[64]; struct member *m; int count; unsigned size, align; };
 
 enum { S_VAR, S_BUFSTRUCT, S_BUFPTR, S_INPUT, S_OUTPUT, S_TEX, S_SAMPLER, S_EXPR };
-struct sym { char name[64]; struct ty t; int kind, idx, sidx; char glsl[96]; };
-struct func { char name[64]; struct ty ret; };
+struct sym { const char *name, *glsl; struct ty t; int kind, idx; uint16_t bucket, previous; };
+struct func { const char *name; struct ty ret; };
 
 struct ex {
-    char *s;
+    const char *s;
     struct ty t;
     int bufref;          /* the value lives in a constant buffer: s holds the byte offset */
     int buf;
@@ -1718,22 +2256,20 @@ struct tr {
     struct lexer lx;
     size_t pos;
     struct pp pp;
-    struct sdef *structs; int nstructs, cstructs;
-    struct sym syms[512]; int nsyms;
+    struct sdef *structs; int nstructs; size_t cstructs;
+    struct sym *syms; int nsyms, csyms;
+    uint16_t heads[NAME_BUCKETS];
     int scope[64], nscope;
-    struct func funcs[64]; int nfuncs;
-    char **arena; size_t narena, carena;
-    jmp_buf jb;
+    struct func *funcs; int nfuncs, cfuncs;
     char *err; size_t err_size;
     int vertex;
-    struct sb globals, helpers, body;
+    struct sb globals, helpers, main_body, final;
     struct msl_stage *st;
     int buf_used[32];
     unsigned buf_size[32];
-    int in_used[96];
+    int in_used[MSL_MAX_MEMBERS];
     int out_sidx, in_sidx;
-    int tex_shadow[16], tex_sampler[16], tex_used[16], tex_kind[16];
-    char tex_name[16][48];
+    int tex_shadow[16], tex_sampler[16], tex_kind[16];
     const struct ios_metal_constants *constants;       /* the function constants the entry point is specialised with */
     int in_main;
     int ret_plain;
@@ -1744,15 +2280,22 @@ static char *xs(struct tr *t, const char *fmt, ...) __attribute__((format(printf
 static char *xs(struct tr *t, const char *fmt, ...)
 {
     va_list ap;
-    char tmp[2048];
+    /* Format in the unused tail. Only a block boundary needs a retry. */
+    struct string_block *b = t->pp.strings;
+    size_t available = b ? b->size - b->used : 0;
+    char *s = b ? b->data + b->used : NULL;
     va_start(ap, fmt);
-    int n = vsnprintf(tmp, sizeof tmp, fmt, ap);
+    int n = vsnprintf(s, available, fmt, ap);
     va_end(ap);
-    char *s;
-    if (n < (int)sizeof tmp) s = strdup(tmp);
-    else { s = malloc(n + 1); va_start(ap, fmt); vsnprintf(s, n + 1, fmt, ap); va_end(ap); }
-    if (t->narena == t->carena) { t->carena = t->carena ? t->carena * 2 : 1024; t->arena = realloc(t->arena, t->carena * sizeof *t->arena); }
-    t->arena[t->narena++] = s;
+    if (n < 0) longjmp(t->pp.jb, 2);
+    if ((size_t)n < available) {
+        b->used += (size_t)n + 1;
+        return s;
+    }
+    s = string_space(&t->pp, (size_t)n + 1);
+    va_start(ap, fmt);
+    vsnprintf(s, (size_t)n + 1, fmt, ap);
+    va_end(ap);
     return s;
 }
 
@@ -1766,7 +2309,7 @@ static void fail(struct tr *t, const char *fmt, ...)
     va_end(ap);
     const char *near = t->pos < t->lx.n ? t->lx.t[t->pos].s : "<end>";
     snprintf(t->err, t->err_size, "%s (near '%s', token %zu)", msg, near, t->pos);
-    longjmp(t->jb, 1);
+    longjmp(t->pp.jb, 1);
 }
 
 /* ---- token access ---- */
@@ -1776,7 +2319,7 @@ static const char *tk_at(struct tr *t, size_t k) { return t->pos + k < t->lx.n ?
 static int is(struct tr *t, const char *s) { return t->pos < t->lx.n && !strcmp(t->lx.t[t->pos].s, s); }
 static int accept_token(struct tr *t, const char *s) { if (is(t, s)) { t->pos++; return 1; } return 0; }
 static void expect(struct tr *t, const char *s) { if (!accept_token(t, s)) fail(t, "expected '%s'", s); }
-static char *ident(struct tr *t)
+static const char *ident(struct tr *t)
 {
     if (tk_kind(t) != TK_ID) fail(t, "identifier expected");
     return t->lx.t[t->pos++].s;
@@ -1934,30 +2477,65 @@ static unsigned ty_stride(struct tr *t, struct ty y)
     return (s + a - 1) & ~(a - 1);
 }
 
+/* Bounded parser tables grow only when another entry is required. */
+static void *grow_table(struct tr *t, void *data, int *capacity, size_t width,
+                        int limit, const char *error)
+{
+    if (*capacity == limit) fail(t, "%s", error);
+    int next = *capacity ? 2 * *capacity : 2;
+    *capacity = next < limit ? next : limit;
+    return grow_array(&t->pp, data, *capacity, width);
+}
+
 /* ---- symbols ---- */
 static struct sym *sym_find(struct tr *t, const char *name)
 {
-    for (int i = t->nsyms - 1; i >= 0; i--) if (!strcmp(t->syms[i].name, name)) return &t->syms[i];
+    /* One-based indices survive realloc and keep the innermost binding first. */
+    for (unsigned i = t->heads[name_bucket(name, strlen(name))]; i; ) {
+        struct sym *s = &t->syms[i - 1];
+        if (!strcmp(s->name, name)) return s;
+        i = s->previous;
+    }
     return NULL;
+}
+
+/* Identifiers live in the lexer arena for the entire translation. Preserve
+ * the original 63-byte lookup limit for unusually long names. */
+static const char *lookup_name(struct tr *t, const char *name)
+{
+    return strlen(name) <= 63 ? name : xs(t, "%.63s", name);
 }
 
 static struct sym *sym_add(struct tr *t, const char *name, struct ty ty, int kind)
 {
-    if (t->nsyms >= 512) fail(t, "too many symbols");
+    if (t->nsyms == t->csyms)
+        t->syms = grow_table(t, t->syms, &t->csyms, sizeof *t->syms, 512, "too many symbols");
     struct sym *s = &t->syms[t->nsyms++];
-    memset(s, 0, sizeof *s);
-    snprintf(s->name, sizeof s->name, "%s", name);
-    s->t = ty;
-    s->kind = kind;
-    snprintf(s->glsl, sizeof s->glsl, "m_%s", name);
+    *s = (struct sym){.name = lookup_name(t, name), .t = ty, .kind = kind};
+    s->bucket = name_bucket(s->name, strlen(s->name));
+    s->previous = t->heads[s->bucket];
+    t->heads[s->bucket] = t->nsyms;
+    if (kind != S_EXPR)
+        s->glsl = xs(t, "m_%.93s", name);
     return s;
 }
 
-static void scope_push(struct tr *t) { t->scope[t->nscope++] = t->nsyms; }
-static void scope_pop(struct tr *t) { t->nsyms = t->scope[--t->nscope]; }
+static void scope_push(struct tr *t)
+{
+    if (t->nscope == (int)(sizeof t->scope / sizeof *t->scope)) fail(t, "too many nested scopes");
+    t->scope[t->nscope++] = t->nsyms;
+}
+static void scope_pop(struct tr *t)
+{
+    int start = t->scope[--t->nscope];
+    while (t->nsyms > start) {
+        struct sym *s = &t->syms[--t->nsyms];
+        t->heads[s->bucket] = s->previous;
+    }
+}
 
 /* ---- expressions ---- */
-static struct ex ev(char *s, struct ty ty) { struct ex e = {s, ty, 0, 0, -1}; return e; }
+static struct ex ev(const char *s, struct ty ty) { struct ex e = {s, ty, 0, 0, -1}; return e; }
 static struct ex parse_assign(struct tr *t);
 static struct ex parse_ternary(struct tr *t);
 
@@ -2069,7 +2647,7 @@ static struct ex compare(struct tr *t, const char *op, struct ex a, struct ex b)
     return ev(xs(t, "%s(%s, %s)", fn, a.s, b.s), mk(B_BOOL, n));
 }
 
-static struct ex parse_args_list(struct tr *t, struct ex *args, int *count, int max)
+static void parse_args_list(struct tr *t, struct ex *args, int *count, int max)
 {
     *count = 0;
     expect(t, "(");
@@ -2080,18 +2658,30 @@ static struct ex parse_args_list(struct tr *t, struct ex *args, int *count, int 
         } while (accept_token(t, ","));
     }
     expect(t, ")");
-    return ev(NULL, mk(B_VOID, 1));
 }
 
 static struct ex join_args(struct tr *t, const char *fn, struct ex *a, int n, struct ty result)
 {
-    struct sb b = {0};
-    sb_printf(&b, "%s(", fn);
-    for (int i = 0; i < n; i++) sb_printf(&b, "%s%s", i ? ", " : "", val(t, a[i]).s);
-    sb_puts(&b, ")");
-    struct ex r = ev(xs(t, "%s", b.p), result);
-    free(b.p);
-    return r;
+    size_t length[16], prefix = strlen(fn), size = prefix + 3;
+    if (n > 16) fail(t, "too many arguments");
+    for (int i = 0; i < n; ++i) {
+        a[i] = val(t, a[i]);
+        length[i] = strlen(a[i].s);
+        if (size > SIZE_MAX - 2 - length[i]) longjmp(t->pp.jb, 2);
+        size += length[i] + (i ? 2 : 0);
+    }
+    char *call = string_space(&t->pp, size);
+    memcpy(call, fn, prefix);
+    char *p = call + prefix;
+    *p++ = '(';
+    for (int i = 0; i < n; ++i) {
+        if (i) { *p++ = ','; *p++ = ' '; }
+        memcpy(p, a[i].s, length[i]);
+        p += length[i];
+    }
+    *p++ = ')';
+    *p = 0;
+    return ev(call, result);
 }
 
 static void unify(struct tr *t, struct ex *a, int n)
@@ -2201,7 +2791,7 @@ static struct ex call_builtin(struct tr *t, const char *name)
 static struct ex parse_primary(struct tr *t)
 {
     if (tk_kind(t) == TK_NUM) {
-        char *s = t->lx.t[t->pos++].s;
+        const char *s = t->lx.t[t->pos++].s;
         size_t n = strlen(s);
         int hex = n > 1 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X');
         char buf[64];
@@ -2266,31 +2856,24 @@ static struct ex parse_primary(struct tr *t)
         struct ex a[16];
         int n;
         parse_args_list(t, a, &n, 16);
-        for (int i = 0; i < n; i++) a[i] = val(t, a[i]);
-        if (ty.base == B_BOOL) ty.bits = 32; else ty.bits = 32;
-        if (n == 1 && ty.n == 1 && !ty.cols) return ev(xs(t, "%s(%s)", ty_name(t, ty), a[0].s), ty);
+        ty.bits = 32;
         return join_args(t, ty_name(t, ty), a, n, ty);
     }
-    if (luna_streq(name, "true") || luna_streq(name, "false")) { t->pos++; return ev(xs(t, "%s", name), mk(B_BOOL, 1)); }
+    if (luna_streq(name, "true") || luna_streq(name, "false")) { t->pos++; return ev(name, mk(B_BOOL, 1)); }
     struct sym *s = sym_find(t, name);
     if (s) {
         t->pos++;
         switch (s->kind) {
         case S_BUFSTRUCT: case S_BUFPTR: {
-            struct ex e = ev(xs(t, "0u"), s->t);
+            struct ex e = ev("0u", s->t);
             e.bufref = 1;
             e.buf = s->idx;
             e.sym = (int)(s - t->syms);
             if (s->kind == S_BUFPTR) e.t.arr = -1;
             return e;
         }
-        case S_TEX: case S_SAMPLER: {
-            struct ex e = ev(xs(t, "%s", s->glsl), s->t);
-            e.sym = (int)(s - t->syms);
-            return e;
-        }
         default: {
-            struct ex e = ev(xs(t, "%s", s->glsl), s->t);
+            struct ex e = ev(s->glsl, s->t);
             e.sym = (int)(s - t->syms);
             return e;
         }
@@ -2361,7 +2944,7 @@ static struct ex parse_postfix(struct tr *t)
                 t->in_used[m - sd->m] = 1;
                 const char *g = t->vertex ? xs(t, "in_%s", m->name) :
                     m->attr == A_POSITION ? "gl_FragCoord" : vary_name(t, m);
-                e = ev((char *)g, m->t);
+                e = ev(g, m->t);
                 if (!t->vertex && m->attr == A_FRONT_FACING) e = ev("gl_FrontFacing", m->t);
                 continue;
             }
@@ -2378,7 +2961,7 @@ static struct ex parse_postfix(struct tr *t)
                 case A_CLIP: g = "gl_Position.x"; break; /* clip distances are not forwarded */
                 default: g = vary_name(t, m); break;
                 }
-                e = ev((char *)g, m->t);
+                e = ev(g, m->t);
                 if (m->attr == A_CLIP) e.t = mk(B_FLOAT, 1);
                 continue;
             }
@@ -2558,9 +3141,10 @@ static struct ex parse_texture_method(struct tr *t, struct ex tex, const char *m
     struct ex a[8];
     int n;
     parse_args_list(t, a, &n, 8);
-    t->tex_used[ti] = 1;
+    struct msl_tex *binding = &t->st->tex[ti];
+    if (!binding->name[0])
+        snprintf(binding->name, sizeof binding->name, "%.*s", (int)sizeof binding->name - 1, ts->glsl);
     t->tex_kind[ti] = kind;
-    snprintf(t->tex_name[ti], sizeof t->tex_name[ti], "%s", ts->glsl);
     int depth = kind == TX_DEPTH2D || kind == TX_DEPTHCUBE || kind == TX_DEPTH2DARRAY;
     int array = kind == TX_2DARRAY || kind == TX_DEPTH2DARRAY;
     int dims = (kind == TX_3D || kind == TX_CUBE || kind == TX_DEPTHCUBE) ? 3 : 2;
@@ -2704,14 +3288,13 @@ static void parse_declaration(struct tr *t, struct sb *o, int global)
         parse_attrs(t, &at);
         if (y.base == B_STRUCT && !global) {
             struct sdef *sd = &t->structs[y.sidx];
-            if (sd == &t->structs[t->out_sidx] && t->out_sidx >= 0) {
-                struct sym *s = sym_add(t, name, y, S_OUTPUT);
-                (void)s;
+            if (t->out_sidx >= 0 && sd == &t->structs[t->out_sidx]) {
+                sym_add(t, name, y, S_OUTPUT);
                 continue;
             }
             fail(t, "local variables of structure type are not supported");
         }
-        char *init = NULL;
+        const char *init = NULL;
         if (at.has_constant) {                              /* constant T name [[function_constant(N)]]; */
             uint64_t bits = constant_bits(t, at.constant);
             float f;
@@ -2721,25 +3304,21 @@ static void parse_declaration(struct tr *t, struct sb *o, int global)
                    y.base == B_UINT ? xs(t, "%uu", (unsigned)bits) : xs(t, "%d", (int)bits);
         } else if (accept_token(t, "=")) {
             if (accept_token(t, "{")) {
-                struct sb b = {0};
                 int count = 0;
                 struct ty el = y;
                 el.arr = 0;
-                sb_printf(&b, "%s[%%d](", ty_name(t, el));
                 struct sb items = {0};
                 while (!is(t, "}")) {
                     struct ex e = val(t, parse_assign(t));
                     if (e.t.base != el.base && rank_of(e.t.base) >= 0) e = conv(t, e, el.base);
-                    sb_printf(&items, "%s%s", count ? ", " : "", e.s);
+                    if (count) sb_puts(&items, ", ");
+                    sb_puts(&items, e.s);
                     count++;
                     if (!accept_token(t, ",")) break;
                 }
                 expect(t, "}");
                 if (unsized || !y.arr) y.arr = count;
-                char head[96];
-                snprintf(head, sizeof head, b.p, y.arr);
-                init = xs(t, "%s%s)", head, items.p ? items.p : "");
-                free(b.p);
+                init = xs(t, "%s[%d](%s)", ty_name(t, el), y.arr, items.p ? items.p : "");
                 free(items.p);
             } else {
                 struct ex e = val(t, parse_assign(t));
@@ -2877,6 +3456,7 @@ static void stmt(struct tr *t, struct sb *o)
                 /* (Output){ .member = value, ... }: each member is assigned to its stage output. */
                 struct sdef *sd = &t->structs[lit.sidx];
                 for (int index = 0; !is(t, "}"); index++) {
+                    if (!sd->count) fail(t, "initializer for empty struct");
                     struct member *m = &sd->m[index < sd->count ? index : 0];
                     if (accept_token(t, ".")) {
                         const char *name = ident(t);
@@ -2917,10 +3497,15 @@ static void parse_struct(struct tr *t)
 {
     expect(t, "struct");
     const char *name = ident(t);
-    if (t->nstructs == t->cstructs) { t->cstructs = t->cstructs ? t->cstructs * 2 : 16; t->structs = realloc(t->structs, t->cstructs * sizeof *t->structs); }
-    struct sdef *sd = &t->structs[t->nstructs];
-    memset(sd, 0, sizeof *sd);
-    snprintf(sd->name, sizeof sd->name, "%s", name);
+    if ((size_t)t->nstructs == t->cstructs) {
+        t->cstructs = t->cstructs ? t->cstructs * 2 : 4;
+        t->structs = grow_array(&t->pp, t->structs, t->cstructs, sizeof *t->structs);
+    }
+    /* Own partial members during error cleanup. Publish the type name only
+     * after its layout is complete, so it cannot refer to itself. */
+    struct sdef *sd = &t->structs[t->nstructs++];
+    *sd = (struct sdef){0};
+    int capacity = 0;
     expect(t, "{");
     unsigned offset = 0, align = 1;
     while (!is(t, "}")) {
@@ -2933,16 +3518,15 @@ static void parse_struct(struct tr *t)
             struct attrs at;
             parse_attrs(t, &at);
             if (at.has_constant && !(constant_bits(t, at.constant) & 255)) continue;   /* the member exists only if the constant is true */
-            if (sd->count >= 96) fail(t, "struct too large");
+            if (sd->count == capacity)
+                sd->m = grow_table(t, sd->m, &capacity, sizeof *sd->m, MSL_MAX_MEMBERS, "struct too large");
             struct member *m = &sd->m[sd->count++];
             snprintf(m->name, sizeof m->name, "%s", mname);
             m->t = y;
             m->attr = at.attr; m->flat = at.flat; m->value = at.value;
             snprintf(m->user, sizeof m->user, "%s", at.user);
-            unsigned size, a;
-            ty_layout(t, y, &size, &a);
-            unsigned al = y.arr > 0 ? (y.base == B_STRUCT ? t->structs[y.sidx].align : a) : a;
-            if (y.arr > 0) { struct ty e = y; e.arr = 0; unsigned es, ea; ty_layout(t, e, &es, &ea); al = ea; }
+            unsigned size, al;
+            ty_layout(t, y, &size, &al);
             offset = (offset + al - 1) & ~(al - 1);
             m->offset = offset;
             offset += size;
@@ -2954,7 +3538,7 @@ static void parse_struct(struct tr *t)
     accept_token(t, ";");
     sd->align = align;
     sd->size = (offset + align - 1) & ~(align - 1);
-    t->nstructs++;
+    snprintf(sd->name, sizeof sd->name, "%s", name);
 }
 
 /* __attribute__((always_inline)) and the like do not change what a function computes. */
@@ -3059,7 +3643,7 @@ static GLenum sampler_target(int kind)
     return GL_TEXTURE_2D;
 }
 
-static void parse_params(struct tr *t, int entry, struct sb *decl_params)
+static void parse_params(struct tr *t, struct sb *decl_params)
 {
     expect(t, "(");
     int first = 1;
@@ -3072,7 +3656,7 @@ static void parse_params(struct tr *t, int entry, struct sb *decl_params)
         while (is(t, "[") && strcmp(tk_at(t, 1), "[")) { t->pos++; if (!accept_token(t, "]")) { ty.arr = const_int(t); expect(t, "]"); } }
         struct attrs at;
         parse_attrs(t, &at);
-        if (entry) {
+        if (!decl_params) {
             struct sym *s;
             switch (at.attr) {
             case A_STAGE_IN:
@@ -3084,9 +3668,7 @@ static void parse_params(struct tr *t, int entry, struct sb *decl_params)
                 s = sym_add(t, name, ty, ptr ? S_BUFPTR : S_BUFSTRUCT);
                 s->idx = at.bind;
                 t->buf_used[at.bind] = 1;
-                if (ty.base == B_STRUCT) t->buf_size[at.bind] = t->structs[ty.sidx].size;
-                else t->buf_size[at.bind] = 0;
-                if (ptr) t->buf_size[at.bind] = 0;
+                t->buf_size[at.bind] = !ptr && ty.base == B_STRUCT ? t->structs[ty.sidx].size : 0;
                 break;
             }
             case A_TEXTURE:
@@ -3095,14 +3677,15 @@ static void parse_params(struct tr *t, int entry, struct sb *decl_params)
                 s->idx = at.bind;
                 break;
             case A_SAMPLER:
+                if (at.bind < 0 || at.bind >= 16) fail(t, "sampler index out of range");
                 s = sym_add(t, name, ty, S_SAMPLER);
                 s->idx = at.bind;
                 break;
-            case A_VERTEX_ID: s = sym_add(t, name, mk(B_UINT, 1), S_EXPR); snprintf(s->glsl, sizeof s->glsl, "uint(gl_VertexID)"); break;
-            case A_INSTANCE_ID: s = sym_add(t, name, mk(B_UINT, 1), S_EXPR); snprintf(s->glsl, sizeof s->glsl, "uint(gl_InstanceID)"); break;
-            case A_BASE_INSTANCE: case A_BASE_VERTEX: s = sym_add(t, name, mk(B_UINT, 1), S_EXPR); snprintf(s->glsl, sizeof s->glsl, "0u"); break;
-            case A_POSITION: s = sym_add(t, name, mk(B_FLOAT, 4), S_EXPR); snprintf(s->glsl, sizeof s->glsl, "gl_FragCoord"); break;
-            case A_FRONT_FACING: s = sym_add(t, name, mk(B_BOOL, 1), S_EXPR); snprintf(s->glsl, sizeof s->glsl, "gl_FrontFacing"); break;
+            case A_VERTEX_ID: sym_add(t, name, mk(B_UINT, 1), S_EXPR)->glsl = "uint(gl_VertexID)"; break;
+            case A_INSTANCE_ID: sym_add(t, name, mk(B_UINT, 1), S_EXPR)->glsl = "uint(gl_InstanceID)"; break;
+            case A_BASE_INSTANCE: case A_BASE_VERTEX: sym_add(t, name, mk(B_UINT, 1), S_EXPR)->glsl = "0u"; break;
+            case A_POSITION: sym_add(t, name, mk(B_FLOAT, 4), S_EXPR)->glsl = "gl_FragCoord"; break;
+            case A_FRONT_FACING: sym_add(t, name, mk(B_BOOL, 1), S_EXPR)->glsl = "gl_FrontFacing"; break;
             default: fail(t, "unsupported entry parameter '%s'", name);
             }
             (void)ref;
@@ -3132,10 +3715,11 @@ static void finish_stage(struct tr *t, struct sb *out, struct sdef *in_def, stru
         st->nbuf++;
     }
     for (int i = 0; i < 16; i++) {
-        if (!t->tex_used[i]) continue;
-        sb_printf(out, "uniform highp %s %s;\n", sampler_type(t->tex_kind[i], t->tex_shadow[i]), t->tex_name[i]);
+        /* Compact active bindings in slot order. The destination never exceeds i. */
+        if (!st->tex[i].name[0]) continue;
         struct msl_tex *x = &st->tex[st->ntex++];
-        snprintf(x->name, sizeof x->name, "%s", t->tex_name[i]);
+        if (x != &st->tex[i]) *x = st->tex[i];
+        sb_printf(out, "uniform highp %s %s;\n", sampler_type(t->tex_kind[i], t->tex_shadow[i]), x->name);
         x->index = i;
         x->sampler = t->tex_sampler[i] ? t->tex_sampler[i] - 1 : i;
         x->target = sampler_target(t->tex_kind[i]);
@@ -3143,26 +3727,28 @@ static void finish_stage(struct tr *t, struct sb *out, struct sdef *in_def, stru
     if (in_def) decl_attr_in(t, out, in_def);
     if (out_def) decl_outputs(t, out, out_def);
     if (t->ret_plain) sb_printf(out, "layout(location = 0) out %s fo_0;\n", ty_name(t, t->ret_ty));
-    sb_puts(out, t->globals.p ? t->globals.p : "");
-    sb_puts(out, t->helpers.p ? t->helpers.p : "");
+    if (t->globals.n) sb_add(out, t->globals.p, t->globals.n);
+    if (t->helpers.n) sb_add(out, t->helpers.p, t->helpers.n);
     sb_puts(out, "void main()\n");
-    sb_puts(out, main_body->p ? main_body->p : "{}\n");
+    if (main_body->n) sb_add(out, main_body->p, main_body->n);
+    else sb_puts(out, "{}\n");
 }
 
 static void free_translator(struct tr *t)
 {
-    for (size_t i = 0; i < t->lx.n; i++) free(t->lx.t[i].s);
     free(t->lx.t);
-    for (size_t i = 0; i < t->narena; i++) free(t->arena[i]);
-    free(t->arena);
-    for (size_t i = 0; i < t->pp.nm; i++) {
-        free(t->pp.m[i].name);
-        for (size_t k = 0; k < t->pp.m[i].body.n; k++) free(t->pp.m[i].body.t[k].s);
-        free(t->pp.m[i].body.t);
+    while (t->pp.strings) {
+        struct string_block *b = t->pp.strings;
+        t->pp.strings = b->next;
+        free(b);
     }
-    free(t->pp.m);
+    for (size_t i = 0; i < NAME_BUCKETS; ++i)
+        while (t->pp.macros[i]) macro_remove(&t->pp.macros[i]);
+    for (int i = 0; i < t->nstructs; ++i) free(t->structs[i].m);
     free(t->structs);
-    free(t->globals.p); free(t->helpers.p); free(t->body.p);
+    free(t->syms);
+    free(t->funcs);
+    free(t->globals.p); free(t->helpers.p);
 }
 
 void msl_stage_free(struct msl_stage *stage)
@@ -3184,20 +3770,15 @@ int msl_translate(const char *source, const char *entry, int vertex, const struc
     t->out_sidx = -1;
     t->in_sidx = -1;
     memset(out, 0, sizeof *out);
-    /* Predefined macros of the Metal compiler for this device. */
-    static const char *const defs[][2] = {{"__HAVE_FMA__", "1"}, {"__METAL_VERSION__", "120"}, {"__METAL_IOS__", "1"}};
-    for (unsigned i = 0; i < 3; i++) {
-        t->pp.m = realloc(t->pp.m, (t->pp.nm + 1) * sizeof *t->pp.m);
-        struct macro *m = &t->pp.m[t->pp.nm++];
-        m->name = strdup(defs[i][0]);
-        memset(&m->body, 0, sizeof m->body);
-        lex_push(&m->body, TK_NUM, defs[i][1], strlen(defs[i][1]));
-    }
-    lex_text(&t->lx, source, strlen(source), &t->pp, 1);
     int result = -1;
-    struct sb final = {0}, main_body = {0};
-    if (setjmp(t->jb)) goto done;
-    t->nsyms = 0;
+    switch (setjmp(t->pp.jb)) {
+    case 2: snprintf(error, error_size, "shader translation buffer failed"); goto done;
+    case 1: goto done;
+    }
+    /* Predefined macros of the Metal compiler for this device. */
+    static const char defs[] = "#define __HAVE_FMA__ 1\n#define __METAL_VERSION__ 120\n#define __METAL_IOS__ 1\n";
+    lex_text(&t->lx, defs, sizeof defs - 1, &t->pp, 1);
+    lex_text(&t->lx, source, strlen(source), &t->pp, 1);
     while (t->pos < t->lx.n) {
         skip_gnu_attributes(t);
         if (accept_token(t, ";")) continue;                       /* the empty declaration after a function body */
@@ -3225,38 +3806,35 @@ int msl_translate(const char *source, const char *entry, int vertex, const struc
             else if (!vertex && ty.base >= B_BOOL && ty.base <= B_FLOAT) { t->ret_plain = 1; t->ret_ty = ty; }
             else fail(t, "entry point must return a structure or a fragment colour");
             scope_push(t);
-            struct sb none = {0};
-            parse_params(t, 1, &none);
+            parse_params(t, NULL);
             struct attrs at;
             parse_attrs(t, &at);
             t->in_main = 1;
-            stmt(t, &main_body);
+            stmt(t, &t->main_body);
             t->in_main = 0;
             scope_pop(t);
-            finish_stage(t, &final, t->in_sidx >= 0 ? &t->structs[t->in_sidx] : NULL, ret, &main_body);
+            finish_stage(t, &t->final, t->in_sidx >= 0 ? &t->structs[t->in_sidx] : NULL, ret, &t->main_body);
             result = 0;
             goto done;
         }
         /* A helper function. */
-        if (t->nfuncs >= 64) fail(t, "too many functions");
-        struct func *f = &t->funcs[t->nfuncs++];
-        snprintf(f->name, sizeof f->name, "%s", name);
-        f->ret = ty;
+        if (t->nfuncs == t->cfuncs)
+            t->funcs = grow_table(t, t->funcs, &t->cfuncs, sizeof *t->funcs, 64, "too many functions");
+        t->funcs[t->nfuncs++] = (struct func){lookup_name(t, name), ty};
         scope_push(t);
-        struct sb params = {0}, body = {0};
-        parse_params(t, 0, &params);
-        sb_printf(&t->helpers, "%s m_%s(%s)\n", ty_name(t, ty), name, params.p ? params.p : "");
-        stmt(t, &body);
-        sb_puts(&t->helpers, body.p ? body.p : "{}\n");
-        free(params.p);
-        free(body.p);
+        sb_printf(&t->helpers, "%s m_%s(", ty_name(t, ty), name);
+        parse_params(t, &t->helpers);
+        sb_puts(&t->helpers, ")\n");
+        size_t start_body = t->helpers.n;
+        stmt(t, &t->helpers);
+        if (t->helpers.n == start_body) sb_puts(&t->helpers, "{}\n");
         scope_pop(t);
     }
     snprintf(error, error_size, "entry point '%s' not found", entry);
 done:
-    if (result == 0) { out->glsl = final.p; final.p = NULL; }
-    free(final.p);
-    free(main_body.p);
+    if (result == 0) { out->glsl = t->final.p; t->final.p = NULL; }
+    free(t->final.p);
+    free(t->main_body.p);
     free_translator(t);
     free(t);
     return result;

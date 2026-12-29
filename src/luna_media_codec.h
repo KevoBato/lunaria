@@ -2,7 +2,9 @@
 /*
  * Native media codec support in one file: the NDK AMediaFormat key/value store
  * and its key names, the encoder that the NDK's AMediaCodec calls reach, and the
- * FDK AAC encoder behind it.
+ * FDK AAC encoder behind it. LUNA_VIDEO_IMPLEMENTATION builds the optional
+ * host video decoder separately so only that library needs FFmpeg;
+ * LUNA_CATS_IMPLEMENTATION builds the FFmpeg-free alternative to it.
  *
  * The declarations are what every includer sees -- the emulator, and the guest
  * test libraries, which are built freestanding and read nothing else.  The
@@ -18,6 +20,27 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* MediaCodec queues one compressed access unit at a time. The I420 planes
+ * remain valid until the next receive, flush or close. */
+struct luna_picture {
+  uint8_t *planes[3];
+  int stride[3], width, height, matrix, range;
+  int64_t pts_us;
+};
+
+struct luna_video_api {
+  int (*supports)(const char *name);
+  void *(*open)(const char *name);
+  void (*close)(void *decoder);
+  void (*flush)(void *decoder);
+  int (*send)(void *decoder, uint8_t *data, int size, int64_t pts_us);
+  int (*receive)(void *decoder, struct luna_picture *picture);
+};
+/* A module whose threads finish pictures after send() has returned also exports
+ * luna_video_wait_v1. It is receive() for a caller without more input: it waits
+ * for the next picture that is due and returns 0 only when none is. */
+typedef int luna_video_wait_fn(void *decoder, struct luna_picture *picture);
 
 /* ---- AMediaFormat ---- */
 
@@ -231,6 +254,806 @@ int luna_aac_encode(struct luna_aac *,const int16_t *,int samples,
 #ifdef __cplusplus
 }
 #endif
+#ifdef LUNA_VIDEO_IMPLEMENTATION
+/* Keep the FFmpeg ABI private to this optional host library. */
+#include <libavcodec/avcodec.h>
+#include <stdlib.h>
+
+struct decoder {
+  AVCodecContext *ctx;
+  AVFrame *frame;
+};
+
+static int supports(const char *name)
+{
+  return avcodec_find_decoder_by_name(name) != NULL;
+}
+
+static void close_decoder(void *opaque)
+{
+  struct decoder *d = opaque;
+  av_frame_free(&d->frame);
+  avcodec_free_context(&d->ctx);
+  free(d);
+}
+
+static void *open_decoder(const char *name)
+{
+  const AVCodec *codec = avcodec_find_decoder_by_name(name);
+  if (!codec) return NULL;
+  struct decoder *d = calloc(1, sizeof *d);
+  if (!d) return NULL;
+  d->ctx = avcodec_alloc_context3(codec);
+  d->frame = av_frame_alloc();
+  if (!d->ctx || !d->frame || avcodec_open2(d->ctx, codec, NULL) < 0) {
+    close_decoder(d);
+    return NULL;
+  }
+  return d;
+}
+
+static void flush(void *opaque)
+{
+  struct decoder *d = opaque;
+  av_frame_unref(d->frame);
+  avcodec_flush_buffers(d->ctx);
+}
+
+static int send_packet(void *opaque, uint8_t *data, int size, int64_t pts_us)
+{
+  struct decoder *d = opaque;
+  AVPacket packet = {.data = data, .size = size, .pts = pts_us,
+                     .dts = AV_NOPTS_VALUE, .pos = -1};
+  int rc = avcodec_send_packet(d->ctx, size ? &packet : NULL);
+  /* MediaCodec drains one output slot at a time after sending EOS. */
+  return !size && rc == AVERROR_EOF ? 0 : rc;
+}
+
+static int receive(void *opaque, struct luna_picture *picture)
+{
+  struct decoder *d = opaque;
+  AVFrame *f = d->frame;
+  int rc = avcodec_receive_frame(d->ctx, f);
+  if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) return 0;
+  if (rc < 0) return rc;
+  if (f->format != AV_PIX_FMT_YUV420P && f->format != AV_PIX_FMT_YUVJ420P)
+    return AVERROR(ENOTSUP);
+  *picture = (struct luna_picture){
+    .planes = {f->data[0], f->data[1], f->data[2]},
+    .stride = {f->linesize[0], f->linesize[1], f->linesize[2]},
+    .width = f->width, .height = f->height, .matrix = f->colorspace,
+    .range = f->format == AV_PIX_FMT_YUVJ420P ? AVCOL_RANGE_JPEG : f->color_range,
+    .pts_us = f->best_effort_timestamp
+  };
+  return 1;
+}
+
+const struct luna_video_api luna_video_v1 = {
+  supports, open_decoder, close_decoder, flush, send_packet, receive
+};
+#endif /* LUNA_VIDEO_IMPLEMENTATION */
+
+#ifdef LUNA_CATS_IMPLEMENTATION
+/* The alternative host module: the decoders of cats-codec (src/thirdparty),
+ * offered as luna_video_v1 and, for AAC, through the FDK decoder's own ABI. */
+#include <errno.h>
+#include <limits.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#define CATS_THREADS                      /* pictures are decoded in parallel */
+#include "thirdparty/cats_aac.h"
+#include "thirdparty/cats_avc.h"
+#include "thirdparty/cats_hevc.h"
+#include "thirdparty/cats_mpeg4v.h"
+#include "thirdparty/cats_vpx.h"
+
+enum luna_video_kind { LUNA_H264 = 1, LUNA_HEVC, LUNA_VP9, LUNA_MPEG4 };
+
+/* A decoded picture in display order: planes held in the decoder, or a copy in data. */
+struct luna_video_frame {
+  struct luna_video_frame *next;
+  struct luna_picture picture;
+  size_t capacity;
+  uint8_t *data;
+  void *held[3];
+  void (*release)(void *);
+};
+
+struct luna_video {
+  enum luna_video_kind kind;
+  struct luna_video_frame *head, *tail, *shown, *spare;
+  int error;               /* sticky within one send */
+  union {
+    struct {
+      cats_avc *d;
+      int poc_step;
+    } avc;
+    struct {
+      chd_dstate d;
+      int64_t pts[CHD_DPB]; /* by DPB slot */
+      bool ready;
+    } hevc;
+    cats_vp9d *vp9;
+    struct {
+      cats_m4v *d;
+      int references;      /* decoded since the last flush, at most two */
+      bool keyed, waiting; /* waiting: the newest reference is not shown yet */
+      bool packed;         /* DivX packed bitstream: pts[] is a sorted pool */
+      int pts_count;
+      int64_t reference_pts, pts[4];
+    } mpeg4;
+  };
+};
+
+static enum luna_video_kind video_kind(const char *name)
+{
+  return !strcmp(name, "h264") ? LUNA_H264 : !strcmp(name, "hevc") ? LUNA_HEVC :
+         !strcmp(name, "vp9") ? LUNA_VP9 : !strcmp(name, "mpeg4") ? LUNA_MPEG4 : 0;
+}
+
+/* Decoder threads: LUNARIA_MEDIA_THREADS, else half of the processors, at most
+ * four. The host's other half runs the guest, and every thread may hold one
+ * more picture back. */
+static int video_threads(void)
+{
+  const char *text = getenv("LUNARIA_MEDIA_THREADS");
+  int n = text ? atoi(text) : 0;
+  if (n < 1) {
+    n = cats_cpu_count() / 2;
+    if (n > 4) n = 4;
+  }
+  return n < 1 ? 1 : n > CATS_THREADS_MAX ? CATS_THREADS_MAX : n;
+}
+
+/* An output picture; NULL when out of memory. It gets I420 planes of its own,
+ * or with release the caller fills in planes, strides and held. */
+static struct luna_video_frame *video_queue(struct luna_video *v, unsigned w, unsigned h, int64_t pts_us,
+                                            void (*release)(void *))
+{
+  if (!w || !h || w > 8192 || h > 8192) {
+    v->error = -EINVAL;
+    return NULL;
+  }
+  const size_t cw = (w + 1) / 2, ch = (h + 1) / 2;
+  const size_t luma = (size_t)w * h, bytes = release ? 0 : luma + 2 * cw * ch;
+  struct luna_video_frame *f = v->spare;
+  if (f) v->spare = f->next;
+  else f = calloc(1, sizeof *f);
+  if (f && f->capacity < bytes) {
+    free(f->data);
+    f->data = malloc(bytes);
+    f->capacity = f->data ? bytes : 0;
+  }
+  if (!f || f->capacity < bytes) {
+    free(f);
+    v->error = -ENOMEM;
+    return NULL;
+  }
+  f->next = NULL;
+  f->release = release;
+  f->picture = (struct luna_picture){
+    .stride = {(int)w, (int)cw, (int)cw}, .width = (int)w, .height = (int)h,
+    .matrix = 2, .range = 1, .pts_us = pts_us
+  };
+  if (!release) {
+    f->picture.planes[0] = f->data;
+    f->picture.planes[1] = f->data + luma;
+    f->picture.planes[2] = f->data + luma + cw * ch;
+  }
+  if (v->tail) v->tail->next = f;
+  else v->head = f;
+  v->tail = f;
+  return f;
+}
+
+static void video_recycle(struct luna_video *v, struct luna_video_frame *f)
+{
+  while (f) {
+    struct luna_video_frame *next = f->next;
+    if (f->release)
+      for (int i = 0; i < 3; ++i) {
+        if (f->held[i]) f->release(f->held[i]);
+        f->held[i] = NULL;
+      }
+    f->release = NULL;
+    f->next = v->spare;
+    v->spare = f;
+    f = next;
+  }
+}
+
+static void plane_copy8(uint8_t *restrict out, size_t out_stride, const uint8_t *restrict in,
+                        size_t in_stride, size_t w, size_t h)
+{
+  for (size_t y = 0; y < h; ++y) memcpy(out + y * out_stride, in + y * in_stride, w);
+}
+
+/* ---- H.264 ---- */
+static void avc_picture(void *opaque, const cats_avc_frame *f)
+{
+  struct luna_video *v = opaque;
+  struct luna_video_frame *out = video_queue(v, f->width, f->height, (int64_t)f->timestamp, cats_avc_release);
+  if (!out) return;
+  struct luna_picture *p = &out->picture;
+  out->held[0] = cats_avc_hold(f);
+  p->matrix = f->matrix;
+  p->range = f->full_range ? 2 : 1;
+  for (int i = 0; i < 3; ++i) {
+    p->planes[i] = (uint8_t *)f->plane[i];
+    p->stride[i] = (int)f->stride[i];
+  }
+}
+
+/* One access unit is one picture, so it is finished without waiting for the
+ * next one. A stream that declares no reordering depth is held for the full
+ * window only until its picture order count is known to be consecutive. */
+static int avc_send(struct luna_video *v, const uint8_t *data, size_t size, int64_t pts_us)
+{
+  cats_avc *d = v->avc.d;
+  if (!size) return cats_avc_flush(d, avc_picture, v);
+  d->input_timestamp = (uint64_t)pts_us;
+  const int rc = cats_avc_decode(d, data, size, 0, avc_picture, v);
+  cats_avc__finish_pic(d);
+  for (;;) {
+    int64_t poc = INT64_MAX;
+    for (int i = 0; i < CATS_AVC_POOL; ++i)
+      if (d->pics[i].pending) {
+        if (d->pics[i].poc & 1) v->avc.poc_step = 1;
+        if (d->pics[i].poc < poc) poc = d->pics[i].poc;
+      }
+    if (poc == INT64_MAX || poc > (d->shown ? d->shown_poc + v->avc.poc_step : 0)) break;
+    cats_avc__bump(d);
+  }
+  return rc;
+}
+
+/* ---- HEVC ---- */
+static void hevc_show(struct luna_video *v, chd_pic *best)
+{
+  if (best->failed) {
+    v->error = -EINVAL;
+    return;
+  }
+  if (best->fmt != 1) {
+    v->error = -ENOTSUP;
+    return;
+  }
+  struct luna_video_frame *f = video_queue(v, best->width, best->height, v->hevc.pts[best - v->hevc.d.dpb],
+                                           best->hbd ? NULL : chd_buf_release);
+  if (!f) return;
+  struct luna_picture *out = &f->picture;
+  if (best->has_colour) out->matrix = (int)best->matrix;
+  out->range = best->full_range ? 2 : 1;
+  for (int i = 0; i < 3; ++i) {
+    const unsigned sub = i ? 1 : 0;
+    if (!best->hbd) {
+      f->held[i] = chd_buf_hold(best->pl[i]);
+      out->planes[i] = best->pl[i] + (size_t)(best->crop_t >> sub) * best->stride[i] + (best->crop_l >> sub);
+      out->stride[i] = (int)best->stride[i];
+      continue;
+    }
+    for (size_t y = 0; y < (best->height + sub) >> sub; ++y)
+      chd_pic_row8(best, (unsigned)i, best->crop_l >> sub, (best->crop_t >> sub) + y,
+                   out->planes[i] + y * out->stride[i], out->stride[i]);
+  }
+}
+
+/* Copies out the pictures that the threads have finished, or all of them. */
+static void hevc_ready(struct luna_video *v, bool drain)
+{
+  chd_dstate *d = &v->hevc.d;
+  if (!d->mt) return;
+  cats_frame_threads *f = &d->mt->f;
+  while (f->nqueue && chd_pic_ready(d, &d->dpb[f->queue[0]], drain)) {
+    hevc_show(v, &d->dpb[f->queue[0]]);
+    cats_frames_dequeue(f);
+  }
+}
+
+static void hevc_output(struct luna_video *v, bool drain)
+{
+  chd_dstate *d = &v->hevc.d;
+  for (;;) {
+    unsigned waiting = 0;
+    chd_pic *best = NULL;
+    for (int i = 0; i < CHD_DPB; ++i) {
+      chd_pic *p = &d->dpb[i];
+      if (!p->used || !p->out || p == d->cur) continue;
+      ++waiting;
+      if (!best || p->cvs < best->cvs || (p->cvs == best->cvs && p->poc < best->poc)) best = p;
+    }
+    if (!best || (!drain && best->cvs >= d->cvs && waiting <= d->reorder)) break;
+    if (d->mt) cats_frames_queue(&d->mt->f, (int)(best - d->dpb));
+    else hevc_show(v, best);
+    best->out = 0;
+    if (!best->ref) chd_pic_release(best);
+  }
+  hevc_ready(v, drain);
+}
+
+static int hevc_finish(struct luna_video *v, int64_t pts_us)
+{
+  chd_dstate *d = &v->hevc.d;
+  if (!d->started) return 0;
+  const int rc = chd_finish_pic(d);
+  if (!rc) v->hevc.pts[d->last - d->dpb] = pts_us;
+  chd_reset_picture(d);
+  hevc_output(v, false);
+  return rc;
+}
+
+static int hevc_send(struct luna_video *v, const uint8_t *data, size_t size, int64_t pts_us)
+{
+  chd_dstate *d = &v->hevc.d;
+  if (!size) {
+    hevc_output(v, true);
+    return 0;
+  }
+  size_t cursor = chd_annexb_start(data, size), length;
+  if (cursor == SIZE_MAX) return -EINVAL;
+  const uint8_t *nal;
+  int rc = 0, status;
+  while (chd_annexb_next(data, size, &cursor, &nal, &length)) {
+    status = chd_nal(d, nal, length);
+    if (!status && d->finished) {
+      status = hevc_finish(v, pts_us);
+      if (!rc) rc = status;
+      status = chd_nal(d, nal, length);
+    }
+    if (status) {
+      chd_reset_picture(d);
+      if (!rc) rc = status;
+    }
+  }
+  status = hevc_finish(v, pts_us);
+  return rc ? rc : status;
+}
+
+/* ---- VP9 ---- */
+static void vp9_release(void *held)
+{
+  cats_vp9d_frame *f = held;
+  cats_vp9d_frame_unref(&f);
+}
+
+static int vp9_send(struct luna_video *v, const uint8_t *data, size_t size, int64_t pts_us)
+{
+  /* The bitstream's color_space in H.273 matrix numbers. */
+  static const uint8_t matrix[8] = {2, 5, 1, 6, 7, 9, 2, 0};
+  if (!size) return 0;
+  const int rc = cats_vp9d_decode(v->vp9, data, size);
+  cats_vp9d_frame *f = v->vp9->out;
+  if (rc || !f) return rc;
+  if (f->ssx != 1 || f->ssy != 1) return -ENOTSUP;
+  struct luna_video_frame *out = video_queue(v, (unsigned)f->w, (unsigned)f->h, pts_us, f->hbd ? NULL : vp9_release);
+  if (!out) return 0;
+  struct luna_picture *p = &out->picture;
+  p->matrix = matrix[v->vp9->color_space & 7];
+  p->range = v->vp9->color_range ? 2 : 1;
+  if (!f->hbd) {
+    ++f->refs;
+    out->held[0] = f;
+    for (int i = 0; i < 3; ++i) {
+      p->planes[i] = f->p[i];
+      p->stride[i] = f->stride[i];
+    }
+    return 0;
+  }
+  for (int i = 0; i < 3; ++i)
+    for (size_t y = 0, rows = i ? ((size_t)f->h + 1) / 2 : (size_t)f->h; y < rows; ++y)
+      cats_vp9d_row8(f, i, y, p->planes[i] + y * p->stride[i], p->stride[i]);
+  return 0;
+}
+
+/* ---- MPEG-4 Visual ---- */
+static void mpeg4_add_pts(struct luna_video *v, int64_t pts_us)
+{
+  int n = v->mpeg4.pts_count;
+  int64_t *pts = v->mpeg4.pts;
+  if (n == 4) memmove(pts, pts + 1, --n * sizeof *pts);
+  int at = n;
+  for (; at && pts[at - 1] > pts_us; --at) pts[at] = pts[at - 1];
+  pts[at] = pts_us;
+  v->mpeg4.pts_count = n + 1;
+}
+
+static void mpeg4_output(struct luna_video *v, int index, int64_t pts_us)
+{
+  const cats_m4v *d = v->mpeg4.d;
+  if (v->mpeg4.packed && v->mpeg4.pts_count) {
+    pts_us = v->mpeg4.pts[0];
+    memmove(v->mpeg4.pts, v->mpeg4.pts + 1, --v->mpeg4.pts_count * sizeof pts_us);
+  }
+  struct luna_video_frame *out = video_queue(v, d->w, d->h, pts_us, NULL);
+  if (!out) return;
+  struct luna_picture *p = &out->picture;
+  for (int i = 0; i < 3; ++i)
+    plane_copy8(p->planes[i], p->stride[i], d->fr[index][i], i ? d->cs : d->ys,
+                p->stride[i], i ? (d->h + 1) / 2 : d->h);
+}
+
+static void mpeg4_drain(struct luna_video *v)
+{
+  if (v->mpeg4.waiting) mpeg4_output(v, v->mpeg4.d->ref_i, v->mpeg4.reference_pts);
+  v->mpeg4.waiting = false;
+}
+
+static size_t mpeg4_vop(const uint8_t *data, size_t size, size_t at)
+{
+  for (; at + 4 < size; ++at)
+    if (!data[at] && !data[at + 1] && data[at + 2] == 1 && data[at + 3] == 0xb6) return at;
+  return size;
+}
+
+/* Whether the VOP after a start code carries a picture. */
+static bool mpeg4_coded(const cats_m4v *d, const uint8_t *vop, size_t size)
+{
+  cats_m4v__br b = {.p = vop, .nbits = size * 8};
+  cats_m4v__skip(&b, 2);
+  while (cats_m4v__get(&b, 1) && !b.err) {}
+  cats_m4v__skip(&b, 2 + d->time_bits);
+  return cats_m4v__get(&b, 1) && !b.err;
+}
+
+static int mpeg4_send(struct luna_video *v, const uint8_t *data, size_t size, int64_t pts_us)
+{
+  if (!size) {
+    mpeg4_drain(v);
+    return 0;
+  }
+  size_t vop = mpeg4_vop(data, size, 0);
+  size_t next = vop < size ? mpeg4_vop(data, size, vop + 4) : size;
+  if (next < size && !v->mpeg4.packed) {
+    v->mpeg4.packed = true;
+    if (v->mpeg4.waiting) mpeg4_add_pts(v, v->mpeg4.reference_pts);
+  }
+  if (v->mpeg4.packed) mpeg4_add_pts(v, pts_us);
+  for (size_t at = 0; at < size;) {
+    cats_m4v *d = v->mpeg4.d;
+    /* The placeholder that follows a packet of two pictures. */
+    if (v->mpeg4.packed && d->have_vol && vop < size && !mpeg4_coded(d, data + vop + 4, next - vop - 4)) return 0;
+    int rc = cats_m4v_decode(d, data + at, next - at);
+    if (rc == -2 && d->have_vol) { /* a new sequence with another size */
+      mpeg4_drain(v);
+      cats_m4v *fresh = cats_m4v_new(NULL, 0);
+      if (!fresh) return -ENOMEM;
+      fresh->decode_b = 1;
+      cats_m4v_free(d);
+      v->mpeg4.d = d = fresh;
+      v->mpeg4.keyed = false;
+      v->mpeg4.references = 0;
+      rc = cats_m4v_decode(d, data + at, next - at);
+    }
+    if (rc < 0) return rc;
+    if (!rc && d->pict_type == 2) {
+      if (v->mpeg4.references == 2) mpeg4_output(v, d->show_i, pts_us);
+    } else if (!rc) {
+      if (!d->pict_type) v->mpeg4.keyed = true;
+      if (v->mpeg4.keyed) {
+        if (v->mpeg4.waiting) mpeg4_output(v, d->old_i, v->mpeg4.reference_pts);
+        v->mpeg4.reference_pts = pts_us;
+        v->mpeg4.waiting = true;
+        if (v->mpeg4.references < 2) ++v->mpeg4.references;
+        if (d->low_delay || d->vo_type == 1) mpeg4_drain(v);
+      }
+    }
+    at = vop = next;
+    next = at < size ? mpeg4_vop(data, size, at + 4) : size;
+  }
+  return 0;
+}
+
+/* ---- Common interface ---- */
+static bool luna_video_supported(const char *name)
+{
+  return video_kind(name) != 0;
+}
+
+/* Drops every picture; the parameter sets stay. */
+static void luna_video_flush(struct luna_video *v)
+{
+  if (v->kind == LUNA_H264 && v->avc.d) (void)cats_avc_flush(v->avc.d, NULL, NULL);
+  else if (v->kind == LUNA_HEVC) {
+    chd_dstate *d = &v->hevc.d;
+    chd_reset_picture(d);
+    if (d->mt) {
+      cats_threads_wait_all(&d->mt->f.t);
+      while (d->mt->f.nqueue) cats_frames_dequeue(&d->mt->f);
+    }
+    for (int i = 0; i < CHD_DPB; ++i) if (d->dpb[i].used) chd_pic_release(&d->dpb[i]);
+    d->after_eos = 1;
+  } else if (v->kind == LUNA_MPEG4) {
+    v->mpeg4.keyed = v->mpeg4.waiting = false;
+    v->mpeg4.references = v->mpeg4.pts_count = 0;
+  }
+  video_recycle(v, v->head);
+  video_recycle(v, v->shown);
+  v->head = v->tail = v->shown = NULL;
+}
+
+static void luna_video_close(struct luna_video *v)
+{
+  if (!v) return;
+  luna_video_flush(v);
+  while (v->spare) {
+    struct luna_video_frame *f = v->spare;
+    v->spare = f->next;
+    free(f->data);
+    free(f);
+  }
+  if (v->kind == LUNA_H264) cats_avc_free(v->avc.d);
+  else if (v->kind == LUNA_HEVC) chd_dec_free(&v->hevc.d);
+  else if (v->kind == LUNA_VP9) cats_vp9d_free(v->vp9);
+  else cats_m4v_free(v->mpeg4.d);
+  free(v);
+}
+
+static struct luna_video *luna_video_open(const char *name)
+{
+  struct luna_video *v = calloc(1, sizeof *v);
+  if (!v) return NULL;
+  v->kind = video_kind(name);
+  bool ok = false;
+  switch (v->kind) {
+  case LUNA_H264:
+    v->avc.d = cats_avc_new();
+    v->avc.poc_step = 2;
+    ok = v->avc.d && !cats_avc_set_threads(v->avc.d, video_threads());
+    break;
+  case LUNA_HEVC:
+    ok = !chd_dec_init(&v->hevc.d) && !chd_set_threads(&v->hevc.d, video_threads());
+    break;
+  case LUNA_VP9:
+    v->vp9 = cats_vp9d_create();
+    ok = v->vp9 && !cats_vp9d_set_threads(v->vp9, video_threads());
+    break;
+  case LUNA_MPEG4:
+    v->mpeg4.d = cats_m4v_new(NULL, 0);
+    ok = v->mpeg4.d != NULL;
+    if (ok) v->mpeg4.d->decode_b = 1;
+    break;
+  default:
+    free(v);
+    return NULL;
+  }
+  if (ok) return v;
+  luna_video_close(v);
+  return NULL;
+}
+
+static int luna_video_send(struct luna_video *v, const uint8_t *data, size_t size, int64_t pts_us)
+{
+  v->error = 0;
+  const int rc = v->kind == LUNA_H264 ? avc_send(v, data, size, pts_us) :
+                 v->kind == LUNA_HEVC ? hevc_send(v, data, size, pts_us) :
+                 v->kind == LUNA_VP9 ? vp9_send(v, data, size, pts_us) :
+                 mpeg4_send(v, data, size, pts_us);
+  return rc ? rc : v->error;
+}
+
+/* Whether a picture that is due is still with the threads; waits until it is finished. */
+static bool video_wait_due(struct luna_video *v)
+{
+  if (v->kind == LUNA_H264 && v->avc.d->mt) {
+    cats_avc *d = v->avc.d;
+    if (!d->mt->f.nqueue) return false;
+    cats_progress_wait(&d->mt->f.t, &d->pics[d->mt->f.queue[0]].lines, INT_MAX);
+    return true;
+  }
+  if (v->kind == LUNA_HEVC && v->hevc.d.mt) {
+    chd_dstate *d = &v->hevc.d;
+    return d->mt->f.nqueue && chd_pic_ready(d, &d->dpb[d->mt->f.queue[0]], 1);
+  }
+  return false;
+}
+
+static bool luna_video_receive(struct luna_video *v, struct luna_picture *picture, bool wait)
+{
+  video_recycle(v, v->shown);
+  v->shown = NULL;
+  while (!v->head) {
+    const bool more = wait && video_wait_due(v);
+    if (v->kind == LUNA_H264 && v->avc.d->mt) cats_avc__drain(v->avc.d, 0);
+    else if (v->kind == LUNA_HEVC) hevc_ready(v, false);
+    if (!more) break;
+  }
+  struct luna_video_frame *f = v->head;
+  if (!f) return false;
+  v->head = f->next;
+  if (!v->head) v->tail = NULL;
+  f->next = NULL;
+  v->shown = f;
+  *picture = f->picture;
+  return true;
+}
+
+/* ---- AAC ---- */
+struct luna_aac_decoder {
+  cats_aac__decoder d;
+  uint8_t config[64];
+  size_t config_bytes;
+  bool probing;            /* SBR may turn up in the first access unit */
+  double pcm[2048 * 8];
+};
+
+static int aac_restart(struct luna_aac_decoder *a)
+{
+  cats_aac__sbr_free(&a->d);
+  memset(&a->d, 0, sizeof a->d);
+  /* 2: a parametric-stereo stream plays as its mono downmix. */
+  return cats_aac__asc_init_ex(&a->d, a->config, a->config_bytes, 2);
+}
+
+static void luna_aac_decoder_close(struct luna_aac_decoder *a)
+{
+  if (!a) return;
+  cats_aac__sbr_free(&a->d);
+  free(a);
+}
+
+static struct luna_aac_decoder *luna_aac_decoder_open(const uint8_t *config, size_t bytes)
+{
+  if (!config || bytes < 2 || bytes > sizeof ((struct luna_aac_decoder *)0)->config) return NULL;
+  struct luna_aac_decoder *a = calloc(1, sizeof *a);
+  if (!a) return NULL;
+  memcpy(a->config, config, bytes);
+  a->config_bytes = bytes;
+  if (aac_restart(a)) {
+    luna_aac_decoder_close(a);
+    return NULL;
+  }
+  a->probing = !a->d.sbr && a->d.stats.sample_rate <= 24000;
+  return a;
+}
+
+static void luna_aac_decoder_flush(struct luna_aac_decoder *a)
+{
+  const bool sbr = a->d.sbr != NULL;
+  (void)aac_restart(a);
+  if (sbr && !a->d.sbr) (void)cats_aac__sbr_enable(&a->d);
+}
+
+static int luna_aac_decode(struct luna_aac_decoder *a, const uint8_t *data, size_t bytes,
+                    int16_t *out, size_t capacity, int *rate, int *channels)
+{
+  cats_aac__decoder *d = &a->d;
+  const bool probe = a->probing;
+  a->probing = false;
+  d->sbr_probe = probe;
+  if (cats_aac__read_au(d, data, bytes, a->pcm)) return -1;
+  if (probe && d->sbr_seen) {
+    /* Implicit HE-AAC signalling: start again at twice the core rate. */
+    if (aac_restart(a) || cats_aac__sbr_enable(d) || cats_aac__read_au(d, data, bytes, a->pcm)) return -1;
+  }
+  const unsigned frames = cats_aac__au_frames(d);
+  const size_t samples = (size_t)frames * d->layout.ch;
+  if (!samples || samples > capacity) return -1;
+  for (size_t i = 0; i < samples; ++i) {
+    const double v = a->pcm[i] * 32768.0;
+    out[i] = v >= 32767.0 ? 32767 : v <= -32768.0 ? -32768 : (int16_t)lrint(v);
+  }
+  *rate = (int)(d->sbr ? 2 * d->stats.sample_rate : d->stats.sample_rate);
+  *channels = (int)d->layout.ch;
+  return (int)frames;
+}
+
+static int cats_supports(const char *name)
+{
+  return luna_video_supported(name);
+}
+
+static void *cats_open(const char *name)
+{
+  return luna_video_open(name);
+}
+
+static void cats_close(void *decoder)
+{
+  luna_video_close(decoder);
+}
+
+static void cats_flush(void *decoder)
+{
+  luna_video_flush(decoder);
+}
+
+static int cats_send(void *decoder, uint8_t *data, int size, int64_t pts_us)
+{
+  return luna_video_send(decoder, data, size > 0 ? (size_t)size : 0, pts_us);
+}
+
+static int cats_receive(void *decoder, struct luna_picture *picture)
+{
+  return luna_video_receive(decoder, picture, false);
+}
+
+int luna_video_wait_v1(void *decoder, struct luna_picture *picture)
+{
+  return luna_video_receive(decoder, picture, true);
+}
+
+const struct luna_video_api luna_video_v1 = {
+  cats_supports, cats_open, cats_close, cats_flush, cats_send, cats_receive
+};
+
+/* The subset of the FDK AAC decoder's interface that dvm_media.c calls, for
+ * raw access units. */
+struct cats_fdk {
+  struct { int rate, frame_size, channels; } info;
+  struct luna_aac_decoder *aac;
+  uint8_t *unit;
+  size_t unit_bytes, unit_capacity;
+};
+enum { CATS_FDK_NOT_ENOUGH_BITS = 0x1002, CATS_FDK_ERROR = 0x4002, CATS_FDK_CLEAR_BUFFER = 0x0603 };
+
+void *aacDecoder_Open(int transport, unsigned layers)
+{
+  (void)layers;
+  return transport ? NULL : calloc(1, sizeof(struct cats_fdk));
+}
+
+void aacDecoder_Close(void *decoder)
+{
+  struct cats_fdk *f = decoder;
+  if (!f) return;
+  luna_aac_decoder_close(f->aac);
+  free(f->unit);
+  free(f);
+}
+
+int aacDecoder_ConfigRaw(void *decoder, uint8_t **config, const unsigned *bytes)
+{
+  struct cats_fdk *f = decoder;
+  luna_aac_decoder_close(f->aac);
+  f->aac = luna_aac_decoder_open(config[0], bytes[0]);
+  f->unit_bytes = 0;
+  return f->aac ? 0 : CATS_FDK_ERROR;
+}
+
+int aacDecoder_Fill(void *decoder, uint8_t **data, const unsigned *bytes, unsigned *valid)
+{
+  struct cats_fdk *f = decoder;
+  if (*bytes > f->unit_capacity) {
+    uint8_t *grown = realloc(f->unit, *bytes);
+    if (!grown) return CATS_FDK_ERROR;
+    f->unit = grown;
+    f->unit_capacity = *bytes;
+  }
+  if (*bytes) memcpy(f->unit, data[0], *bytes);
+  f->unit_bytes = *bytes;
+  *valid = 0;
+  return 0;
+}
+
+int aacDecoder_DecodeFrame(void *decoder, int16_t *pcm, int capacity, unsigned flags)
+{
+  struct cats_fdk *f = decoder;
+  (void)flags;               /* the history is cleared by SetParam already */
+  if (!f->unit_bytes) return CATS_FDK_NOT_ENOUGH_BITS;
+  const int frames = f->aac && capacity > 0 ?
+                     luna_aac_decode(f->aac, f->unit, f->unit_bytes, pcm, (size_t)capacity,
+                                     &f->info.rate, &f->info.channels) : -1;
+  f->unit_bytes = 0;
+  if (frames < 0) return CATS_FDK_ERROR;
+  f->info.frame_size = frames;
+  return frames ? 0 : CATS_FDK_NOT_ENOUGH_BITS;
+}
+
+int aacDecoder_SetParam(void *decoder, int parameter, int value)
+{
+  struct cats_fdk *f = decoder;
+  if (parameter != CATS_FDK_CLEAR_BUFFER || !value) return 0;
+  f->unit_bytes = 0;
+  if (f->aac) luna_aac_decoder_flush(f->aac);
+  return 0;
+}
+
+const void *aacDecoder_GetStreamInfo(void *decoder)
+{
+  return &((struct cats_fdk *)decoder)->info;
+}
+#endif /* LUNA_CATS_IMPLEMENTATION */
 #endif /* LUNA_MEDIA_CODEC_H */
 
 #ifdef LUNA_MEDIA_CODEC_IMPLEMENTATION
@@ -246,7 +1069,6 @@ int luna_aac_encode(struct luna_aac *,const int16_t *,int samples,
 #include <inttypes.h>
 #include <limits.h>
 #include <pthread.h>
-#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -417,12 +1239,8 @@ static void mf_value_clear(struct mf_entry *e)
   memset(&e->value,0,sizeof e->value);
   e->kind=MFK_NONE;
 }
-static struct mf_entry *mf_find(AMediaFormat *f,const char *name,bool create)
+static struct mf_entry *mf_add(AMediaFormat *f,const char *name)
 {
-  if (!f || !name) return NULL;
-  for (size_t i=0;i<f->count;++i)
-    if (!strcmp(f->entries[i].name,name)) return &f->entries[i];
-  if (!create) return NULL;
   if (f->count==f->capacity) {
     size_t capacity=f->capacity ? f->capacity*2 : 8;
     if (capacity<f->capacity || capacity>SIZE_MAX/sizeof *f->entries) return NULL;
@@ -435,6 +1253,13 @@ static struct mf_entry *mf_find(AMediaFormat *f,const char *name,bool create)
   struct mf_entry *e=&f->entries[f->count++];
   memset(e,0,sizeof *e); e->name=key;
   return e;
+}
+static struct mf_entry *mf_find(AMediaFormat *f,const char *name,bool create)
+{
+  if (!f || !name) return NULL;
+  for (size_t i=0;i<f->count;++i)
+    if (!strcmp(f->entries[i].name,name)) return &f->entries[i];
+  return create ? mf_add(f,name) : NULL;
 }
 AMediaFormat *luna_media_format_new(const struct luna_mf_allocator *allocator)
 {
@@ -505,11 +1330,16 @@ bool AMediaFormat_getString(AMediaFormat *f,const char *key,const char **out)
 {
   struct mf_entry *e=mf_find(f,key,false);
   if (!e) return false;
-  mf_release(&f->allocator,&e->cache);
-  if (e->kind!=MFK_STRING || !out) return false;
+  if (e->kind!=MFK_STRING || !out) {
+    mf_release(&f->allocator,&e->cache);
+    return false;
+  }
   size_t size=strlen(e->value.string)+1;
-  e->cache=mf_allocate(&f->allocator,size);
-  if (!e->cache.data) return false;
+  if (e->cache.size!=size) {
+    mf_release(&f->allocator,&e->cache);
+    e->cache=mf_allocate(&f->allocator,size);
+    if (!e->cache.data) return false;
+  }
   memcpy(e->cache.data,e->value.string,size);
   *out=e->cache.data;
   return true;
@@ -537,11 +1367,13 @@ bool AMediaFormat_getBuffer(AMediaFormat *f,const char *key,void **data,size_t *
 media_status_t AMediaFormat_copy(AMediaFormat *to,AMediaFormat *from)
 {
   if (!to || !from) return -10004;
+  /* Source keys are unique. A fresh destination needs no duplicate checks. */
+  bool fresh=!to->count;
   AMediaFormat_clear(to);
   for (size_t i=0;i<from->count;++i) {
     const struct mf_entry *src=&from->entries[i];
     if (src->kind==MFK_NONE) continue;
-    struct mf_entry *dst=mf_find(to,src->name,true);
+    struct mf_entry *dst=fresh ? mf_add(to,src->name) : mf_find(to,src->name,true);
     if (!dst) return -10000;
     if (src->kind==MFK_STRING) {
       char *copy=mf_string(src->value.string);
@@ -555,53 +1387,53 @@ media_status_t AMediaFormat_copy(AMediaFormat *to,AMediaFormat *from)
   }
   return 0;
 }
-struct mf_text { char *p; size_t length; };
-static bool mf_append(struct mf_text *text,const char *format,...)
+static int mf_print_entry(const struct mf_entry *e,const char *sep,char *p,size_t size)
 {
-  va_list args,copy;
-  va_start(args,format); va_copy(copy,args);
-  int count=vsnprintf(NULL,0,format,copy); va_end(copy);
-  if (count<0 || (size_t)count>SIZE_MAX-text->length-1) { va_end(args); return false; }
-  size_t size=text->length+(size_t)count+1;
-  char *p=realloc(text->p,size);
-  if (!p) { va_end(args); return false; }
-  text->p=p;
-  vsnprintf(p+text->length,(size_t)count+1,format,args); va_end(args);
-  text->length+=(size_t)count;
-  return true;
+  switch (e->kind) {
+  case MFK_I32: return snprintf(p,size,"%s%s: int32(%" PRId32 ")",sep,e->name,e->value.i32);
+  case MFK_I64: return snprintf(p,size,"%s%s: int64(%" PRId64 ")",sep,e->name,e->value.i64);
+  case MFK_FLOAT: return snprintf(p,size,"%s%s: float(%f)",sep,e->name,(double)e->value.f);
+  case MFK_DOUBLE: return snprintf(p,size,"%s%s: double(%f)",sep,e->name,e->value.d);
+  case MFK_SIZE: return snprintf(p,size,"%s%s: size_t(%zu)",sep,e->name,e->value.size);
+  case MFK_RECT: return snprintf(p,size,"%s%s: Rect(%" PRId32 ", %" PRId32 ", %" PRId32 ", %" PRId32 ")",sep,e->name,
+                                 e->value.rect[0],e->value.rect[1],e->value.rect[2],e->value.rect[3]);
+  case MFK_STRING: return snprintf(p,size,"%s%s: string(%s)",sep,e->name,e->value.string);
+  case MFK_BUFFER: return snprintf(p,size,"%s%s: data",sep,e->name);
+  default: return -1;
+  }
+}
+
+/* Like snprintf, count the full result even after the destination fills. */
+static size_t mf_render(const AMediaFormat *f,char *p,size_t size)
+{
+  size_t used=0;
+  for (size_t i=0;i<f->count;++i) {
+    const struct mf_entry *e=&f->entries[i];
+    if (e->kind==MFK_NONE) continue;
+    int n=mf_print_entry(e,used ? ", " : "",p,size);
+    if (n<0 || (size_t)n>SIZE_MAX-used) return 0;
+    used+=n;
+    if ((size_t)n<size) { p+=n; size-=n; } else size=0;
+  }
+  if (size>=2) memcpy(p,"}",2);
+  return used<=SIZE_MAX-2 ? used+2 : 0;
 }
 const char *AMediaFormat_toString(AMediaFormat *f)
 {
   if (!f) return NULL;
-  struct mf_text text={0};
-  bool ok=true,first=true;
-  for (size_t i=0;ok && i<f->count;++i) {
-    struct mf_entry *e=&f->entries[i];
-    if (e->kind==MFK_NONE) continue;
-    ok=mf_append(&text,"%s%s: ",first ? "" : ", ",e->name); first=false;
-    if (!ok) break;
-    switch (e->kind) {
-    case MFK_I32: ok=mf_append(&text,"int32(%" PRId32 ")",e->value.i32); break;
-    case MFK_I64: ok=mf_append(&text,"int64(%" PRId64 ")",e->value.i64); break;
-    case MFK_FLOAT: ok=mf_append(&text,"float(%f)",(double)e->value.f); break;
-    case MFK_DOUBLE: ok=mf_append(&text,"double(%f)",e->value.d); break;
-    case MFK_SIZE: ok=mf_append(&text,"size_t(%zu)",e->value.size); break;
-    case MFK_RECT: ok=mf_append(&text,"Rect(%" PRId32 ", %" PRId32 ", %" PRId32 ", %" PRId32 ")",e->value.rect[0],e->value.rect[1],e->value.rect[2],e->value.rect[3]); break;
-    case MFK_STRING: ok=mf_append(&text,"string(%s)",e->value.string); break;
-    case MFK_BUFFER: ok=mf_append(&text,"data"); break;
-    default: break;
-    }
+  char local[512];
+  size_t size=mf_render(f,local,sizeof local);
+  if (!size) return NULL;
+  struct mf_bytes bytes=mf_allocate(&f->allocator,size);
+  if (!bytes.data) return NULL;
+  if (size<=sizeof local) memcpy(bytes.data,local,size);
+  else if (mf_render(f,bytes.data,size)!=size) {
+    mf_release(&f->allocator,&bytes);
+    return NULL;
   }
-  if (ok) ok=mf_append(&text,"}");
-  if (ok) {
-    struct mf_bytes bytes=mf_allocate(&f->allocator,text.length+1);
-    if (bytes.data) {
-      memcpy(bytes.data,text.p,text.length+1);
-      mf_release(&f->allocator,&f->debug); f->debug=bytes;
-    } else ok=false;
-  }
-  free(text.p);
-  return ok ? f->debug.data : NULL;
+  mf_release(&f->allocator,&f->debug);
+  f->debug=bytes;
+  return bytes.data;
 }
 uintptr_t luna_media_format_address(const AMediaFormat *f,const void *p)
 {

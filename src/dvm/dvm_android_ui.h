@@ -267,7 +267,7 @@ static bool span_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,in
   struct dvm_class *cls=dvm_object_class(vm,source);
   if(cls && dvm__class_assignable(vm,cls,spanned)) {
     struct dvm_class *object=dvm__class_by_desc(vm,"Ljava/lang/Object;");
-    dvm_ref classref=class_object_for(vm,object);
+    dvm_ref classref=dvm_class_object(vm,object);
     union dvm_value query[]= {{.i=start},{.i=end},{.l=classref}},items= {0};
     struct dvm_method *get=dvm_find_method(vm,cls,"getSpans","(IILjava/lang/Class;)[Ljava/lang/Object;");
     if(!get || !dvm_call(vm,get,source,query,3,&items)) return false;
@@ -427,7 +427,7 @@ static struct span_builder_buffer *span_builder_buffer(struct dvm *vm,dvm_ref se
 }
 static bool span_recipients(struct dvm *vm,dvm_ref self,int start,int end,const char *type,dvm_ref *recipients)
 {
-  dvm_ref klass=class_object_for(vm,dvm_find_class(vm,type));
+  dvm_ref klass=dvm_class_object(vm,dvm_find_class(vm,type));
   union dvm_value args[]= {{.i=start},{.i=end},{.l=klass}},result= {0};
   if(!klass || !am_vcall(vm,self,"getSpans","(IILjava/lang/Class;)[Ljava/lang/Object;",args,3,&result)) return false;
   *recipients=result.l;
@@ -451,6 +451,15 @@ static bool span_text_notify(struct dvm *vm,dvm_ref self,dvm_ref watchers,int ph
 }
 static bool span_notify(struct dvm *vm,dvm_ref self,dvm_ref what,int oldstart,int oldend,int start,int end)
 {
+  for (struct dvm_class *cls=dvm_object_class(vm,what);cls;cls=cls->super) {
+    if (!dvm_streq(cls->name,"android/text/style/AbsoluteSizeSpan") &&
+        !dvm_streq(cls->name,"android/text/style/RelativeSizeSpan")) continue;
+    union dvm_value revision={0};
+    (void)(dvm_get_field)(vm,self,"spanSizeRevision","I",&revision);
+    ++revision.u;
+    (void)(dvm_set_field)(vm,self,"spanSizeRevision","I",revision);
+    break;
+  }
   bool added=oldstart<0,removed=start<0;
   int first=removed ? oldstart : added || start<oldstart ? start : oldstart;
   int last=removed ? oldend : added || end>oldend ? end : oldend;
@@ -556,6 +565,12 @@ static bool selection_assign(struct dvm *vm,dvm_ref text,int start,int end)
   span[0].l=text_marker(vm,false,true); span[1].i=span[2].i=end; span[3].i=0x22;
   return span[0].l && am_vcall(vm,text,"setSpan","(Ljava/lang/Object;III)V",span,4,&ignored);
 }
+static bool text_apply_select_all(struct dvm *vm, dvm_ref text)
+{
+  union dvm_value length = {0};
+  return am_vcall(vm, text, "length", "()I", NULL, 0, &length) &&
+         selection_assign(vm, text, 0, length.i);
+}
 static bool selection_api(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)self;
@@ -579,12 +594,11 @@ static bool selection_api(struct dvm *vm,dvm_ref self,const union dvm_value *arg
     if(!span[0].l || !am_vcall(vm,text,"setSpan","(Ljava/lang/Object;III)V",span,4,&ignored)) return false;
     RETV();
   }
-  int start=nargs>1 ? args[1].i : 0,end=nargs>2 ? args[2].i : start;
   if(dvm_streq(name,"selectAll")) {
-    union dvm_value length={0};
-    if(!am_vcall(vm,text,"length","()I",NULL,0,&length)) return false;
-    start=0; end=length.i;
+    if(!text_apply_select_all(vm,text)) return false;
+    RETV();
   }
+  int start=nargs>1 ? args[1].i : 0,end=nargs>2 ? args[2].i : start;
   if(!selection_assign(vm,text,start,end)) return false;
   RETV();
 }
@@ -853,7 +867,8 @@ static bool bic_answer(struct dvm *vm,dvm_ref self,const union dvm_value *args,i
 static bool bic_zero(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
 {
   (void)vm; (void)self; (void)args; (void)nargs;
-  if(builtin_sig()[strlen(builtin_sig())-1]=='I') RETI(0);
+  const char *sig=builtin_sig();
+  if(sig[strlen(sig)-1]=='I') RETI(0);
   RETL(0);
 }
 static bool editor_info_init(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
@@ -1174,6 +1189,7 @@ static const struct rt_method rt_spannable_builder[]= {SPANNABLE_METHODS,SPAN_BU
 #undef SPANNED_METHODS
 static const struct rt_field rt_spanned_fields[]= {
   {"text","Ljava/lang/String;"},{"spans","[Ljava/lang/Object;"},{"spanData","[I"},{"spanCount","I"},
+  {"spanSizeRevision","I"},
   {"filters","[Landroid/text/InputFilter;"},F_END
 };
 static const struct rt_method rt_annotation[]= {
@@ -3133,8 +3149,10 @@ static bool text_set_transformation(struct dvm *vm, dvm_ref self,
   }
   (void)(dvm_set_field)(vm, self, "transformationMethod",
                       "Landroid/text/method/TransformationMethod;", v);
+  const union dvm_value none = {0};
+  (void)(dvm_set_field)(vm, self, "transformedFrom", "Ljava/lang/CharSequence;", none);
+  (void)(dvm_set_field)(vm, self, "transformedText", "Ljava/lang/CharSequence;", none);
   ui_view_layout_changed(vm, self);
-  ui_invalidate();
   RETV();
 }
 
@@ -3217,22 +3235,110 @@ static bool password_transformation_instance(struct dvm *vm, dvm_ref self,
   (void)self;
   (void)args;
   (void)nargs;
-  static struct dvm *owner;
-  static dvm_ref instance;
-  if (owner != vm || !instance) {
-    struct dvm_class *c = dvm__class_by_desc(
-                            vm, "Landroid/text/method/PasswordTransformationMethod;");
-    instance = c ? dvm_new_object(vm, c) : 0;
-    owner = vm;
+  struct dvm_class *cls = dvm_find_class(vm, "android/text/method/PasswordTransformationMethod");
+  const char *sig = "Landroid/text/method/PasswordTransformationMethod;";
+  union dvm_value instance = {0};
+  if (!dvm_get_static(vm, cls, "instance", sig, &instance)) return false;
+  if (!instance.l) {
+    instance.l = dvm_new_object(vm, cls);
+    if (!instance.l || !dvm_set_static(vm, cls, "instance", sig, instance)) return false;
   }
-  RETL(instance);
+  RETL(instance.l);
 }
 
+static bool password_sequence_length(struct dvm *vm, dvm_ref self, int32_t *length)
+{
+  union dvm_value source = {0};
+  return (dvm_get_field)(vm, self, "source", "Ljava/lang/CharSequence;", &source) &&
+         charseq_length(vm, source.l, length);
+}
+
+static bool password_sequence_read(struct dvm *vm, dvm_ref self,
+                                   const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  int32_t length;
+  if (!password_sequence_length(vm, self, &length)) return false;
+  if (builtin_is("length")) RETI(length);
+  if (builtin_is("charAt")) {
+    if (ARG(0).i >= 0 && ARG(0).i < length) RETI(0x2022);
+    dvm__throw(vm, "java/lang/IndexOutOfBoundsException", "password index");
+    return false;
+  }
+
+  const int32_t start = nargs ? ARG(0).i : 0;
+  const int32_t end = nargs ? ARG(1).i : length;
+  if (start < 0 || end < start || end > length) {
+    dvm__throw(vm, "java/lang/IndexOutOfBoundsException", "password range");
+    return false;
+  }
+  const size_t count = (size_t)(end - start);
+  if (nargs == 4) {
+    struct dvm_object *dest = dvm__obj(vm, ARG(2).l);
+    int32_t offset = ARG(3).i;
+    if (!dest || offset < 0 || (uint64_t)offset + count > dest->length) {
+      dvm__throw(vm, dest ? "java/lang/IndexOutOfBoundsException" : "java/lang/NullPointerException",
+                 "password destination");
+      return false;
+    }
+    uint16_t *units = dest->data;
+    for (size_t i = 0; i < count; ++i) units[offset + i] = 0x2022;
+    RETV();
+  }
+  if (count > UINT32_MAX / 3 || count > (SIZE_MAX - 1) / 3) {
+    dvm__throw(vm, "java/lang/OutOfMemoryError", "password text");
+    return false;
+  }
+  char *text = malloc(count ? count * 3 : 1);
+  if (!text) {
+    dvm__throw(vm, "java/lang/OutOfMemoryError", "password text");
+    return false;
+  }
+  for (size_t i = 0; i < count; ++i) memcpy(text + i * 3, "\xe2\x80\xa2", 3);
+  dvm_ref result = dvm_new_string_n(vm, text, count * 3);
+  free(text);
+  RETL(result);
+}
+
+static bool password_get_transformation(struct dvm *vm, dvm_ref self,
+                                        const union dvm_value *args, int nargs, union dvm_value *out)
+{
+  (void)self;
+  (void)nargs;
+  dvm_ref result = dvm_new_object(vm,
+    dvm_find_class(vm, "android/text/method/PasswordTransformationMethod$PasswordCharSequence"));
+  if (!result || !(dvm_set_field)(vm, result, "source", "Ljava/lang/CharSequence;", ARG(0)))
+    return false;
+  RETL(result);
+}
+
+static const struct rt_field rt_password_transformation_sfields[] = {
+  { "instance", "Landroid/text/method/PasswordTransformationMethod;" }, F_END
+};
+static const struct rt_field rt_password_sequence_fields[] = {
+  { "source", "Ljava/lang/CharSequence;" }, F_END
+};
 static const struct rt_method rt_password_transformation[] = {
   M("<init>", "()V", nop_void),
   SM("getInstance", "()Landroid/text/method/PasswordTransformationMethod;",
-  password_transformation_instance),
+     password_transformation_instance),
+  M("getTransformation", "(Ljava/lang/CharSequence;Landroid/view/View;)Ljava/lang/CharSequence;",
+    password_get_transformation),
+  M("onFocusChanged", "(Landroid/view/View;Ljava/lang/CharSequence;ZILandroid/graphics/Rect;)V", empty_void),
   M_END,
+};
+static const struct rt_method rt_password_sequence[] = {
+  M("length", "()I", password_sequence_read),
+  M("charAt", "(I)C", password_sequence_read),
+  M("subSequence", "(II)Ljava/lang/CharSequence;", password_sequence_read),
+  M("toString", "()Ljava/lang/String;", password_sequence_read),
+  M("getChars", "(II[CI)V", password_sequence_read),
+  M_END,
+};
+static const char *const rt_iface_password_transformation[] = {
+  "Landroid/text/method/TransformationMethod;", NULL
+};
+static const char *const rt_iface_password_sequence[] = {
+  "Landroid/text/GetChars;", NULL
 };
 
 static const char *const rt_iface_input_filter[] = {
@@ -3247,7 +3353,29 @@ static const char *const rt_iface_input_filter[] = {
 static const struct rt_field rt_text_change_watcher_fields[] = {
   { "view", "Landroid/widget/TextView;" }, F_END,
 };
-static const char *const rt_iface_text_watcher[] = { "Landroid/text/TextWatcher;", NULL };
+static const char *const rt_iface_text_watcher[] = {
+  "Landroid/text/TextWatcher;", "Landroid/text/SpanWatcher;", NULL
+};
+
+static bool text_selection_watcher(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                                   int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  union dvm_value view = {0}, text = {0};
+  (void)(dvm_get_field)(vm, self, "view", "Landroid/widget/TextView;", &view);
+  if (!view.l) RETV();
+  (void)(dvm_get_field)(vm, view.l, "text", "Ljava/lang/CharSequence;", &text);
+  if (text.l != ARG(0).l) RETV();
+  if (ARG(1).l != text_marker(vm, false, false) && ARG(1).l != text_marker(vm, false, true)) RETV();
+
+  union dvm_value flags = {0}, range[2] = {{0},{0}};
+  if (!am_vcall(vm, text.l, "getSpanFlags", "(Ljava/lang/Object;)I", args+1, 1, &flags)) return false;
+  if (flags.i & 0x200) RETV(); /* SPAN_INTERMEDIATE */
+  if (!selection_position(vm, text.l, false, &range[0].i) ||
+      !selection_position(vm, text.l, true, &range[1].i)) return false;
+  ui_invalidate_view(vm, view.l, NULL, 0);
+  return am_vcall(vm, view.l, "onSelectionChanged", "(II)V", range, 2, out);
+}
 
 static bool text_change_watcher(struct dvm *vm, dvm_ref self, const union dvm_value *args, int nargs,
                                 union dvm_value *out)
@@ -3298,6 +3426,9 @@ static const struct rt_method rt_text_change_watcher[] = {
   M("beforeTextChanged", "(Ljava/lang/CharSequence;III)V", text_change_watcher),
   M("onTextChanged", "(Ljava/lang/CharSequence;III)V", text_change_watcher),
   M("afterTextChanged", "(Landroid/text/Editable;)V", text_change_watcher),
+  M("onSpanAdded", "(Landroid/text/Spannable;Ljava/lang/Object;II)V", text_selection_watcher),
+  M("onSpanRemoved", "(Landroid/text/Spannable;Ljava/lang/Object;II)V", text_selection_watcher),
+  M("onSpanChanged", "(Landroid/text/Spannable;Ljava/lang/Object;IIII)V", text_selection_watcher),
   M_END,
 };
 
@@ -3336,7 +3467,7 @@ static dvm_ref text_make_editable(struct dvm *vm, dvm_ref view, dvm_ref source)
 static bool text_attach_watcher(struct dvm *vm, dvm_ref view, dvm_ref editable)
 {
   struct dvm_class *wc = dvm__class_by_desc(vm, "Llunaria/TextChangeWatcher;");
-  dvm_ref klass = wc ? class_object_for(vm, wc) : 0;
+  dvm_ref klass = wc ? dvm_class_object(vm, wc) : 0;
   union dvm_value length = { 0 }, spans = { 0 }, ignored = { 0 };
   if (!klass || !am_vcall(vm, editable, "length", "()I", NULL, 0, &length)) return false;
   union dvm_value q[3] = { { .i = 0 }, { .i = length.i }, { .l = klass } };
@@ -3366,6 +3497,24 @@ static bool text_has_watchers(struct dvm *vm, dvm_ref view)
   (void)(dvm_get_field)(vm, view, "textWatchers", "Ljava/util/List;", &list);
   struct rt_list *l = list.l ? list_of(vm, list.l) : NULL;
   return l && l->size;
+}
+
+static bool text_make_selectable(struct dvm *vm, dvm_ref view, union dvm_value *text)
+{
+  struct dvm_class *spannable = dvm_find_class(vm, "android/text/Spannable");
+  if (!text->l || !dvm__class_assignable(vm, dvm_object_class(vm, text->l), spannable)) {
+    dvm_ref buffer = dvm_new_object(vm, dvm_find_class(vm, "android/text/SpannableString"));
+    if (!buffer) return false;
+    dvm_pin(vm, buffer);
+    union dvm_value unused = {0};
+    bool good = span_init(vm, buffer, text, text->l ? 1 : 0, &unused) &&
+                text_attach_watcher(vm, view, buffer);
+    dvm_unpin(vm, buffer);
+    if (!good) return false;
+    text->l = buffer;
+    return true;
+  }
+  return text_attach_watcher(vm, view, text->l);
 }
 
 static bool text_get_text(struct dvm *vm, dvm_ref self,
@@ -3450,6 +3599,9 @@ static bool text_set_text(struct dvm *vm, dvm_ref self,
     ui_invalidate_view(vm, self, NULL, 0);
     RETV();
   }
+  union dvm_value select_all = {0};
+  (void)(dvm_get_field)(vm, self, "selectAllOnFocus", "Z", &select_all);
+  if (select_all.i && !text_make_selectable(vm, self, &text)) return false;
   (void)(dvm_set_field)(vm, self, "text", "Ljava/lang/CharSequence;", text);
   /* TextView.checkForRelayout(): a label whose box cannot change size with its
    * text (fixed or match_parent width, and a fixed height or one line) is only
@@ -3565,6 +3717,22 @@ static bool image_set_drawable(struct dvm *vm, dvm_ref self,
   });
   (void)(dvm_set_field)(vm, self, "drawable",
                       "Landroid/graphics/drawable/Drawable;", drawable);
+  if (drawable.l) {
+    /* ImageView applies its android:tint / app:tint to every drawable it
+     * shows.  Vector icon resources are white by default, so without this
+     * they vanish on the light bottom-sheet background. */
+    union dvm_value tint = {0}, mode = {0}, ignored = {0};
+    (void)(dvm_get_field)(vm, self, "imageTintList",
+                          "Landroid/content/res/ColorStateList;", &tint);
+    (void)(dvm_get_field)(vm, self, "imageTintMode",
+                          "Landroid/graphics/PorterDuff$Mode;", &mode);
+    if (tint.l)
+      (void)am_vcall(vm, drawable.l, "setTintList",
+                     "(Landroid/content/res/ColorStateList;)V", &tint, 1, &ignored);
+    if (mode.l)
+      (void)am_vcall(vm, drawable.l, "setTintMode",
+                     "(Landroid/graphics/PorterDuff$Mode;)V", &mode, 1, &ignored);
+  }
   if (resource.i || dimensions[0][0] != dimensions[1][0] || dimensions[0][1] != dimensions[1][1]) {
     if (!view_request_layout(vm,self,NULL,0,out)) return false;
   }
@@ -3773,7 +3941,7 @@ static const struct rt_field rt_text_view_fields[] = {
   { "includeFontPadding", "Z" }, { "includeFontPaddingSet", "Z" },
   { "textSize", "F" }, { "textStyle", "I" }, { "maxLines", "I" },
   { "inputType", "I" }, { "imeOptions", "I" }, { "singleLine", "Z" },
-  { "selectionStart", "I" }, { "selectionEnd", "I" },
+  { "selectAllOnFocus", "Z" },
   { "textWatchers", "Ljava/util/List;" },
   { "editorActionListener", "Landroid/widget/TextView$OnEditorActionListener;" },
   { "keyListener", "Landroid/text/method/KeyListener;" },
@@ -3782,6 +3950,7 @@ static const struct rt_field rt_text_view_fields[] = {
   { "editableFactory", "Landroid/text/Editable$Factory;" },
   { "filters", "[Landroid/text/InputFilter;" },
   { "transformationMethod", "Landroid/text/method/TransformationMethod;" },
+  { "transformedFrom", "Ljava/lang/CharSequence;" }, { "transformedText", "Ljava/lang/CharSequence;" },
   { "allCaps", "Z" }, { "capsFrom", "Ljava/lang/CharSequence;" }, { "capsTo", "Ljava/lang/CharSequence;" },
   { "ellipsize", "Landroid/text/TextUtils$TruncateAt;" },
   F_END
@@ -3812,6 +3981,14 @@ static bool text_set_text_color(struct dvm *vm,dvm_ref self,
   if(previous!=ARG(0).i) ui_invalidate_view(vm,self,NULL,0);
   RETV();
 }
+
+static bool text_get_current_color(struct dvm *vm,dvm_ref self,
+                                   const union dvm_value *args,int nargs,union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  RETI(rt_get_int(vm,self,"textColor"));
+}
 static bool text_set_hint_text_color(struct dvm *vm,dvm_ref self,
                                      const union dvm_value *args,int nargs,union dvm_value *out)
 {
@@ -3832,6 +4009,17 @@ static bool text_set_input_type(struct dvm *vm, dvm_ref self,
 {
   const int32_t type = nargs > 0 ? ARG(0).i : 0;
   rt_set_int(vm, self, "inputType", type);
+  const int kind = type & 0xfff;
+  const bool password = kind == 0x081 || kind == 0x0e1 || kind == 0x012;
+  union dvm_value method = {0}, ignored = {0};
+  if (!text_get_transformation(vm, self, NULL, 0, &method)) return false;
+  if (password) {
+    if (!password_transformation_instance(vm, 0, NULL, 0, &method) ||
+        !text_set_transformation(vm, self, &method, 1, &ignored)) return false;
+  } else if (ui_is_a(vm, method.l, "android/text/method/PasswordTransformationMethod")) {
+    method.l = 0;
+    if (!text_set_transformation(vm, self, &method, 1, &ignored)) return false;
+  }
   const bool multiline = (type & 0xf) == 1 && (type & 0x20000) != 0;
   (void)(dvm_set_field)(vm, self, "singleLine", "Z", (union dvm_value) {
     .i = !multiline
@@ -3907,6 +4095,7 @@ static dvm_ref text_paint(struct dvm *vm, dvm_ref self)
   if (!paint.l) return 0;
   union dvm_value flags = {.i = 1}, value = {0}; /* Paint.ANTI_ALIAS_FLAG */
   (void)paint_init(vm, paint.l, &flags, 1, NULL);
+  (void)(dvm_set_field)(vm, paint.l, "density", "F", (union dvm_value){.f=rt_density()});
   value.f = text_size_px(vm, self);
   (void)(dvm_set_field)(vm, paint.l, "textSize", "F", value);
   value.l = 0;
@@ -4080,6 +4269,29 @@ static bool text_set_editor_action(struct dvm *vm, dvm_ref self,
     if (g_ime_last_field) dvm_unpin(vm, g_ime_last_field);
     dvm_pin(vm, self);
     g_ime_last_field = self;
+  }
+  RETV();
+}
+/* TextView.onEditorAction(actionCode): forward the IME action to the
+ * registered EditorActionListener (EditorInfo action ids come from the
+ * field's imeOptions). */
+static bool text_on_editor_action(struct dvm *vm, dvm_ref self,
+                                  const union dvm_value *args, int nargs,
+                                  union dvm_value *out)
+{
+  (void)out;
+  if (!nargs) RETV();
+  union dvm_value listener = { 0 };
+  (void)(dvm_get_field)(vm, self, "editorActionListener",
+                      "Landroid/widget/TextView$OnEditorActionListener;", &listener);
+  if (listener.l) {
+    struct dvm_method *m = dvm_find_method(vm, dvm_object_class(vm, listener.l),
+                           "onEditorAction",
+                           "(Landroid/widget/TextView;ILandroid/view/KeyEvent;)Z");
+    if (m) {
+      union dvm_value a[3] = { { .l = self }, { .i = ARG(0).i }, { .l = 0 } }, ret = { 0 };
+      if (!dvm_call(vm, m, listener.l, a, 3, &ret)) return false;
+    }
   }
   RETV();
 }
@@ -4410,21 +4622,52 @@ static dvm_ref ui_obj(struct dvm *vm, dvm_ref o, const char *name,
       (void)(dvm_get_field)((vm_), (o_), (name_), (type_), &uvv_); uvv_.l; }) : (ui_obj)((vm_), (o_), (name_), (type_)))
 #endif
 
-static const char *ui_text_of(struct dvm *vm, dvm_ref view)
+/* TextView keeps its Editable intact. Layout and rendering consume the
+ * TransformationMethod's CharSequence, which may reflect edits in place. */
+static bool text_display_source(struct dvm *vm, dvm_ref view, dvm_ref source, dvm_ref *display)
 {
-  dvm_ref t = ui_obj(vm, view, "text", "Ljava/lang/CharSequence;");
-  if (!t) return NULL;
-  const char *s = dvm_string_utf8(vm, t);
-  if (s) return s;
-  struct dvm_class *c = dvm_object_class(vm, t);
-  struct dvm_method *m =
-    c ? dvm_find_method(vm, c, "toString", "()Ljava/lang/String;") : NULL;
-  union dvm_value out = { 0 };
-  if (m && dvm_call(vm, m, t, NULL, 0, &out) && out.l)
-    return dvm_string_utf8(vm, out.l);
+  *display = source;
+  if (!source) return true;
+  dvm_ref method = ui_obj(vm, view, "transformationMethod", "Landroid/text/method/TransformationMethod;");
+  if (!method) return true;
+  if (ui_obj(vm, view, "transformedFrom", "Ljava/lang/CharSequence;") == source) {
+    *display = ui_obj(vm, view, "transformedText", "Ljava/lang/CharSequence;");
+    return true;
+  }
+  union dvm_value args[] = {{.l = source}, {.l = view}}, value = {0};
+  if (!am_vcall(vm, method, "getTransformation",
+                "(Ljava/lang/CharSequence;Landroid/view/View;)Ljava/lang/CharSequence;",
+                args, 2, &value)) return false;
+  (void)(dvm_set_field)(vm, view, "transformedText", "Ljava/lang/CharSequence;", value);
+  (void)(dvm_set_field)(vm, view, "transformedFrom", "Ljava/lang/CharSequence;", args[0]);
+  *display = value.l;
+  return true;
+}
+
+static const char *text_sequence_utf8(struct dvm *vm, dvm_ref source)
+{
+  if (!source) return NULL;
+  const char *text = dvm_string_utf8(vm, source);
+  if (text) return text;
+  union dvm_value result = {0};
+  if (am_vcall(vm, source, "toString", "()Ljava/lang/String;", NULL, 0, &result))
+    return dvm_string_utf8(vm, result.l);
   dvm_clear_exception(vm);
   return NULL;
 }
+
+static const char *ui_text_of(struct dvm *vm, dvm_ref view)
+{
+  return text_sequence_utf8(vm, ui_obj(vm, view, "text", "Ljava/lang/CharSequence;"));
+}
+
+static const char *ui_display_text_of(struct dvm *vm, dvm_ref view)
+{
+  dvm_ref display;
+  return text_display_source(vm, view, ui_obj(vm, view, "text", "Ljava/lang/CharSequence;"), &display)
+    ? text_sequence_utf8(vm, display) : NULL;
+}
+
 static bool view_minimum(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                          int nargs, union dvm_value *out);
 
@@ -4465,6 +4708,41 @@ static bool text_font_padding(struct dvm *vm,dvm_ref self,const union dvm_value 
   return view_request_layout(vm,self,NULL,0,out);
 }
 
+static bool text_edit_selection(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                                int nargs, union dvm_value *out)
+{
+  (void)out;
+  union dvm_value editable = {0};
+  if (!am_vcall(vm, self, "getText", "()Landroid/text/Editable;", NULL, 0, &editable)) return false;
+  if (!nargs) return text_apply_select_all(vm, editable.l);
+  return selection_assign(vm, editable.l, ARG(0).i, nargs == 2 ? ARG(1).i : ARG(0).i);
+}
+
+static bool text_read_selection(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                                 int nargs, union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  union dvm_value text = {0};
+  (void)(dvm_get_field)(vm, self, "text", "Ljava/lang/CharSequence;", &text);
+  int position = -1;
+  if (text.l && !selection_position(vm, text.l, builtin_is("getSelectionEnd"), &position)) return false;
+  RETI(position);
+}
+
+static bool text_set_select_all_on_focus(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                                         int nargs, union dvm_value *out)
+{
+  (void)nargs;
+  if (ARG(0).i) {
+    union dvm_value text = {0};
+    if (!text_get_text(vm, self, NULL, 0, &text) || !text_make_selectable(vm, self, &text)) return false;
+    (void)(dvm_set_field)(vm, self, "text", "Ljava/lang/CharSequence;", text);
+  }
+  (void)(dvm_set_field)(vm, self, "selectAllOnFocus", "Z", ARG(0));
+  RETV();
+}
+
 static const struct rt_method rt_text_view[] = {
   M("onTouchEvent","(Landroid/view/MotionEvent;)Z",text_on_touch),
   M("onDraw","(Landroid/graphics/Canvas;)V",text_on_draw),
@@ -4501,12 +4779,8 @@ static const struct rt_method rt_text_view[] = {
   M("getFilters", "()[Landroid/text/InputFilter;", text_get_filters),
   M("setFilters", "([Landroid/text/InputFilter;)V", text_set_filters),
   M("getText", "()Ljava/lang/CharSequence;", text_get_text),
-  /* EditText re-declares getText() with the covariant return type Editable.
-   * The dex call site is resolved by descriptor, so the wider signature has
-   * to be present too or it lands on the unresolved stub and the caller gets
-   * null where it expects the edit buffer. */
-  M("getText", "()Landroid/text/Editable;", text_get_text),
   M("setText", "(Ljava/lang/CharSequence;)V", text_set_text),
+  M("setText", "(Ljava/lang/CharSequence;Landroid/widget/TextView$BufferType;)V", text_set_text),
   M("setText", "(I)V", text_set_text_resource),
   M("setHint", "(Ljava/lang/CharSequence;)V", text_set_hint),
   M("getHint", "()Ljava/lang/CharSequence;", text_get_hint),
@@ -4528,6 +4802,7 @@ static const struct rt_method rt_text_view[] = {
   M("setTextColor", "(Landroid/content/res/ColorStateList;)V",
   text_set_color_state),
   M("setTextColor", "(I)V", text_set_text_color),
+  M("getCurrentTextColor", "()I", text_get_current_color),
   M("setBackgroundColor", "(I)V", view_set_background_color),
   M("setInputType", "(I)V", text_set_input_type),
   M("setRawInputType", "(I)V", text_set_raw_input_type),
@@ -4539,14 +4814,17 @@ static const struct rt_method rt_text_view[] = {
   M("setPadding", "(IIII)V", view_set_padding),
   M("setWidth", "(I)V", text_set_width),
   M("setHeight", "(I)V", nop_void),
-  M("setSelection", "(I)V", text_set_selection),
-  M("setSelection", "(II)V", text_set_selection),
+  M("getSelectionStart", "()I", text_read_selection),
+  M("getSelectionEnd", "()I", text_read_selection),
+  M("setSelectAllOnFocus", "(Z)V", text_set_select_all_on_focus),
+  M("onSelectionChanged", "(II)V", empty_void),
   M("addTextChangedListener", "(Landroid/text/TextWatcher;)V",
   text_add_watcher),
   M("removeTextChangedListener", "(Landroid/text/TextWatcher;)V", text_remove_watcher),
   M("setOnEditorActionListener",
   "(Landroid/widget/TextView$OnEditorActionListener;)V",
   text_set_editor_action),
+  M("onEditorAction", "(I)V", text_on_editor_action),
   M("setKeyListener", "(Landroid/text/method/KeyListener;)V",
   text_set_key_listener),
   M("getKeyListener", "()Landroid/text/method/KeyListener;",
@@ -4556,6 +4834,18 @@ static const struct rt_method rt_text_view[] = {
   M("isClickable", "()Z", ret_true),
   M("isFocusable", "()Z", ret_true),
   M("isLongClickable", "()Z", ret_true),
+  M_END,
+};
+
+static const struct rt_method rt_edit_text[] = {
+  M("<init>", "(Landroid/content/Context;)V", view_init_context),
+  M("<init>", "(Landroid/content/Context;Landroid/util/AttributeSet;)V", view_init_context),
+  M("<init>", "(Landroid/content/Context;Landroid/util/AttributeSet;I)V", view_init_context),
+  M("<init>", "(Landroid/content/Context;Landroid/util/AttributeSet;II)V", view_init_context),
+  M("getText", "()Landroid/text/Editable;", text_get_text),
+  M("setSelection", "(I)V", text_edit_selection),
+  M("setSelection", "(II)V", text_edit_selection),
+  M("selectAll", "()V", text_edit_selection),
   M_END,
 };
 
@@ -4662,23 +4952,6 @@ static bool image_matrix_storage(struct dvm *vm, dvm_ref self, const union dvm_v
   }
   RETL(v.l);
 }
-static bool image_get_matrix(struct dvm *,dvm_ref,const union dvm_value *,int,union dvm_value *);
-static bool image_on_draw(struct dvm *,dvm_ref,const union dvm_value *,int,union dvm_value *);
-
-/* ImageView owns a copy; later changes to the argument must not move it. */
-static bool image_set_matrix(struct dvm *vm, dvm_ref self, const union dvm_value *args,
-                             int nargs, union dvm_value *out)
-{
-  (void)nargs;
-  union dvm_value matrix= {0};
-  if (!image_matrix_storage(vm,self,NULL,0,&matrix)) return false;
-  if (ARG(0).l) {
-    if (!am_vcall(vm,matrix.l,"set","(Landroid/graphics/Matrix;)V",args,1,out)) return false;
-  } else if (!am_vcall(vm,matrix.l,"reset","()V",NULL,0,out)) return false;
-  ui_invalidate();
-  RETV();
-}
-
 static bool image_crop_padding(struct dvm *vm,dvm_ref self,const union dvm_value *args,
                                int nargs,union dvm_value *out)
 {
@@ -4705,32 +4978,6 @@ static bool image_invalidate_drawable(struct dvm *vm,dvm_ref self,const union dv
   if(drawable.l==ARG(0).l) return am_vcall(vm,self,"invalidate","()V",NULL,0,out);
   return view_drawable_callback(vm,self,args,nargs,out);
 }
-static const struct rt_method rt_image_view[] = {
-  M("verifyDrawable","(Landroid/graphics/drawable/Drawable;)Z",image_verify_drawable),
-  M("invalidateDrawable","(Landroid/graphics/drawable/Drawable;)V",image_invalidate_drawable),
-  M("onDraw", "(Landroid/graphics/Canvas;)V", image_on_draw),
-  M("getCropToPadding", "()Z", image_crop_padding),
-  M("setCropToPadding", "(Z)V", image_crop_padding),
-  M("onMeasure", "(II)V", widget_on_measure),
-  M("<init>", "(Landroid/content/Context;Landroid/util/AttributeSet;I)V", view_init_context),
-  M("setImageMatrix", "(Landroid/graphics/Matrix;)V", image_set_matrix),
-  M("getImageMatrix", "()Landroid/graphics/Matrix;", image_get_matrix),
-  M("setAdjustViewBounds", "(Z)V", nop_void),
-  M("setScaleType", "(Landroid/widget/ImageView$ScaleType;)V",
-  image_set_scale_type),
-  M("getScaleType", "()Landroid/widget/ImageView$ScaleType;",
-  image_get_scale_type),
-  M("<init>", "(Landroid/content/Context;)V", view_init_context),
-  M("<init>", "(Landroid/content/Context;Landroid/util/AttributeSet;)V",
-  view_init_context),
-  M("setImageBitmap", "(Landroid/graphics/Bitmap;)V", image_set_bitmap),
-  M("setImageDrawable", "(Landroid/graphics/drawable/Drawable;)V", image_set_drawable),
-  M("getDrawable", "()Landroid/graphics/drawable/Drawable;", image_get_drawable),
-  M("setImageResource", "(I)V", image_set_resource),
-  M("setEnabled", "(Z)V", view_set_enabled),
-  M("isEnabled", "()Z", view_is_enabled),
-  M_END,
-};
 /* --- android.widget.CompoundButton and its family ------------------------ *
  *
  * CheckBox, RadioButton, Switch and ToggleButton were not registered at all,
@@ -4988,6 +5235,15 @@ static bool compound_get_button_drawable(struct dvm *vm, dvm_ref self, const uni
   RETL(v.l);
 }
 
+static bool compound_get_button_tint(struct dvm *vm, dvm_ref self,
+                                     const union dvm_value *args, int nargs,
+                                     union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  return (dvm_get_field)(vm, self, "buttonTint", "Landroid/content/res/ColorStateList;", out);
+}
+
 static bool compound_set_button_tint(struct dvm *vm, dvm_ref self, const union dvm_value *args,
                                      int nargs, union dvm_value *out)
 {
@@ -5027,6 +5283,7 @@ static const struct rt_method rt_compound_button[] = {
   M("setButtonDrawable", "(I)V", compound_set_button_drawable),
   M("getButtonDrawable", "()Landroid/graphics/drawable/Drawable;", compound_get_button_drawable),
   M("setButtonTintList", "(Landroid/content/res/ColorStateList;)V", compound_set_button_tint),
+  M("getButtonTintList", "()Landroid/content/res/ColorStateList;", compound_get_button_tint),
   M_END,
 };
 
@@ -8115,13 +8372,16 @@ static bool pull_read_document(struct dvm *vm,dvm_ref self,struct pull_state *s)
       utf16=true;
       skip=2;
     }
-    else if(enc && (!strcasecmp(enc,"UTF-16LE") || !strcasecmp(enc,"UTF-16BE") || !strcasecmp(enc,"UTF-16"))) {
-      utf16=true;
-      little=!strcasecmp(enc,"UTF-16LE");
-    }
-    else if(enc && strcasecmp(enc,"UTF-8") && strcasecmp(enc,"UTF8") && strcasecmp(enc,"US-ASCII")) {
-      s->error="Unsupported XML input encoding";
-      return true;
+    else if(enc) {
+      struct jcs charset;
+      if(!jcs_lookup(enc,&charset) ||
+         (charset.kind!=JCS_UTF8 && charset.kind!=JCS_ASCII && charset.kind!=JCS_UTF16 &&
+          charset.kind!=JCS_UTF16LE && charset.kind!=JCS_UTF16BE)) {
+        s->error="Unsupported XML input encoding";
+        return true;
+      }
+      little=charset.kind==JCS_UTF16LE;
+      utf16=little || charset.kind==JCS_UTF16 || charset.kind==JCS_UTF16BE;
     }
     else if(s->length>=4 && s->bytes[0]=='<' && !s->bytes[1] && s->bytes[2]=='?' && !s->bytes[3])utf16=little=true;
     else if(s->length>=4 && !s->bytes[0] && s->bytes[1]=='<' && !s->bytes[2] && s->bytes[3]=='?')utf16=true;
@@ -8893,18 +9153,6 @@ static bool cw_attachBaseContext(struct dvm *vm, dvm_ref self,
   RETV();
 }
 
-static bool application_get_process_name(struct dvm *vm, dvm_ref self,
-    const union dvm_value *args,
-    int nargs, union dvm_value *out)
-{
-  (void)self;
-  (void)args;
-  (void)nargs;
-  const char *name = getenv("ANDROID_PROCESS_NAME");
-  if(!name || !*name)name=getenv("ANDROID_PACKAGE_NAME");
-  RETL(dvm_new_string(vm, name && *name ? name : "com.lunaria.app"));
-}
-
 /* android.app.AppGlobals.getInitialApplication() — the same process
  * Application ActivityThread published.  SDKs reach for it when they were
  * handed no Context of their own (AppsFlyer's AFb1uSDK does), and a null here
@@ -8926,7 +9174,7 @@ static const struct rt_method rt_app_globals[] = {
   SM("getInitialApplication", "()Ljava/lang/Object;",
   app_globals_initial_application),
   SM("getInitialPackage", "()Ljava/lang/String;",
-  application_get_process_name),
+  proc_myProcessName),
   M_END,
 };
 
@@ -8955,7 +9203,7 @@ static const struct rt_field rt_component_callbacks2_sfields[] = {
 
 static const struct rt_method rt_application[] = {
   M("<init>", "()V", empty_void),
-  SM("getProcessName", "()Ljava/lang/String;", application_get_process_name),
+  SM("getProcessName", "()Ljava/lang/String;", proc_myProcessName),
   /* Application.onCreate()'s own body is empty; the app's override is what
    * does the work, and this is the super() call reaching the base. */
   M("onCreate", "()V", empty_void),
@@ -10457,7 +10705,7 @@ struct act_launch {
 };
 static struct act_launch g_act_launches[8];
 static int g_nact_launches;
-static dvm_ref g_act_finishes[8];
+static dvm_ref g_act_finishes[ACT_MAX];
 static int g_nact_finishes;
 static dvm_ref g_act_recreates[8];
 static int g_nact_recreates;
@@ -10842,8 +11090,11 @@ static bool browser_show(struct dvm *vm, dvm_ref caller, dvm_ref intent)
     (void)am_vcall(vm, settings.l, "setDomStorageEnabled", "(Z)V", &on, 1, &ignored);
   }
   union dvm_value cv[2] = { { .l = root }, { .l = params } };
+  union dvm_value window = {0};
   if (!am_vcall(vm,view,"setWebViewClient","(Landroid/webkit/WebViewClient;)V",&cl,1,&ignored) ||
       !am_vcall(vm,dialog,"setContentView","(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V",cv,2,&ignored) ||
+      !am_vcall(vm,dialog,"getWindow","()Landroid/view/Window;",NULL,0,&window) || !window.l ||
+      !am_vcall(vm,window.l,"setLayout","(II)V",wh,2,&ignored) ||
       !am_vcall(vm,dialog,"show","()V",NULL,0,&ignored)) return false;
   dvm_pin(vm, dialog);
   g_browser_dialog = dialog;
@@ -10956,6 +11207,9 @@ static bool act_start_common(struct dvm *vm, dvm_ref self, dvm_ref intent,
     const char *running=getenv("ANDROID_PROCESS_NAME");
     if (owner && ((!current || strcmp(owner,current)) ||
         (running && destination && strcmp(running,destination)))) remote_owner=owner;
+    /* A service host needs the parent activity broker to bring its window
+     * forward even if the target lives in this process. */
+    if (!self && !from_activity && getenv("ANDROID_SERVICE_HOST")) remote_owner=owner;
     if (remote_owner && !strcmp(remote_owner,LUNA_BROWSER_PACKAGE)) {
       if (browser_open(vm,from_activity ? self : 0,intent)) return true;
       dvm__throw(vm,"android/content/ActivityNotFoundException","No Activity found to handle Intent");
@@ -11044,10 +11298,6 @@ static bool act_start_common(struct dvm *vm, dvm_ref self, dvm_ref intent,
     }
   }
 launch_new:
-  if (g_nact_launches >= (int)(sizeof g_act_launches / sizeof g_act_launches[0])) {
-    fprintf(stderr, "[activity] launch queue full; %s dropped\n", cls->name);
-    return true;
-  }
   /* The activity that asked is the one on top; the first one to ask is the
    * launcher, which the loader started before this stack existed. */
   if (from_activity && self && g_nacts == 0) {
@@ -11059,11 +11309,6 @@ launch_new:
   dvm_pin(vm, intent);
   dvm_pin(vm, component);
   if (self) dvm_pin(vm, self);
-  g_act_launches[g_nact_launches++] = (struct act_launch) {
-    .cls = cls, .component = component, .intent = intent, .caller = self,
-                                                          .request_code = request_code, .for_result = for_result,
-                                                          .replace_at = -1,
-  };
   fprintf(stderr, "[activity] start %s%s from %s\n", cls->name,
           for_result ? " (for result)" : "",
           self ? dvm_object_class(vm, self)->name : "(no activity)");
@@ -11075,6 +11320,19 @@ launch_new:
     fprintf(stderr, "[activity]   extras %s\n", text.l ? dvm_string_utf8(vm, text.l) : "(none)");
     if (dvm_exception(vm)) dvm_clear_exception(vm);
   }
+  /* Tracing can run Java code and drain the main queue. Only publish a
+   * launch after that call so the broker can attach its result token. */
+  if (g_nact_launches >= (int)(sizeof g_act_launches / sizeof g_act_launches[0])) {
+    if (self) dvm_unpin(vm,self);
+    dvm_unpin(vm,component);
+    dvm_unpin(vm,intent);
+    return false;
+  }
+  g_act_launches[g_nact_launches++] = (struct act_launch) {
+    .cls = cls, .component = component, .intent = intent, .caller = self,
+                                                          .request_code = request_code, .for_result = for_result,
+                                                          .replace_at = -1,
+  };
   return true;
 }
 
@@ -11391,7 +11649,7 @@ static void act_do_finish(struct dvm *vm, dvm_ref activity)
     act_call(vm, rec.caller, "onActivityResult", "(IILandroid/content/Intent;)V", a, 3);
     dvm_unpin(vm, rec.caller);
   }
-  if (top && g_nacts && !g_task_background)
+  if (top && g_nacts && !g_task_background && !g_external_paused)
     act_perform(vm, g_acts[g_nacts - 1].activity, "Resumed", "onResume", "()V", NULL, 0);
   fprintf(stderr, "[activity] %s finished (%d on the stack)\n",
           dvm_object_class(vm, activity) ? dvm_object_class(vm, activity)->name : "?",
@@ -11670,6 +11928,19 @@ static bool act_isTaskRoot(struct dvm *vm, dvm_ref self, const union dvm_value *
   RETI(1);
 }
 
+/* FINISH_TASK_WITH_ROOT_ACTIVITY removes the task only for its root.
+ * Queue lower entries first so closing the top cannot resume a sibling. */
+static bool act_finishAndRemoveTask(struct dvm *vm,dvm_ref self,const union dvm_value *args,
+                                    int nargs,union dvm_value *out)
+{
+  union dvm_value root={0};
+  if(!act_isTaskRoot(vm,self,NULL,0,&root)) return false;
+  if(!root.i) return act_finish(vm,self,args,nargs,out);
+  for(int i=0;i<g_nacts;++i)
+    if(!act_finish(vm,g_acts[i].activity,NULL,0,out)) return false;
+  RETV();
+}
+
 /* Android numbers tasks from 1; 0 is never a live task.  Task trackers
  * (Repro, Firebase) take it as "no such task".  Every activity of this
  * process runs in the one task the launcher created. */
@@ -11683,6 +11954,34 @@ static bool act_getTaskId(struct dvm *vm, dvm_ref self, const union dvm_value *a
   RETI(1);
 }
 
+
+/* Activity.navigateUpTo(Intent): navigate to the parent activity named by
+ * the up intent.  The parent is reused when it is already in this task
+ * (singleTask/clear-top), otherwise it is started here; either way this
+ * activity finishes. */
+static bool act_navigate_up_to(struct dvm *vm, dvm_ref self,
+                               const union dvm_value *args, int nargs,
+                               union dvm_value *out)
+{
+  (void)out;
+  if (!nargs || !ARG(0).l) RETI(0);
+  union dvm_value comp = { 0 }, cur = { 0 };
+  (void)(dvm_get_field)(vm, ARG(0).l, "component", "Landroid/content/ComponentName;", &comp);
+  if (!comp.l || !act_get_component_name(vm, self, NULL, 0, &cur) || !cur.l) RETI(0);
+  union dvm_value cpkg = { 0 }, ccls = { 0 }, tpkg = { 0 }, tcls = { 0 };
+  (void)(dvm_get_field)(vm, cur.l, "pkg", "Ljava/lang/String;", &cpkg);
+  (void)(dvm_get_field)(vm, cur.l, "cls", "Ljava/lang/String;", &ccls);
+  (void)(dvm_get_field)(vm, comp.l, "pkg", "Ljava/lang/String;", &tpkg);
+  (void)(dvm_get_field)(vm, comp.l, "cls", "Ljava/lang/String;", &tcls);
+  const char *cp = dvm_string_utf8(vm, cpkg.l), *cc = dvm_string_utf8(vm, ccls.l);
+  const char *tp = dvm_string_utf8(vm, tpkg.l), *tc = dvm_string_utf8(vm, tcls.l);
+  if (!cp || !cc || !tp || !tc) RETI(0);
+  if (!strcmp(cp, tp) && !strcmp(cc, tc)) RETI(0);
+  union dvm_value ignored = { 0 };
+  if (!act_start_common(vm, self, ARG(0).l, true, false, -1) ||
+      !act_finish(vm, self, NULL, 0, &ignored)) return false;
+  RETI(1);
+}
 
 static bool fm_find(struct dvm *vm, dvm_ref self,
                     const union dvm_value *args, int nargs,
@@ -12234,6 +12533,8 @@ static const struct rt_method rt_activity[] = {
   "(Landroid/content/Intent;ILandroid/os/Bundle;)V",
   act_startActivityForResult),
   M("finish", "()V", act_finish),
+  M("finishAndRemoveTask", "()V", act_finishAndRemoveTask),
+  M("navigateUpTo", "(Landroid/content/Intent;)Z", act_navigate_up_to),
   M("isFinishing", "()Z", act_isFinishing),
   /* There are no window transitions to override, and a configuration change
    * (rotation, resize) never tears an activity down here. */
@@ -12983,6 +13284,30 @@ static bool layer_access(struct dvm *vm,dvm_ref self,const union dvm_value *args
   if (builtin_is("getId")) RETI(layer_int(vm,item,"id"));
   RETL(layer_ref(vm,item,"drawable","Landroid/graphics/drawable/Drawable;"));
 }
+static bool layer_intrinsic(struct dvm *vm,dvm_ref self,const union dvm_value *args,
+                            int nargs,union dvm_value *out)
+{
+  (void)args;
+  (void)nargs;
+  const bool width=strstr(builtin_name(),"Width")!=NULL;
+  struct rt_list *list=list_of(vm,layer_list(vm,self));
+  int32_t max=-1;
+  for (uint32_t i=0; list && i<list->size; ++i) {
+    dvm_ref item=list->items[i];
+    dvm_ref child=layer_ref(vm,item,"drawable","Landroid/graphics/drawable/Drawable;");
+    if (!child) continue;
+    union dvm_value child_size= {0};
+    if (!am_vcall(vm,child,width ? "getIntrinsicWidth" : "getIntrinsicHeight",
+                  "()I",NULL,0,&child_size)) return false;
+    int32_t explicit_size=layer_int(vm,item,width ? "width" : "height");
+    int32_t size=explicit_size>=0 ? explicit_size : child_size.i;
+    if (size<0) continue;
+    size=gravity_add(size,gravity_add(layer_int(vm,item,width ? "left" : "top"),
+                                       layer_int(vm,item,width ? "right" : "bottom")));
+    if (size>max) max=size;
+  }
+  RETI(max);
+}
 static bool layer_bounds(struct dvm *vm,dvm_ref self,const union dvm_value *args,
                          int nargs,union dvm_value *out)
 {
@@ -13099,6 +13424,8 @@ static const struct rt_method rt_layer_drawable[]= {
   M("getDrawable","(I)Landroid/graphics/drawable/Drawable;",layer_access),
   M("getId","(I)I",layer_access), M("setId","(II)V",layer_access),
   M("findDrawableByLayerId","(I)Landroid/graphics/drawable/Drawable;",layer_access),
+  M("getIntrinsicWidth","()I",layer_intrinsic),
+  M("getIntrinsicHeight","()I",layer_intrinsic),
   M("setLayerInset","(IIIII)V",layer_inset),
   M("onBoundsChange","(Landroid/graphics/Rect;)V",layer_bounds),
   M("invalidateDrawable","(Landroid/graphics/drawable/Drawable;)V",drawable_child_callback),
@@ -13340,6 +13667,34 @@ static bool color_value_argb(struct dvm *vm,int kind,int32_t value,const char *t
   return colors && (dvm_get_field)(vm,colors,"color","I",out);
 }
 
+static bool ax_color_with_theme(struct dvm *vm, dvm_ref context,
+                                uint8_t type, uint32_t data, int32_t *argb)
+{
+  union dvm_value theme = {0};
+  if (context &&
+      am_vcall(vm, context, "getTheme", "()Landroid/content/res/Resources$Theme;",
+               NULL, 0, &theme) && theme.l) {
+    union dvm_value value = {0};
+    if (color_value_argb(vm, type, (int32_t)data, NULL, theme.l, 0, &value)) {
+      *argb = value.i;
+      return true;
+    }
+    if (dvm_exception(vm)) dvm_clear_exception(vm);
+  }
+  return ax_color(vm, type, data, argb);
+}
+
+static bool view_apply_theme_text_color(struct dvm *vm, dvm_ref self, dvm_ref context)
+{
+  if (!context) return false;
+  int32_t argb = 0;
+  /* android:textColorPrimary */
+  if (!ax_color_with_theme(vm, context, AX_ATTRIBUTE, 0x01010036u, &argb))
+    return false;
+  (void)(dvm_set_field)(vm, self, "textColor", "I", (union dvm_value){.i = argb});
+  return true;
+}
+
 /* Shared resource/TypedArray color loading. Keep resource IDs out of ARGB. */
 static dvm_ref color_value_list(struct dvm *vm,int kind,int32_t value,
                                 const char *text,dvm_ref theme,unsigned depth)
@@ -13400,8 +13755,10 @@ static dvm_ref color_value_list(struct dvm *vm,int kind,int32_t value,
     }
     uint8_t type=0;
     uint32_t data=0;
+    bool has_color=false;
     int32_t color=(int32_t)0xffff00ffu;
     if (dx_attr(&xml,&tag,"color",&type,&data)) {
+      has_color=true;
       if (!dx_resolve_attribute(vm,&xml,&type,&data)) pending=true;
       else {
         union dvm_value v= {0};
@@ -13411,6 +13768,13 @@ static dvm_ref color_value_list(struct dvm *vm,int kind,int32_t value,
         }
         color=v.i;
       }
+    }
+    /* A <selector> is also a drawable state list when its items name
+     * android:drawable instead of android:color.  It is not a ColorStateList
+     * and must not become a magenta default color. */
+    if (!has_color) {
+      good=false;
+      break;
     }
     float alpha=1;
     if (dx_attr(&xml,&tag,"alpha",&type,&data)) {
@@ -13844,11 +14208,20 @@ static bool vector_parse_children(struct dvm *vm,struct dx *x,struct vector_node
     }
     uint8_t type;
     uint32_t value;
-    if(!dx_attr(x,&tag,"pathData",&type,&value) || type!=AX_STRING || value>=x->ns || !x->s[value]) {
+    const char *path_data = NULL;
+    if(dx_attr(x,&tag,"pathData",&type,&value)) {
+      if(type==AX_STRING && value<x->ns) path_data=x->s[value];
+      else if(type==AX_REFERENCE && value) {
+        int32_t resolved=0;
+        const char *text=NULL;
+        if(res_value_resolved(value,&resolved,&text)=='L') path_data=text;
+      }
+    }
+    if(!path_data || !*path_data) {
       dvm__throw(vm,"org/xmlpull/v1/XmlPullParserException","Vector pathData is required");
       return false;
     }
-    if(!luna_path_parse(&node->path,x->s[value])) {
+    if(!luna_path_parse(&node->path,path_data)) {
       dvm__throw(vm,"org/xmlpull/v1/XmlPullParserException","Invalid vector pathData");
       return false;
     }
@@ -14012,6 +14385,20 @@ static dvm_ref dx_build(struct dvm *vm, struct dx *x, const struct dx_tag *t,
       d = drawable_from_resource(vm, data, depth + 1, x->theme);
     if (d) dvm_pin(vm, d);
     dx_skip(x);
+    if (d && !dvm_exception(vm)) {
+      dvm_ref wrapper = dx_new(vm, "Landroid/graphics/drawable/AnimatedVectorDrawable;");
+      if (wrapper) {
+        dvm_pin(vm, wrapper);
+        union dvm_value input = { .l = d }, ignored = {0};
+        if (drawable_init(vm, wrapper, NULL, 0, &ignored) &&
+            wrapper_set_drawable(vm, wrapper, &input, 1, &ignored)) {
+          dvm_unpin(vm, wrapper);
+          dvm_unpin(vm, d);
+          return wrapper;
+        }
+        dvm_unpin(vm, wrapper);
+      }
+    }
     if (d) dvm_unpin(vm, d);
     if (!d && !dvm_exception(vm))
       dvm__throw(vm, "org/xmlpull/v1/XmlPullParserException",
@@ -14654,7 +15041,7 @@ static void ax_apply_attribute(struct dvm *vm, dvm_ref view, const char *name,
   }
   if (!strcmp(name, "background")) {
     int32_t argb = 0;
-    if (ax_color(vm, type, data, &argb))
+    if (ax_color_with_theme(vm, context.l, type, data, &argb))
       ax_set_int(vm, view, "backgroundColor", argb);
     if (type == AX_REFERENCE) {
       ax_set_int(vm, view, "backgroundResource", (int32_t)data);
@@ -14717,6 +15104,18 @@ static void ax_apply_attribute(struct dvm *vm, dvm_ref view, const char *name,
     ax_set_int(vm, view, "imageResource", (int32_t)data);
     return;
   }
+  if (!strcmp(name, "tint"))
+  {
+    int32_t argb = 0;
+    if (ax_color_with_theme(vm, context.l, type, data, &argb)) {
+      dvm_ref colors = color_state_list_new(vm, argb);
+      if (colors)
+        (void)(dvm_set_field)(vm, view, "imageTintList",
+                              "Landroid/content/res/ColorStateList;",
+                              (union dvm_value){ .l = colors });
+    }
+    return;
+  }
   if (!strcmp(name, "cropToPadding")) {
     (void)(dvm_set_field)(vm,view,"cropToPadding","Z",(union dvm_value) {
       .i=data!=0
@@ -14742,7 +15141,7 @@ static void ax_apply_attribute(struct dvm *vm, dvm_ref view, const char *name,
   }
   if (!strcmp(name, "textColor")) {
     int32_t argb = 0;
-    if (ax_color(vm, type, data, &argb))
+    if (ax_color_with_theme(vm, context.l, type, data, &argb))
       ax_set_int(vm, view, "textColor", argb);
     return;
   }
@@ -14783,7 +15182,7 @@ static void ax_apply_attribute(struct dvm *vm, dvm_ref view, const char *name,
   }
   if (!strcmp(name, "cardBackgroundColor")) {
     int32_t argb = 0;
-    if (ax_color(vm, type, data, &argb))
+    if (ax_color_with_theme(vm, context.l, type, data, &argb))
       ax_set_int(vm, view, "backgroundColor", argb);
     return;
   }
@@ -15086,12 +15485,13 @@ static bool li_inflate(struct dvm *vm, dvm_ref self,
 /* PhoneWindow installs content inside android.R.id.content. Passing that
  * parent to the inflater creates the root's XML LayoutParams and supports
  * <merge>; replacement removes only the content children, never the decor. */
+#define UI_FLAG_DIM_BEHIND 0x00000002
+
 /* PhoneWindow.generateLayout applies floating dimensions when installing
  * decor, before the content is inflated. Later setLayout calls still win. */
 static bool window_apply_layout_theme(struct dvm *vm, dvm_ref window,
                                       dvm_ref context, dvm_ref attributes)
 {
-  (void)window;
   if (!context || !attributes) return true;
   union dvm_value theme = {0};
   if (!am_vcall(vm,context,"getTheme","()Landroid/content/res/Resources$Theme;",
@@ -15102,10 +15502,40 @@ static bool window_apply_layout_theme(struct dvm *vm, dvm_ref window,
   for (unsigned depth=0; kind==AX_ATTRIBUTE && depth<64; ++depth)
     kind=theme_style_value(vm,theme.l,(uint32_t)value,&value,&text);
   if (kind==AX_REFERENCE) kind=res_value_resolved((uint32_t)value,&value,&text);
-  if (kind==0x12 && value) {
+  dvm_ref owner=ui_obj(vm,window,"callback","Landroid/view/Window$Callback;");
+  bool floating=kind==0x12 ? value!=0 : ui_is_a(vm,owner,"android/app/Dialog");
+  rt_set_int(vm,window,"floating",floating);
+  if (floating && !rt_get_int(vm,window,"explicitLayout")) {
     union dvm_value wrap = {.i=-2};
     (void)(dvm_set_field)(vm,attributes,"width","I",wrap);
     (void)(dvm_set_field)(vm,attributes,"height","I",wrap);
+  }
+  if (!(rt_get_int(vm,window,"explicitWindowFlags") & UI_FLAG_DIM_BEHIND)) {
+    kind=theme_style_value(vm,theme.l,0x0101021fu,&value,&text); /* backgroundDimEnabled */
+    for (unsigned depth=0; kind==AX_ATTRIBUTE && depth<64; ++depth)
+      kind=theme_style_value(vm,theme.l,(uint32_t)value,&value,&text);
+    if (kind==AX_REFERENCE) kind=res_value_resolved((uint32_t)value,&value,&text);
+    bool dim=kind==0x12 ? value!=0 : floating;
+    int flags=rt_get_int(vm,attributes,"flags");
+    rt_set_int(vm,attributes,"flags",dim ? flags | UI_FLAG_DIM_BEHIND : flags & ~UI_FLAG_DIM_BEHIND);
+  }
+  if (!rt_get_int(vm,window,"explicitDim")) {
+    kind=theme_style_value(vm,theme.l,0x01010032u,&value,&text); /* backgroundDimAmount */
+    for (unsigned depth=0; kind==AX_ATTRIBUTE && depth<64; ++depth)
+      kind=theme_style_value(vm,theme.l,(uint32_t)value,&value,&text);
+    if (kind==AX_REFERENCE) kind=res_value_resolved((uint32_t)value,&value,&text);
+    union dvm_value dim={.f=0.5f};
+    if (kind==AX_FLOAT) memcpy(&dim.f,&value,sizeof dim.f);
+    (void)(dvm_set_field)(vm,attributes,"dimAmount","F",dim);
+  }
+  if (!rt_get_int(vm,window,"explicitSoftInputMode") &&
+      !rt_get_int(vm,attributes,"softInputMode")) {
+    kind = theme_style_value(vm,theme.l,0x0101022bu,&value,&text); /* windowSoftInputMode */
+    for (unsigned depth=0; kind==AX_ATTRIBUTE && depth<64; ++depth)
+      kind=theme_style_value(vm,theme.l,(uint32_t)value,&value,&text);
+    if (kind==AX_REFERENCE) kind=res_value_resolved((uint32_t)value,&value,&text);
+    if (kind==AX_INT_DEC || kind==AX_INT_HEX)
+      rt_set_int(vm,attributes,"softInputMode",value);
   }
   return true;
 }
@@ -16227,13 +16657,10 @@ static dvm_ref ui_drawable_at_rest(struct dvm *vm, dvm_ref d)
     dvm__class_by_desc(vm, "Landroid/graphics/drawable/StateListDrawable;");
   struct dvm_class *lc =
     dvm__class_by_desc(vm, "Landroid/graphics/drawable/LayerDrawable;");
-  struct dvm_class *ic =
-    dvm__class_by_desc(vm, "Landroid/graphics/drawable/InsetDrawable;");
   for (int hop = 0; d && sc && hop < 4; ++hop) {
     struct dvm_class *oc = dvm_object_class(vm, d);
     if (!oc || !(dvm__class_assignable(vm, oc, sc) ||
-                 (lc && dvm__class_assignable(vm, oc, lc)) ||
-                 (ic && dvm__class_assignable(vm, oc, ic)))) break;
+                 (lc && dvm__class_assignable(vm, oc, lc)))) break;
     d = ui_obj(vm, d, "current", "Landroid/graphics/drawable/Drawable;");
   }
   return d;
@@ -16271,6 +16698,8 @@ static void ui_emit_background_shape(struct dvm *vm, struct ui_buf *css,
     dvm__class_by_desc(vm, "Landroid/graphics/drawable/BitmapDrawable;");
   struct dvm_class *nc =
     dvm__class_by_desc(vm, "Landroid/graphics/drawable/NinePatchDrawable;");
+  struct dvm_class *msc =
+    dvm__class_by_desc(vm, "Lcom/google/android/material/shape/MaterialShapeDrawable;");
   struct dvm_class *oc = dvm_object_class(vm, bg);
   if (oc && nc && dvm__class_assignable(vm, oc, nc)) {
     char bi[DVM_PATH_MAX + 160];
@@ -16316,6 +16745,29 @@ static void ui_emit_background_shape(struct dvm *vm, struct ui_buf *css,
     if (png)
       ui_printf(css, "background-image:url('%s');background-size:100%% 100%%;",
                 png);
+  } else if (oc && msc && dvm__class_assignable(vm, oc, msc)) {
+    /* MaterialShapeDrawable paints its fill itself on device; this layer
+     * draws backgrounds as CSS, so read the fill/tint colour from its state.
+     * Bottom-sheet containers and toolbars use it, and without the fill the
+     * sheet was transparent over the map. */
+    dvm_ref state = ui_obj(vm, bg, "drawableState",
+      "Lcom/google/android/material/shape/MaterialShapeDrawable$MaterialShapeDrawableState;");
+    dvm_ref list = state ? ui_obj(vm, state, "fillColor",
+      "Landroid/content/res/ColorStateList;") : 0;
+    if (!list && state)
+      list = ui_obj(vm, state, "tintList", "Landroid/content/res/ColorStateList;");
+    int32_t argb = 0;
+    if (list) {
+      static const int32_t enabled[1] = { 0x0101009e /* state_enabled */ };
+      union dvm_value def = { 0 };
+      (void)(dvm_get_field)(vm, list, "color", "I", &def);
+      argb = color_state_lookup(vm, list, enabled, 1, def.i);
+    }
+    if (argb) {
+      char c[64];
+      ui_color_css(c, sizeof c, argb);
+      ui_printf(css, "background:%s;", c);
+    }
   } else {
     ui_emit_background_resource(vm, css, view);
   }
@@ -16890,6 +17342,7 @@ static void ui_read_lp(struct dvm *vm, dvm_ref view, struct ui_lp *lp)
   dvm_ref o = ui_obj(vm, view, "layoutParams",
                      "Landroid/view/ViewGroup$LayoutParams;");
   if (o) {
+    margin_resolve_pending(vm, o);
     lp->w = ui_int(vm, o, "width");
     lp->h = ui_int(vm, o, "height");
     lp->ml = ui_int(vm, o, "leftMargin");
@@ -17069,14 +17522,18 @@ struct rt_text_units {
   size_t length;
 };
 struct textview_line {
-  size_t start,end;
+  size_t start,end,shaped_end;
   size_t ellipsis_start,ellipsis_count;
   struct luna_text_run run;
+  struct luna_overlay_font_metrics size_metrics;
+  float visible_width;
   float left,top,bottom,baseline,descent,extra;
   int direction;
+  bool has_size_spans;
 };
 struct textview_layout {
   struct rt_text_units text;
+  unsigned char *breaks;
   struct textview_line *lines;
   size_t count;
   dvm_ref source,paint,face,direction,draw_units;
@@ -17084,7 +17541,8 @@ struct textview_layout {
   float px,scale,height,widest,top_padding,bottom_padding,spacing_mult,spacing_add;
   int width,max_lines,ellipsized_width;
   int line_break_style,line_break_word_style;
-  bool bold,single,padding,fallback_spacing;
+  uint32_t size_revision;
+  bool bold,single,padding,fallback_spacing,showing_hint;
 };
 static bool text_layout_direction(struct dvm *,struct textview_layout *,size_t,size_t);
 static struct textview_layout *textview_layout_get(struct dvm *,dvm_ref,int);
@@ -17098,24 +17556,35 @@ static void ui_text_extent(struct dvm *vm, dvm_ref view, float *width, int *hard
   *hard_lines=layout ? (int)layout->count : 1;
 }
 
-/* The drawables a TextView carries beside its text (android:drawableStart, a
- * check box's picture) and the room they take: width plus drawablePadding.
+/* The drawables a TextView carries around its text (android:drawableStart, a
+ * check box's picture) and the room they take: width/height plus drawablePadding.
  * Layout is left-to-right here; start/end stand in for left/right. */
 struct text_compound {
-  dvm_ref left,right;
-  int left_w,left_h,right_w,right_h,left_inset,right_inset;
+  dvm_ref left,top,right,bottom;
+  int left_w,left_h,top_w,top_h,right_w,right_h,bottom_w,bottom_h;
+  int left_inset,top_inset,right_inset,bottom_inset;
 };
 static void text_compound_get(struct dvm *vm,dvm_ref view,struct text_compound *c)
 {
   memset(c,0,sizeof *c);
-  const char *const names[2][3]= {{"buttonDrawable","drawableLeft","drawableStart"},{"drawableRight","drawableEnd",NULL}};
-  dvm_ref found[2]= {0,0};
-  for(int side=0; side<2; ++side) for(int k=0; k<3 && names[side][k] && !found[side]; ++k) {
+  const char *const names[4][3]= {
+    {"buttonDrawable","drawableLeft","drawableStart"},
+    {"drawableTop",NULL,NULL},
+    {"drawableRight","drawableEnd",NULL},
+    {"drawableBottom",NULL,NULL},
+  };
+  dvm_ref found[4]= {0};
+  for(int side=0; side<4; ++side)
+    for(int k=0; k<3 && names[side][k] && !found[side]; ++k) {
       union dvm_value v= {0};
       if((dvm_get_field)(vm,view,names[side][k],"Landroid/graphics/drawable/Drawable;",&v) && v.l) found[side]=v.l;
     }
   const int padding=ui_int(vm,view,"drawablePadding");
-  for(int side=0; side<2; ++side) {
+  dvm_ref *targets[4]= {&c->left,&c->top,&c->right,&c->bottom};
+  int *widths[4]= {&c->left_w,&c->top_w,&c->right_w,&c->bottom_w};
+  int *heights[4]= {&c->left_h,&c->top_h,&c->right_h,&c->bottom_h};
+  int *insets[4]= {&c->left_inset,&c->top_inset,&c->right_inset,&c->bottom_inset};
+  for(int side=0; side<4; ++side) {
     if(!found[side]) continue;
     union dvm_value w= {0},h= {0};
     if(!am_vcall(vm,found[side],"getIntrinsicWidth","()I",NULL,0,&w) ||
@@ -17124,18 +17593,10 @@ static void text_compound_get(struct dvm *vm,dvm_ref view,struct text_compound *
       continue;
     }
     if(w.i<=0 || h.i<=0) continue;
-    if(side==0) {
-      c->left=found[0];
-      c->left_w=w.i;
-      c->left_h=h.i;
-      c->left_inset=w.i+padding;
-    }
-    else {
-      c->right=found[1];
-      c->right_w=w.i;
-      c->right_h=h.i;
-      c->right_inset=w.i+padding;
-    }
+    *targets[side]=found[side];
+    *widths[side]=w.i;
+    *heights[side]=h.i;
+    *insets[side]=(side==0 || side==2) ? w.i+padding : h.i+padding;
   }
 }
 
@@ -17168,6 +17629,36 @@ static struct textview_layout *layout_data(struct dvm *vm,dvm_ref self)
   if(view) return textview_current_layout(vm,view);
   struct dvm_object *object=dvm__obj(vm,self);
   return object ? object->data : NULL;
+}
+
+static int textview_gravity(struct dvm *vm,dvm_ref view)
+{
+  int gravity=ui_int(vm,view,"gravity");
+  if (!gravity) gravity=ui_is_a(vm,view,"android/widget/CompoundButton") ||
+                        ui_is_a(vm,view,"android/widget/EditText") ? 0x13 :
+                        ui_is_a(vm,view,"android/widget/Button") ? 0x11 : 0x33;
+  int horizontal=gravity&7;
+  if ((gravity&0x800000) && ui_int(vm,view,"layoutDirection")==1) {
+    if (horizontal==3) horizontal=5;
+    else if (horizontal==5) horizontal=3;
+  }
+  return (gravity&~7)|horizontal;
+}
+
+static float textview_line_left(const struct textview_line *line,float scale,float width,int gravity)
+{
+  const float remaining=width-line->visible_width*scale;
+  if ((gravity&7)==1) return remaining*.5f;
+  if ((gravity&7)==5) return remaining;
+  return 0;
+}
+
+static float layout_line_left(struct dvm *vm,dvm_ref self,const struct textview_layout *layout,
+                              const struct textview_line *line)
+{
+  dvm_ref view=layout_view(vm,self);
+  return view && layout->width!=INT_MAX ?
+    textview_line_left(line,layout->scale,layout->width,textview_gravity(vm,view)) : line->left;
 }
 
 static bool layout_line_count(struct dvm *vm, dvm_ref self, const union dvm_value *args,
@@ -17258,7 +17749,105 @@ static bool layout_line_width(struct dvm *vm, dvm_ref self, const union dvm_valu
     dvm__throw(vm,"java/lang/IndexOutOfBoundsException","line");
     return false;
   }
-  RETF(layout->lines[line].run.width*layout->scale);
+  const struct textview_line *entry=&layout->lines[line];
+  RETF((builtin_is("getLineWidth") ? entry->run.width : entry->visible_width)*layout->scale);
+}
+
+/* Build caret positions only for the queried line. The shaper supplies advance
+ * widths for glyph clusters, and the Unicode boundaries determine where a
+ * caret can stop inside a cluster containing multiple graphemes (a ligature). */
+static bool layout_horizontal(struct dvm *vm,dvm_ref self,const union dvm_value *args,
+                              int nargs,union dvm_value *out)
+{
+  (void)nargs;
+  struct textview_layout *layout=layout_data(vm,self);
+  const bool hit=builtin_is("getOffsetForHorizontal");
+  if (!layout || !layout->count) {
+    if (!hit) RETF(0);
+    dvm__throw(vm,"java/lang/IndexOutOfBoundsException","line");
+    return false;
+  }
+  int line=args[0].i;
+  int64_t offset=(int64_t)args[0].i-layout->source_start;
+  if (!hit) {
+    size_t low=0,high=layout->count;
+    while (low+1<high) {
+      size_t mid=low+(high-low)/2;
+      if ((int64_t)layout->lines[mid].start<=offset) low=mid;
+      else high=mid;
+    }
+    line=(int)low;
+  }
+  if (line<0 || (size_t)line>=layout->count) {
+    dvm__throw(vm,"java/lang/IndexOutOfBoundsException","line");
+    return false;
+  }
+  const struct textview_line *entry=&layout->lines[line];
+  size_t painted=entry->shaped_end-entry->start;
+  size_t length=entry->end-entry->start;
+  if (painted>length) length=painted;
+  const unsigned char *breaks=layout->breaks+entry->start;
+  unsigned char *ellipsized_breaks=entry->ellipsis_count ? malloc(length+1) : NULL;
+  struct caret_cluster {float advance; bool start;} *clusters=calloc(length+1,sizeof *clusters);
+  if (!clusters || (entry->ellipsis_count && !ellipsized_breaks)) {
+    free(ellipsized_breaks);
+    free(clusters);
+    dvm__throw(vm,"java/lang/OutOfMemoryError","Layout caret positions");
+    return false;
+  }
+  const size_t hidden_start=entry->ellipsis_start;
+  const size_t hidden_end=hidden_start+entry->ellipsis_count;
+  if (ellipsized_breaks) {
+    memcpy(ellipsized_breaks,breaks,length+1);
+    for (size_t i=hidden_start+1; i<hidden_end; ++i) ellipsized_breaks[i]&=~2u;
+    breaks=ellipsized_breaks;
+  }
+  for (size_t i=0; i<entry->run.count; ++i) {
+    size_t at=entry->run.glyphs[i].cluster;
+    if (entry->ellipsis_count && at>hidden_start) at+=entry->ellipsis_count-1;
+    if (at>=painted) continue;
+    while (at && !(breaks[at]&2)) --at;
+    clusters[at].start=true;
+    clusters[at].advance+=entry->run.glyphs[i].advance*layout->scale;
+  }
+  clusters[painted].start=true;
+  size_t limit=length;
+  if (hit && (size_t)line+1<layout->count && limit) {
+    do { --limit; } while (limit && !(breaks[limit]&2));
+  }
+  size_t requested=offset<=(int64_t)entry->start ? 0 : (size_t)offset-entry->start;
+  if (requested>length) requested=length;
+  float distance=INFINITY,advance=0;
+  const bool rtl=entry->direction==2;
+  const float origin=layout_line_left(vm,self,layout,entry)+(rtl ? entry->visible_width*layout->scale : 0);
+  float position=origin;
+  size_t nearest=0,end=0;
+  float step=0;
+  for (size_t i=0;;++i) {
+    if (i && (breaks[i]&2)) advance+=step;
+    if (i==end && i<length) {
+      end=i+1;
+      while (end<length && !clusters[end].start) ++end;
+      size_t count=0;
+      for (size_t j=i+1;j<=end;++j) count+=(breaks[j]&2)!=0;
+      step=count ? clusters[i].advance/count : 0;
+    }
+    const float x=origin+(rtl ? -advance : advance);
+    if (breaks[i]&2) {
+      if (hit) {
+        float delta=fabsf(args[1].f-x);
+        if (delta<distance || (i==limit && delta==distance)) {
+          distance=delta;
+          nearest=i;
+        }
+      } else if (i<=requested) position=x;
+    }
+    if (i==(hit ? limit : requested)) break;
+  }
+  free(clusters);
+  free(ellipsized_breaks);
+  if (hit) RETI(layout->source_start+entry->start+nearest);
+  RETF(position);
 }
 
 static bool layout_get_text(struct dvm *vm, dvm_ref self, const union dvm_value *args,
@@ -17268,8 +17857,14 @@ static bool layout_get_text(struct dvm *vm, dvm_ref self, const union dvm_value 
   (void)nargs;
   dvm_ref view = layout_view(vm, self);
   union dvm_value text = { 0 };
-  if (view) (void)(dvm_get_field)(vm, view, "text", "Ljava/lang/CharSequence;", &text);
-  else (void)(dvm_get_field)(vm,self,"source","Ljava/lang/CharSequence;",&text);
+  if (view) {
+    dvm_ref source = ui_obj(vm, view, "text", "Ljava/lang/CharSequence;");
+    if (!text_display_source(vm, view, source, &text.l)) return false;
+  }
+  else {
+    (void)(dvm_get_field)(vm,self,"displayText","Ljava/lang/CharSequence;",&text);
+    if (!text.l) (void)(dvm_get_field)(vm,self,"source","Ljava/lang/CharSequence;",&text);
+  }
   RETL(text.l);
 }
 
@@ -17287,8 +17882,9 @@ static bool layout_line_position(struct dvm *vm,dvm_ref self,const union dvm_val
   if(dvm_streq(name,"getLineStart")) RETI(layout->source_start+entry->start);
   if(dvm_streq(name,"getLineEnd")) RETI(layout->source_start+entry->end);
   if(dvm_streq(name,"getParagraphDirection")) RETI(entry->direction==2 ? -1 : 1);
-  if(dvm_streq(name,"getLineRight")) RETF(entry->left+entry->run.width*layout->scale);
-  RETF(entry->left);
+  const float left=layout_line_left(vm,self,layout,entry);
+  if(dvm_streq(name,"getLineRight")) RETF(left+entry->visible_width*layout->scale);
+  RETF(left);
 }
 /* getLineForOffset(offset) / getLineForVertical(y) / isRtlCharAt(offset) / getLineAscent(line). */
 static bool layout_lookup(struct dvm *vm,dvm_ref self,const union dvm_value *args,int nargs,union dvm_value *out)
@@ -17348,6 +17944,7 @@ static const struct rt_method rt_text_layout[] = {
   M("getLineLeft","(I)F",layout_line_position),M("getLineRight","(I)F",layout_line_position),
   M("getLineCount", "()I", layout_line_count),
   M("getLineForOffset","(I)I",layout_lookup),M("getLineForVertical","(I)I",layout_lookup),
+  M("getOffsetForHorizontal","(IF)I",layout_horizontal),M("getPrimaryHorizontal","(I)F",layout_horizontal),
   M("isRtlCharAt","(I)Z",layout_lookup),M("getLineAscent","(I)I",layout_lookup),
   M("getHeight", "()I", layout_get_height),
   M("getWidth", "()I", layout_get_width),
@@ -17359,11 +17956,13 @@ static const struct rt_method rt_text_layout[] = {
   M("getEllipsisCount", "(I)I", layout_ellipsis_count),
   M("getEllipsisStart", "(I)I", layout_ellipsis_count),
   M("getLineWidth", "(I)F", layout_line_width),
+  M("getLineMax", "(I)F", layout_line_width),
   M("getText", "()Ljava/lang/CharSequence;", layout_get_text),
   M_END,
 };
 static const struct rt_field rt_text_layout_fields[] = {
   { "view", "Landroid/widget/TextView;" }, {"source","Ljava/lang/CharSequence;"}, {"paint","Landroid/text/TextPaint;"},
+  {"displayText","Ljava/lang/CharSequence;"},{"drawUnits","[C"},
   {"alignment","Landroid/text/Layout$Alignment;"},{"direction","Landroid/text/TextDirectionHeuristic;"}, F_END
 };
 
@@ -17404,15 +18003,20 @@ static void ui_measure_leaf(struct dvm *vm, dvm_ref view, struct ui_ms ws,
     float tw = 0.f;
     int hard_lines = 0;
     ui_text_extent(vm, view, &tw, &hard_lines);
-    /* The picture beside the text (a check box's button, drawableStart)
-     * takes its width from the line and may be taller than it. */
+    /* The pictures around the text (a check box's button, compound
+     * drawables on any side) take their own room and may be wider or taller
+     * than the text. */
     struct text_compound compound;
     text_compound_get(vm, view, &compound);
     const int32_t beside = compound.left_inset + compound.right_inset;
+    const int32_t above = compound.top_inset + compound.bottom_inset;
     int32_t w;
     if (ws.mode == UI_MS_EXACT) w = ws.size;
     else {
-      w = (int32_t)ceilf(tw) + pad[0] + pad[2] + beside;
+      int32_t content_w = (int32_t)ceilf(tw) + beside;
+      if (content_w < compound.top_w) content_w = compound.top_w;
+      if (content_w < compound.bottom_w) content_w = compound.bottom_w;
+      w = content_w + pad[0] + pad[2];
       int32_t min_w = view_suggested_minimum(vm, view, false);
       if (w < min_w) w = min_w;
       if (is_button && w < 88) w = 88;         /* Widget.Button minWidth */
@@ -17428,7 +18032,7 @@ static void ui_measure_leaf(struct dvm *vm, dvm_ref view, struct ui_ms ws,
     want_h = (int32_t)ceilf(layout->height);
     if (want_h < compound.left_h) want_h = compound.left_h;
     if (want_h < compound.right_h) want_h = compound.right_h;
-    want_h += pad[1] + pad[3];
+    want_h += above + pad[1] + pad[3];
     if (is_button && want_h < 48) want_h = 48;   /* Widget.Button minHeight */
     int32_t min_h = view_suggested_minimum(vm, view, true);
     if (want_h < min_h) want_h = min_h;
@@ -17722,6 +18326,43 @@ static void ui_layout_frame(struct dvm *vm, dvm_ref view, struct ui_node *n)
     c->y = vg == UI_GRAVITY_CENTER_V ? pad[1] + (sh - c->h) / 2 + lp.mt - lp.mb
            : vg == UI_GRAVITY_BOTTOM ? n->h - pad[3] - c->h - lp.mb
            : pad[1] + lp.mt;
+  }
+}
+
+/* Toolbar lays its children out in three groups: start-gravity from the left,
+ * end-gravity from the right, and center-horizontal centered in the bar; all
+ * are centered vertically unless they ask for top or bottom. */
+static void ui_layout_toolbar(struct dvm *vm, dvm_ref view, struct ui_node *n)
+{
+  int32_t pad[4];
+  ui_pad(vm, view, pad);
+  dvm_ref kids[UI_MAX_KIDS];
+  const uint32_t nk = ui_children(vm, view, kids, UI_MAX_KIDS);
+  const int32_t sh = n->h - pad[1] - pad[3];
+  int32_t left = pad[0], right = n->w - pad[2];
+  for (uint32_t i = 0; i < nk; ++i) {
+    struct ui_node *c = ui_node(vm, kids[i]);
+    if (!c || ui_gone(vm, kids[i])) continue;
+    struct ui_lp lp;
+    ui_read_lp(vm, kids[i], &lp);
+    int32_t gravity = lp.gravity > 0 ? lp.gravity : (0x00800003 | 0x10);
+    const int32_t vg = gravity & 0x70;
+    c->y = vg == 0x30 ? pad[1] + lp.mt
+           : vg == 0x50 ? n->h - pad[3] - c->h - lp.mb
+           : pad[1] + (sh - c->h) / 2 + lp.mt - lp.mb;
+    const int32_t hg = gravity & 0x07;
+    if (hg == 0x05) {
+      right -= lp.mr;
+      c->x = right - c->w;
+      right = c->x - lp.ml;
+    } else if (hg == 0x01) {
+      c->x = pad[0] + (n->w - pad[0] - pad[2] - c->w) / 2;
+      if (c->x < left) c->x = left;
+    } else {
+      left += lp.ml;
+      c->x = left;
+      left += c->w + lp.mr;
+    }
   }
 }
 
@@ -18480,6 +19121,8 @@ static void ui_layout(struct dvm *vm, dvm_ref view, unsigned depth)
   if(!n) return;
   if (ui_is_a(vm, view, "android/widget/LinearLayout"))
     ui_layout_linear(vm, view, n);
+  else if (ui_is_a(vm, view, "android/widget/Toolbar"))
+    ui_layout_toolbar(vm, view, n);
   else if (ui_is_a(vm, view, "android/widget/RelativeLayout") ||
            ui_is_a(vm, view, "android/widget/AbsListView"))
     ;
@@ -18500,17 +19143,10 @@ static void ui_layout(struct dvm *vm, dvm_ref view, unsigned depth)
   }
 }
 
-/* View.setFrame updates drawing bounds, without running a layout pass or
- * consuming pending layout requests. Animation APIs use the same contract. */
-static bool view_frame_api(struct dvm *vm,dvm_ref self,const union dvm_value *args,
-                           int nargs,union dvm_value *out)
+/* Frame changes update drawing bounds without consuming a layout request. */
+static bool view_apply_frame(struct dvm *vm,dvm_ref self,const union dvm_value *args,
+                             union dvm_value *out)
 {
-  (void)nargs;
-  if(!builtin_is("setFrame")) {
-    union dvm_value ignored= {0};
-    if(!am_vcall(vm,self,"setFrame","(IIII)Z",args,4,&ignored)) return false;
-    RETV();
-  }
   static const char *edges[]= {"left","top","right","bottom"};
   int32_t old[4];
   bool changed=false;
@@ -18548,6 +19184,36 @@ static bool view_frame_api(struct dvm *vm,dvm_ref self,const union dvm_value *ar
   ui_invalidate_view(vm,self,NULL,0);
   RETI(1);
 }
+
+static bool view_frame_api(struct dvm *vm,dvm_ref self,const union dvm_value *args,
+                           int nargs,union dvm_value *out)
+{
+  (void)nargs;
+  if(builtin_is("setFrame")) return view_apply_frame(vm,self,args,out);
+  union dvm_value ignored= {0};
+  if(!am_vcall(vm,self,"setFrame","(IIII)Z",args,4,&ignored)) return false;
+  RETV();
+}
+
+static bool view_set_edge(struct dvm *vm,dvm_ref self,const union dvm_value *args,
+                          int nargs,union dvm_value *out)
+{
+  (void)nargs;
+  union dvm_value bounds[]= {{.i=ui_int(vm,self,"left")},{.i=ui_int(vm,self,"top")},
+    {.i=ui_int(vm,self,"right")},{.i=ui_int(vm,self,"bottom")}};
+  int edge=builtin_is("setLeft") ? 0 : builtin_is("setTop") ? 1 :
+           builtin_is("setRight") ? 2 : 3;
+  if(bounds[edge].i==ARG(0).i) RETV();
+  bounds[edge]=ARG(0);
+  union dvm_value ignored= {0};
+  if(!view_apply_frame(vm,self,bounds,&ignored)) return false;
+  RETV();
+}
+
+static const struct rt_method rt_view_edges[]= {
+  M("setLeft","(I)V",view_set_edge),M("setTop","(I)V",view_set_edge),
+  M("setRight","(I)V",view_set_edge),M("setBottom","(I)V",view_set_edge),M_END
+};
 
 static bool view_layout_api(struct dvm *vm, dvm_ref self,
                             const union dvm_value *args, int nargs,
@@ -18614,6 +19280,8 @@ static bool widget_on_layout(struct dvm *vm, dvm_ref self,
   if (!n) RETV();
   if (ui_is_a(vm, self, "android/widget/LinearLayout"))
     ui_layout_linear(vm, self, n);
+  else if (ui_is_a(vm, self, "android/widget/Toolbar"))
+    ui_layout_toolbar(vm, self, n);
   else if (!ui_is_a(vm, self, "android/widget/RelativeLayout") &&
            !ui_is_a(vm, self, "android/widget/AbsListView"))
     ui_layout_frame(vm, self, n);   /* a RelativeLayout's rules placed its children in measure */
@@ -18633,7 +19301,7 @@ static void ui_emit_view_inner(struct dvm *vm, struct ui_buf *b, struct ui_buf *
   if (!view || depth > 48) return;
   const int32_t visibility = ui_int(vm, view, "visibility");
   if (visibility == 8) return;             /* GONE: not laid out at all */
-  const struct ui_node *n = ui_node(vm, view);
+  struct ui_node *n = ui_node(vm, view);
   if (!n) return;
 
   const char *raster=ui_capture_custom_view(vm,view);
@@ -18654,6 +19322,20 @@ static void ui_emit_view_inner(struct dvm *vm, struct ui_buf *b, struct ui_buf *
   dvm_ref scroll_parent = ui_obj(vm, view, "parent", "Landroid/view/ViewParent;");
   const int32_t off_x = scroll_parent ? ui_int(vm, scroll_parent, "scrollX") : 0;
   const int32_t off_y = scroll_parent ? ui_int(vm, scroll_parent, "scrollY") : 0;
+  const bool is_webview = ui_is_a(vm, view, "android/webkit/WebView");
+  /* A WebView whose constraints were never resolved while it was GONE has no
+   * box of its own; once it is explicitly visible, fill its parent rather
+   * than painting nothing. */
+  if (is_webview && visibility == 0 && n->w <= 0 && n->h <= 0) {
+    dvm_ref parent = ui_obj(vm, view, "parent", "Landroid/view/ViewParent;");
+    const struct ui_node *pn = parent ? ui_node(vm, parent) : NULL;
+    if (pn && pn->w > 0 && pn->h > 0) {
+      n->x = 0;
+      n->y = 0;
+      n->w = pn->w;
+      n->h = pn->h;
+    }
+  }
   ui_printf(b2, "#v%u{position:absolute;left:%dpx;top:%dpx;width:%dpx;height:%dpx;",
             (unsigned)view, n->x - off_x + (int32_t)ui_float(vm, view, "translationX"),
             n->y - off_y + (int32_t)ui_float(vm, view, "translationY"), n->w, n->h);
@@ -18666,7 +19348,6 @@ static void ui_emit_view_inner(struct dvm *vm, struct ui_buf *b, struct ui_buf *
     ui_color_css(c, sizeof c, bg);
     ui_printf(b2, "background:%s;", c);
   }
-  const bool is_webview = ui_is_a(vm, view, "android/webkit/WebView");
   struct webview_host_view *web_host = is_webview ? webview_host_find(view) : NULL;
   if (web_host) {
     web_host->width = n->w;
@@ -18684,7 +19365,7 @@ static void ui_emit_view_inner(struct dvm *vm, struct ui_buf *b, struct ui_buf *
   else ui_emit_drawables(vm, b2, view, -1, -1);
 
   /* Text sits in the view's padding box, placed by its gravity. */
-  const char *text = ui_text_of(vm, view);
+  const char *text = raster ? NULL : ui_display_text_of(vm, view);
   const bool showing_hint = !text || !*text;
   if (showing_hint) {
     dvm_ref hint = ui_obj(vm, view, "hint", "Ljava/lang/CharSequence;");
@@ -18801,9 +19482,7 @@ static void ui_emit_view(struct dvm *vm, struct ui_buf *b, struct ui_buf *css,
 #define UI_MAX_WINDOWS 8
 static dvm_ref g_ui_windows[UI_MAX_WINDOWS];
 static int g_ui_nwindows;
-static bool g_ui_dirty;
 
-static bool g_ui_building;
 static bool g_ui_repainting;
 static dvm_ref g_ui_active_capture;
 
@@ -18961,13 +19640,6 @@ static void ui_scroll_from_overlay(double x, double y, double dx, double dy)
   dvm_pump_wake();
 }
 
-/* Input the main thread has not handled yet: the pump starts its Java half
- * for it at once instead of finishing its sleep. */
-bool dvm_ui_input_pending(void)
-{
-  return g_webview_npointers > 0 || g_ui_nclicks > 0 || g_ui_nscrolls > 0;
-}
-
 /* Content may be a subtree below PhoneWindow's content parent and DecorView.
  * Attachment and window visibility belong to the complete root hierarchy. */
 static dvm_ref ui_window_root(struct dvm *vm,dvm_ref window)
@@ -18995,13 +19667,20 @@ static dvm_ref ui_window_params(struct dvm *vm, dvm_ref window)
 /* WindowManager.LayoutParams.FLAG_DIM_BEHIND.  A Dialog gets it from the
  * floating-window theme unless it cleared it, so absent params mean a dialog
  * dims and a window added straight to the WindowManager does not. */
-#define UI_FLAG_DIM_BEHIND 0x00000002
 /* A floating window (windowIsFloating): a Dialog, or an Activity whose theme
  * is one of the dialog themes.  It is as big as its content, centred, and
  * dims what is behind it — the three things Theme.Dialog sets. */
 static bool ui_window_floating(struct dvm *vm, dvm_ref window)
 {
-  if (ui_is_a(vm, window, "android/app/Dialog")) return true;
+  if (ui_is_a(vm, window, "android/app/Dialog")) {
+    union dvm_value phone = {0}, floating = {0}, decor = {0};
+    (void)(dvm_get_field)(vm,window,"window","Landroid/view/Window;",&phone);
+    if (phone.l) {
+      (void)(dvm_get_field)(vm,phone.l,"decorView","Landroid/view/View;",&decor);
+      (void)(dvm_get_field)(vm,phone.l,"floating","I",&floating);
+    }
+    return !decor.l || floating.i;
+  }
   if (ui_is_a(vm, window, "android/app/Activity")) {
     const int32_t theme = ui_int(vm, window, "themeResId");
     return theme && arm_exec_theme_is_floating((uint32_t)theme);
@@ -19042,7 +19721,7 @@ static bool ui_theme_color(int32_t theme, uint32_t attr, int32_t *argb)
 static bool ui_window_dims(struct dvm *vm, dvm_ref window)
 {
   dvm_ref lp = ui_window_params(vm, window);
-  if (lp && ui_int(vm, lp, "flags"))
+  if (lp)
     return (ui_int(vm, lp, "flags") & UI_FLAG_DIM_BEHIND) != 0;
   return ui_window_floating(vm, window);
 }
@@ -19051,7 +19730,8 @@ static bool ui_window_dims(struct dvm *vm, dvm_ref window)
  * width.  0 when the theme sets neither. */
 static int32_t ui_window_min_width(struct dvm *vm, dvm_ref window, int32_t display_w, int32_t display_h)
 {
-  const int32_t theme = ui_int(vm, window, "themeResId");
+  dvm_ref context=ui_obj(vm,window,"context","Landroid/content/Context;");
+  const int32_t theme=ui_int(vm,context ? context : window,"themeResId");
   if (!theme) return 0;
   int32_t value = 0;
   const char *string = NULL;
@@ -19107,6 +19787,7 @@ static void ui_emit_window_box(struct dvm *vm, struct ui_buf *css, dvm_ref windo
     if (min > 0) ws = ui_ms_make(UI_MS_EXACT, min < ws.size ? min : ws.size);
   }
   dvm_ref content = ui_presented_window_content(vm, window);
+  struct ui_node *root_node = NULL;
   int32_t win_w = ws.size, win_h = hs.size;
   if (content) {
     if (!view_dispatch_attachment(vm, ui_window_root(vm,window), true)) {
@@ -19120,23 +19801,10 @@ static void ui_emit_window_box(struct dvm *vm, struct ui_buf *css, dvm_ref windo
       ui_report_exception(vm, "onMeasure");
       return;
     }
-    struct ui_node *c = ui_node(vm, content);
-    if (!c) return;
-    if (ws.mode != UI_MS_EXACT) win_w = c->w;
-    if (hs.mode != UI_MS_EXACT) win_h = c->h;
-    if (g_ui_measure_dirty) {
-      c->x=0;
-      c->y=0;
-      ui_layout(vm, content, 0);
-    }
-    static int said;
-    if (said++ < 16)
-      fprintf(stderr, "[ui] window %u: lp %d x %d gravity 0x%x%s -> %d x %d; "
-                      "content %s %d x %d gravity 0x%x at %d,%d\n",
-              (unsigned)window, w, h, g,
-              ui_window_floating(vm, window) ? " floating" : "",
-              win_w, win_h, ui_class_simple_name(vm, content), c->w, c->h,
-              0, c->x, c->y);
+    root_node = ui_node(vm, content);
+    if (!root_node) return;
+    if (ws.mode != UI_MS_EXACT) win_w = root_node->w;
+    if (hs.mode != UI_MS_EXACT) win_h = root_node->h;
   }
   /* Placed on the display by its gravity and offset (Gravity.apply). */
   const int32_t hg = g & 0x07, vg = g & 0x70;
@@ -19146,6 +19814,31 @@ static void ui_emit_window_box(struct dvm *vm, struct ui_buf *css, dvm_ref windo
   int32_t top = vg == UI_GRAVITY_TOP ? y
                 : vg == UI_GRAVITY_BOTTOM ? sh - win_h - y
                 : (sh - win_h) / 2 + y;
+  if (root_node) {
+    rt_set_int(vm, content, "windowFrameLeft", left);
+    if (rt_get_int(vm, content, "windowFrameTop") != top ||
+        rt_get_int(vm, content, "windowFrameHeight") != win_h) {
+      rt_set_int(vm, content, "windowFrameTop", top);
+      rt_set_int(vm, content, "windowFrameHeight", win_h);
+      if (g_ime_band) {
+        vm->insets_pass_pending = true;
+        lp_set(10, __LINE__);
+      }
+    }
+    if (g_ui_measure_dirty) {
+      root_node->x=0;
+      root_node->y=0;
+      ui_layout(vm, content, 0);
+    }
+    view_finish_ime_insets_transition(vm, content);
+    static int said;
+    if (said++ < 16)
+      fprintf(stderr, "[ui] window %u: lp %d x %d gravity 0x%x%s -> %d x %d; "
+                      "content %s %d x %d gravity 0x%x at %d,%d\n",
+              (unsigned)window, w, h, g, floating ? " floating" : "",
+              win_w, win_h, ui_class_simple_name(vm, content), root_node->w, root_node->h,
+              0, root_node->x, root_node->y);
+  }
   /* The window's own background is the theme's android:windowBackground;
    * without it everything the views leave unpainted is the framebuffer. */
   char window_bg[64] = "";
@@ -19178,8 +19871,7 @@ static const char *ui_stylesheet(void)
 {
   return
     "body{margin:0;background:transparent;font-size:14px;color:#ffffff;}"
-    ".scrim{position:fixed;left:0;top:0;width:100%;height:100%;"
-    "background:rgba(0,0,0,0.6);}"
+    ".scrim{position:fixed;left:0;top:0;width:100%;height:100%;}"
     /* A window is placed by its own LayoutParams; only the box it asks
      * for belongs to it, and the rest of the screen belongs to whatever is
      * underneath.  `.root` used to be the whole screen for every window,
@@ -19228,7 +19920,7 @@ static void ui_dump_tree(struct dvm *vm, dvm_ref view, unsigned depth)
             (unsigned)(background?ui_int(vm,background,"color"):0));
   dvm_ref source=ui_obj(vm,view,"text","Ljava/lang/CharSequence;");
   if(source) {
-    const char *text=ui_text_of(vm,view);
+    const char *text=ui_display_text_of(vm,view);
     const char *kind=dvm_class_name(dvm_object_class(vm,source));
     fprintf(stderr,"[tree-text] ref=%u source=%s color=%08x text=%.160s\n",
             (unsigned)view,kind?kind:"?",(unsigned)ui_int(vm,view,"textColor"),text?text:"");
@@ -19363,15 +20055,22 @@ static void ui_rebuild(struct dvm *vm)
    * drawing its own dialog with its own renderer — never sees a press again.
    * That is Cross Worlds' account-link screen: the × is the game's, the
    * scrim was ours, and the title could not be got past. */
-  bool dim = false;
-  for (int i = 0; i < g_ui_nwindows; ++i)
-    if (ui_window_dims(vm, g_ui_windows[i]) &&
-        ui_presented_window_content(vm, g_ui_windows[i]))
-      dim = true;
-  if (dim) ui_puts(&b, "<div id=\"scrim\" class=\"scrim\"></div>");
+  int dim_window = -1;
+  for (int i = g_ui_nwindows; i-- > 0;) {
+    if (ui_presented_window_content(vm,g_ui_windows[i]) && ui_window_dims(vm,g_ui_windows[i])) {
+      dim_window = i;
+      break;
+    }
+  }
   for (int i = 0; i < g_ui_nwindows; ++i) {
     dvm_ref content = ui_presented_window_content(vm, g_ui_windows[i]);
     if (!content) continue;
+    if (i == dim_window) {
+      dvm_ref lp = ui_window_params(vm,g_ui_windows[i]);
+      float dim = lp ? ui_float(vm,lp,"dimAmount") : 0.5f;
+      ui_puts(&b,"<div id=\"scrim\" class=\"scrim\"></div>");
+      ui_printf(&css,"#scrim{background:rgba(0,0,0,%.3f);}",fmaxf(0,fminf(dim,1)));
+    }
     ui_printf(&b, "<div id=\"win%u\" class=\"root\">", (unsigned)g_ui_windows[i]);
     uint64_t phase=started ? ui_render_ns() : 0;
     ui_emit_window_box(vm, &css, g_ui_windows[i]);
@@ -19715,7 +20414,8 @@ static bool ui_scrolled_moves(struct dvm *vm, dvm_ref view)
   return true;
 }
 
-static void ui_view_layout_changed_at(struct dvm *vm,dvm_ref view,const char *site_file,int site_line)
+static void ui_view_layout_changed_at(struct dvm *vm,dvm_ref view,const char *site_file,int site_line,
+                                      bool dispatch_request)
 {
   if(!view || !ui_is_a(vm,view,"android/view/View")) {
     ui_layout_changed();
@@ -19758,6 +20458,21 @@ static void ui_view_layout_changed_at(struct dvm *vm,dvm_ref view,const char *si
     rt_set_int(vm,view,"forceLayout",1);
     ui_measure_cache_clear(vm,view);
     view=ui_obj(vm,view,"parent","Landroid/view/ViewParent;");
+    if (dispatch_request && view) {
+      struct dvm_class *cls=dvm_object_class(vm,view);
+      struct dvm_method *pending=dvm_find_method(vm,cls,"isLayoutRequested","()Z");
+      union dvm_value result={0};
+      if (pending && pending->builtin!=view_is_layout_requested) {
+        if (!dvm_call(vm,pending,view,NULL,0,&result) || result.i) break;
+      } else if (rt_get_int(vm,view,"forceLayout")) break;
+      /* Coalesce framework-only parents in this loop. An override may schedule
+       * its own layout, suppress the request, or call super to keep propagating. */
+      struct dvm_method *request=dvm_find_method(vm,cls,"requestLayout","()V");
+      if (request && request->builtin!=view_request_layout) {
+        (void)dvm_call(vm,request,view,NULL,0,&result);
+        break;
+      }
+    }
   }
   ui_invalidate_view(vm,requested,NULL,0);
   if((g_ui_building && !g_ui_repainting) || !rt_get_int(vm,requested,"attachedToWindow")) return;
@@ -19900,7 +20615,60 @@ static const struct rt_method rt_html_metric[]= {
 };
 static const struct rt_method rt_html_plain[]= {M("<init>","()V",empty_void),HTML_DRAW,M_END};
 static const struct rt_method rt_html_baseline[]= {M("<init>","()V",empty_void),HTML_DRAW,HTML_MEASURE,M_END};
-static const struct rt_field rt_html_textpaint_fields[]= {{"baselineShift","I"},{"bgColor","I"},{"linkColor","I"},F_END};
+static const struct rt_field rt_html_textpaint_fields[]= {
+  {"baselineShift","I"},{"bgColor","I"},{"linkColor","I"},{"density","F"},F_END
+};
+
+static bool absolute_size_span(struct dvm *vm, dvm_ref self, const union dvm_value *args,
+                               int nargs, union dvm_value *out)
+{
+  union dvm_value size = {0}, dip = {0}, ignored = {0};
+  if (builtin_is("<init>")) {
+    if (builtin_sig()[1] == 'L') {
+      if (!am_vcall(vm, ARG(0).l, "readInt", "()I", NULL, 0, &size) ||
+          !am_vcall(vm, ARG(0).l, "readInt", "()I", NULL, 0, &dip)) return false;
+    } else {
+      size = ARG(0);
+      if (nargs == 2) dip = ARG(1);
+    }
+    dip.i = dip.i != 0;
+    if (!(dvm_set_field)(vm, self, "size", "I", size) ||
+        !(dvm_set_field)(vm, self, "dip", "Z", dip)) return false;
+    RETV();
+  }
+  if (builtin_is("getSpanTypeId") || builtin_is("getSpanTypeIdInternal")) RETI(16);
+  if (builtin_is("describeContents")) RETI(0);
+  (void)(dvm_get_field)(vm, self, "size", "I", &size);
+  (void)(dvm_get_field)(vm, self, "dip", "Z", &dip);
+  if (builtin_is("getSize")) RETI(size.i);
+  if (builtin_is("getDip")) RETI(dip.i);
+  if (builtin_is("writeToParcel") || builtin_is("writeToParcelInternal"))
+    return am_vcall(vm, ARG(0).l, "writeInt", "(I)V", &size, 1, &ignored) &&
+           am_vcall(vm, ARG(0).l, "writeInt", "(I)V", &dip, 1, out);
+  if (!ARG(0).l) {
+    dvm__throw(vm, "java/lang/NullPointerException", "paint");
+    return false;
+  }
+  union dvm_value density = {.f=1};
+  if (dip.i) (void)(dvm_get_field)(vm, ARG(0).l, "density", "F", &density);
+  union dvm_value pixels = {.f=size.i*density.f};
+  return am_vcall(vm, ARG(0).l, "setTextSize", "(F)V", &pixels, 1, out);
+}
+
+static const struct rt_field rt_absolute_size_fields[] = {{"size","I"},{"dip","Z"},F_END};
+static const char *const rt_iface_metric_span[] = {"Landroid/text/style/UpdateLayout;",NULL};
+static const char *const rt_iface_absolute_size[] = {"Landroid/text/ParcelableSpan;",NULL};
+static const struct rt_method rt_absolute_size[] = {
+  M("<init>","(I)V",absolute_size_span), M("<init>","(IZ)V",absolute_size_span),
+  M("<init>","(Landroid/os/Parcel;)V",absolute_size_span),
+  M("getSize","()I",absolute_size_span), M("getDip","()Z",absolute_size_span),
+  M("updateDrawState","(Landroid/text/TextPaint;)V",absolute_size_span),
+  M("updateMeasureState","(Landroid/text/TextPaint;)V",absolute_size_span),
+  M("getSpanTypeId","()I",absolute_size_span), M("getSpanTypeIdInternal","()I",absolute_size_span),
+  M("describeContents","()I",absolute_size_span),
+  M("writeToParcel","(Landroid/os/Parcel;I)V",absolute_size_span),
+  M("writeToParcelInternal","(Landroid/os/Parcel;I)V",absolute_size_span), M_END,
+};
 #define HTML_VALUE_METHODS(ctor,getter,type) \
  M("<init>","(" ctor ")V",html_span_value),M(getter,"()" type,html_span_value)
 static const struct rt_method rt_html_style[]= {HTML_VALUE_METHODS("I","getStyle","I"),HTML_DRAW,HTML_MEASURE,M_END};
@@ -20663,4 +21431,94 @@ static bool list_view_touch(struct dvm *vm,dvm_ref self,const union dvm_value *a
 }
 static const struct rt_method rt_item_click_listener[]= {
   {"onItemClick","(Landroid/widget/AdapterView;Landroid/view/View;IJ)V",NULL,DEX_ACC_PUBLIC|DEX_ACC_ABSTRACT},M_END
+};
+
+/* android.widget.Toolbar is a ViewGroup with ActionBar-style layout params
+ * and its own child arrangement. */
+static const struct rt_field rt_toolbar_params_fields[] = {
+  { "gravity", "I" }, F_END
+};
+static const struct rt_method rt_toolbar_params[] = {
+  M("<init>", "(Landroid/content/Context;Landroid/util/AttributeSet;)V", frame_params_init),
+  M("<init>", "(II)V", frame_params_init),
+  M("<init>", "(Landroid/view/ViewGroup$LayoutParams;)V", frame_params_init),
+  M("<init>", "(Landroid/view/ViewGroup$MarginLayoutParams;)V", frame_params_init),
+  M_END
+};
+static bool toolbar_generate_params(struct dvm *vm, dvm_ref self,
+                                    const union dvm_value *args, int nargs,
+                                    union dvm_value *out)
+{
+  struct dvm_class *c = dvm__class_by_desc(vm, "Landroid/widget/Toolbar$LayoutParams;");
+  dvm_ref params = c ? dvm_new_object(vm, c) : 0;
+  if (!params) RETL(0);
+  union dvm_value a[2] = { { .i = -2 }, { .i = -2 } }, ignored = { 0 };
+  int count = 2;
+  const char *sig = builtin_sig();
+  if (nargs && sig && strstr(sig, "AttributeSet;")) {
+    (void)(dvm_get_field)(vm, self, "context", "Landroid/content/Context;", &a[0]);
+    a[1] = ARG(0);
+    count = 2;
+  } else if (nargs) {
+    a[0] = ARG(0);
+    count = 1;
+  }
+  if (!frame_params_init(vm, params, a, count, &ignored)) return false;
+  RETL(params);
+}
+static const struct rt_field rt_toolbar_fields[] = {
+  { "navigationContentDescription", "Ljava/lang/CharSequence;" },
+  { "navigationIcon", "Landroid/graphics/drawable/Drawable;" },
+  { "navigationOnClickListener", "Landroid/view/View$OnClickListener;" },
+  F_END
+};
+static bool toolbar_reference(struct dvm *vm, dvm_ref self,
+                              const union dvm_value *args, int nargs,
+                              union dvm_value *out)
+{
+  (void)nargs;
+  const char *name = builtin_name();
+  const char *field;
+  const char *type;
+  if (!strcmp(name, "setNavigationContentDescription") ||
+      !strcmp(name, "getNavigationContentDescription")) {
+    field = "navigationContentDescription";
+    type = "Ljava/lang/CharSequence;";
+  } else if (!strcmp(name, "setNavigationOnClickListener") ||
+             !strcmp(name, "getNavigationOnClickListener")) {
+    field = "navigationOnClickListener";
+    type = "Landroid/view/View$OnClickListener;";
+  } else {
+    field = "navigationIcon";
+    type = "Landroid/graphics/drawable/Drawable;";
+  }
+  if (name[0] == 'g') {
+    union dvm_value value = { 0 };
+    (void)(dvm_get_field)(vm, self, field, type, &value);
+    RETL(value.l);
+  }
+  if (nargs > 0) {
+    union dvm_value value = { .l = ARG(0).l };
+    (void)(dvm_set_field)(vm, self, field, type, value);
+  }
+  RETV();
+}
+static const struct rt_method rt_toolbar[] = {
+  M("<init>", "(Landroid/content/Context;)V", view_init_context),
+  M("<init>", "(Landroid/content/Context;Landroid/util/AttributeSet;)V", view_init_context),
+  M("<init>", "(Landroid/content/Context;Landroid/util/AttributeSet;I)V", view_init_context),
+  M("onLayout", "(ZIIII)V", widget_on_layout),
+  M("onMeasure", "(II)V", widget_on_measure),
+  M("generateDefaultLayoutParams", "()Landroid/view/ViewGroup$LayoutParams;", toolbar_generate_params),
+  M("generateLayoutParams", "(Landroid/util/AttributeSet;)Landroid/view/ViewGroup$LayoutParams;", toolbar_generate_params),
+  M("generateLayoutParams", "(Landroid/view/ViewGroup$LayoutParams;)Landroid/view/ViewGroup$LayoutParams;", toolbar_generate_params),
+  M("setNavigationIcon", "(Landroid/graphics/drawable/Drawable;)V", toolbar_reference),
+  M("getNavigationIcon", "()Landroid/graphics/drawable/Drawable;", toolbar_reference),
+  M("setNavigationIcon", "(I)V", empty_void),
+  M("setNavigationContentDescription", "(Ljava/lang/CharSequence;)V", toolbar_reference),
+  M("getNavigationContentDescription", "()Ljava/lang/CharSequence;", toolbar_reference),
+  M("setNavigationContentDescription", "(I)V", empty_void),
+  M("setNavigationOnClickListener", "(Landroid/view/View$OnClickListener;)V", toolbar_reference),
+  M("getNavigationOnClickListener", "()Landroid/view/View$OnClickListener;", toolbar_reference),
+  M_END
 };

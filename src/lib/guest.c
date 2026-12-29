@@ -36,11 +36,24 @@ guest_futex(unsigned *control,unsigned operation,unsigned value)
 
 
 #if LUNA_GUARD_OPERATION == 0
+/* A completed once needs only an acquire load. Keep the stack frame
+ * for the indirect initializer call on the slow path. */
+#if defined(__aarch64__)
+__attribute__((noinline))
+#else
+__attribute__((always_inline))
+#endif
+static int guest_once_slow(unsigned *,void (*)(void));
+
 int luna_guest_pthread_once(unsigned *control,void (*initialize)(void))
 {
-  unsigned state=__atomic_load_n(control,__ATOMIC_ACQUIRE);
+  if (__builtin_expect(__atomic_load_n(control,__ATOMIC_ACQUIRE)==2,1)) return 0;
+  return guest_once_slow(control,initialize);
+}
+
+static int guest_once_slow(unsigned *control,void (*initialize)(void))
+{
   for (;;) {
-    if (state==2) return 0;
     unsigned expected=0;
     if (__atomic_compare_exchange_n(control,&expected,1,1,
                                     __ATOMIC_ACQUIRE,__ATOMIC_ACQUIRE)) {
@@ -50,7 +63,7 @@ int luna_guest_pthread_once(unsigned *control,void (*initialize)(void))
       return 0;
     }
     if (expected==1) guest_futex(control,128,1); /* FUTEX_WAIT_PRIVATE */
-    state=__atomic_load_n(control,__ATOMIC_ACQUIRE);
+    if (__builtin_expect(__atomic_load_n(control,__ATOMIC_ACQUIRE)==2,1)) return 0;
   }
 }
 #endif
@@ -710,6 +723,48 @@ static inline int lunaria_sleep_clock_error(int clockid)
   return 0;
 }
 
+/*
+ * The GL entry points the guest queues instead of trapping for.
+ *
+ * Each is a void call that only sets state of the calling thread's context
+ * (a binding, a uniform, a viewport, an enable bit) and takes integers or a
+ * small array.  The guest appends the call to its thread's ring (guest.c) and
+ * the emulator replays the ring, in order, ahead of the thread's next call into
+ * the host -- any call at all, so a draw, a query or a buffer upload always sees
+ * every earlier state change, exactly as if each had trapped.  Calls that
+ * return a value, read or write client memory beyond a copied array, draw, or
+ * touch objects other contexts can see are not here: they stay traps.
+ *
+ * This file is read by both sides and fixes the order of lunaria_glq_ids[]:
+ * the emulator writes each entry's SVC number there at load, the guest indexes
+ * it.  Integer arguments only (a float would travel in a vector register).
+ */
+
+/* X(name, number of integer arguments) */
+#define LUN_GLQ_PLAIN(X) \
+  X(glBindBuffer, 2) X(glBindTexture, 2) X(glActiveTexture, 1) X(glUseProgram, 1) \
+  X(glBindSampler, 2) X(glEnableVertexAttribArray, 1) X(glDisableVertexAttribArray, 1) \
+  X(glVertexAttribDivisor, 2) X(glVertexAttribPointer, 6) X(glScissor, 4) X(glViewport, 4) \
+  X(glEnable, 1) X(glDisable, 1) X(glBlendFunc, 2) X(glBlendFuncSeparate, 4) X(glDepthMask, 1) \
+  X(glColorMask, 4) X(glCullFace, 1) X(glFrontFace, 1) X(glDepthFunc, 1) X(glStencilFunc, 3) \
+  X(glStencilOp, 3) X(glStencilMask, 1) X(glBindFramebuffer, 2) X(glBindRenderbuffer, 2) \
+  X(glBindVertexArray, 1) X(glPixelStorei, 2) X(glTexParameteri, 3) X(glSamplerParameteri, 3) \
+  X(glUniform1i, 2) X(glBlendEquation, 1) X(glBindBufferBase, 3) X(glBindBufferRange, 5) \
+  X(glStencilOpSeparate, 4) X(glStencilFuncSeparate, 4) X(glStencilMaskSeparate, 2) \
+  X(glBlendEquationSeparate, 2)
+
+/* X(name, index of the pointer argument, index of the element count, bytes per element) */
+#define LUN_GLQ_ARRAY(X) \
+  X(glUniform4fv, 2, 1, 16) X(glUniform4iv, 2, 1, 16) X(glUniform4uiv, 2, 1, 16) \
+  X(glUniform1fv, 2, 1, 4) X(glUniform2fv, 2, 1, 8) X(glUniform3fv, 2, 1, 12) \
+  X(glUniformMatrix4fv, 3, 1, 64)
+
+/* The ring: two header words (words used, busy flag), then entries of
+ * {svc number | data bytes << 32, a0..a5, data padded to 8 bytes}. */
+#define LUN_GLQ_RING_BYTES 262144u
+#define LUN_GLQ_SLOT 3                 /* TLS_SLOT_OPENGL of bionic's thread block */
+#define LUN_GLQ_MAX_DATA 2048u
+
 #ifndef LUNARIA_GUEST_SHARED
 /* ---- guest-only: the libc entry points --------------------------------- */
 
@@ -756,7 +811,8 @@ __asm__(".text\n"
  * 39 bits of user address space an Android arm64 kernel gives a process, so the base is ten hex
  * digits: keep this in step with arm.h. */
 #ifndef LUNARIA_GUEST_BASE
-#define LUNARIA_GUEST_BASE 0x7000000000ull
+/* This DSO is mapped inside its VM's aligned image window. */
+#define LUNARIA_GUEST_BASE ((uintptr_t)&raw_futex_wake & ~0xffffffffull)
 #endif
 #define LUNARIA_FUTEX_TAB ((const volatile uint32_t *)(LUNARIA_GUEST_BASE + 0x0E310000ull))
 #define LUNARIA_FUTEX_TAB_N 4096u
@@ -1499,15 +1555,18 @@ static long lun_syscall2(long nr, long a, long b)
   return x0;
 }
 
-/* sched_yield() on a device requeues the caller and returns; a spin loop `while (!done) sched_yield();`
- * costs it a few hundred nanoseconds a turn.  Here a turn used to leave the JIT, which is microseconds,
- * for a call that on a pool engine does nothing but a host yield.  Answer it in the guest and let the
- * emulator's scheduler see one of every 32 -- the same rate at which it gives the slice up anyway. */
+/* sched_yield(): give the CPU to another runnable thread, or return at once
+ * when there is none -- which is all the kernel does.  The emulator publishes
+ * how many guest threads are runnable and waiting for an engine at 0x0E314000
+ * (SCHED_READY in arm_exec.cpp, beside the futex table), so a spin loop
+ * `while (!done) sched_yield();` with nobody waiting stays in the guest, and
+ * one with somebody waiting hands its engine over on every turn instead of
+ * every 32nd. */
+#define LUNARIA_SCHED_READY ((const volatile uint32_t *)(LUNARIA_GUEST_BASE + 0x0E314000ull))
 __attribute__((visibility("default")))
 int sched_yield(void)
 {
-  static unsigned streak;
-  if (__atomic_add_fetch(&streak, 1u, __ATOMIC_RELAXED) & 31u) return 0;
+  if (*LUNARIA_SCHED_READY == 0u) return 0;
   return (int)lun_syscall2(124 /* __NR_sched_yield */, 0, 0);
 }
 
@@ -1721,24 +1780,27 @@ LUN_EXPORT void *memcpy(void *restrict dst, const void *restrict src, size_t cou
 {
   unsigned char *d = dst;
   const unsigned char *s = src;
-  /* Two fixed-width transfers cover the entire short range, including
-   * unaligned buffers, without accessing any byte outside it. */
-  if (count >= 16 && count <= 32) {
+  if (count > 32) return lunaria_memcpy_fallback(dst, src, count);
+  /* Fixed-width head and tail copies stay inside the range with unaligned
+   * buffers. Choose the widest transfer that fits. */
+  if (count >= 16) {
+    size_t tail = count - 16;
     __builtin_memcpy_inline(d, s, 16);
-    __builtin_memcpy_inline(d + count - 16, s + count - 16, 16);
-  } else if (count >= 8 && count < 16) {
+    __builtin_memcpy_inline(d + tail, s + tail, 16);
+  } else if (count >= 8) {
+    size_t tail = count - 8;
     __builtin_memcpy_inline(d, s, 8);
-    __builtin_memcpy_inline(d + count - 8, s + count - 8, 8);
-  } else if (count >= 4 && count < 8) {
+    __builtin_memcpy_inline(d + tail, s + tail, 8);
+  } else if (count >= 4) {
+    size_t tail = count - 4;
     __builtin_memcpy_inline(d, s, 4);
-    __builtin_memcpy_inline(d + count - 4, s + count - 4, 4);
-  } else if (count >= 2 && count < 4) {
+    __builtin_memcpy_inline(d + tail, s + tail, 4);
+  } else if (count >= 2) {
+    size_t tail = count - 2;
     __builtin_memcpy_inline(d, s, 2);
-    __builtin_memcpy_inline(d + count - 2, s + count - 2, 2);
-  } else if (count == 1) {
+    __builtin_memcpy_inline(d + tail, s + tail, 2);
+  } else if (count != 0) {
     *d = *s;
-  } else if (count > 32) {
-    return lunaria_memcpy_fallback(dst, src, count);
   }
   return dst;
 }
@@ -2561,12 +2623,11 @@ struct tm *localtime_r(const time_t *timep, struct tm *r)
 
 /* ---- GL calls queued instead of trapped ----------------------------------
  *
- * See lib/gl_batch.h.  Each entry point below appends its call to the calling
+ * Each entry point below appends its call to the calling
  * thread's ring, which lives in the thread block's OpenGL slot; the emulator
  * replays the ring, in order, before it does anything else for the thread.  A
  * call that cannot be queued (no ring, ring in use by another host thread that
  * shares this thread block, data too large) is made the ordinary way. */
-#include "lib/gl_batch.h"
 
 enum {
 #define LUN_X(n, a) LUN_GLI_##n,
