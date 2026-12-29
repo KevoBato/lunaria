@@ -17,7 +17,9 @@ OUT      ?= luna-browser
 QJS      := third_party/quickjs
 OPT      ?= -O2
 CFLAGS   ?= $(OPT) -g
-CFLAGS   += -std=c11 -D_GNU_SOURCE
+# override: `make dist` passes CFLAGS on the command line, which drops a plain +=
+# (and with it _GNU_SOURCE, without which lb_media.h does not compile).
+override CFLAGS   += -std=c11 -D_GNU_SOURCE
 WARN     := -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
             -Wno-missing-field-initializers
 # A packaged build inherits -Wpedantic; dlsym() results are function pointers
@@ -33,7 +35,7 @@ LB_CPPFLAGS ?= -DEGL_NO_PLATFORM_SPECIFIC_TYPES -I$(LB_DEPS)/khronos/include
 endif
 endif
 LB_GL_LIBS ?= -lEGL
-CFLAGS   += $(LB_CPPFLAGS)
+override CFLAGS   += $(LB_CPPFLAGS)
 LIBS     := $(LB_GL_LIBS) -ldl -lm -lpthread
 
 ifeq ($(LUNA_OS_NAME),Darwin)
@@ -41,24 +43,23 @@ LB_WINDOW ?= $(shell test -f ../.deps/lib/libglfw3.a && echo 1 || echo 0)
 endif
 LB_WINDOW ?= $(shell pkg-config --exists glfw3 2>/dev/null && echo 1 || echo 0)
 ifeq ($(LB_WINDOW),1)
-CFLAGS   += -DLB_WINDOW
+override CFLAGS   += -DLB_WINDOW
 ifeq ($(LUNA_OS_NAME),Darwin)
 # GLFW (lunaria's .deps/, or LB_GLFW_*) with an EGL context: the page renders
 # through ANGLE, and the window must use the same GL.
 LB_GLFW_CFLAGS ?= -I$(abspath ../.deps/glfw/include)
 LB_GLFW_LIBS   ?= $(abspath ../.deps/lib/libglfw3.a)
-CFLAGS   += -DLUNA_UI_BACKEND_GLFW $(LB_GLFW_CFLAGS)
+override CFLAGS   += -DLUNA_UI_BACKEND_GLFW $(LB_GLFW_CFLAGS)
 LIBS     += $(LB_GLFW_LIBS) -framework Cocoa -framework IOKit -framework QuartzCore
 else
 LIBS     += $(shell pkg-config --libs glfw3 2>/dev/null || echo -lglfw)
 endif
 endif
 ifeq ($(LB_NO_TLS),1)
-CFLAGS   += -DLB_NO_TLS
+override CFLAGS   += -DLB_NO_TLS
 else
 # TLS is luna_ossl on Mbed TLS (../src/thirdparty), built here unless LB_SSL_LIBS names an archive.
 LB_TLS_DIR  ?= ../src/thirdparty
-# override: `make dist` passes CFLAGS on the command line, which drops a plain +=.
 override CFLAGS += -I$(LB_TLS_DIR)/luna_ossl
 LB_TLS_HDR  := $(wildcard $(LB_TLS_DIR)/luna_ossl/*.h $(LB_TLS_DIR)/luna_ossl/openssl/*.h)
 LB_TLS_CSRC := $(wildcard $(LB_TLS_DIR)/mbedtls/library/*.c) $(wildcard $(LB_TLS_DIR)/luna_ossl/lo_*.c)
@@ -71,7 +72,7 @@ LIBS     += $(LB_SSL_LIBS)
 endif
 
 ifeq ($(LB_NO_ZLIB),1)
-CFLAGS   += -DLB_NO_ZLIB
+override CFLAGS   += -DLB_NO_ZLIB
 else
 LIBS     += -lz
 endif
@@ -85,7 +86,7 @@ endif
 
 LB_ICU ?= $(shell pkg-config --exists icu-i18n 2>/dev/null && echo 1 || echo 0)
 ifeq ($(LB_ICU),1)
-CFLAGS   += -DLB_ICU $(shell pkg-config --cflags icu-i18n)
+override CFLAGS   += -DLB_ICU $(shell pkg-config --cflags icu-i18n)
 LIBS     += $(shell pkg-config --libs icu-i18n icu-uc)
 endif
 
